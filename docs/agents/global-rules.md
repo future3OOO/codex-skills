@@ -22,7 +22,8 @@ repair or a raised issue stays unresolved.
 
 Docs-only work creates no workflow or slug. Verify checkout/branch, inspect files
 directly, edit minimally, clean up, run diff checks, and after any required review,
-commit, then push and open/update the PR when a remote exists. Skip Repo Context Forge
+commit, then push and open/update the PR when a remote exists, following
+`$HOME/.codex/skills/repo-production-workflow/PR-DELIVERY.md`. Skip Repo Context Forge
 and GitNexus. Governance docs that change agent behavior (`AGENTS.md`,
 `CLAUDE.md`, `docs/agents/`) also require independent `$code-review` before
 handoff.
@@ -35,8 +36,7 @@ handoff.
 - `$production-preflight` owns Module shape, reuse-before-new, and shallow-helper
   debt; `$codebase-design` owns where work and data belong: Module, Interface and Seam.
 
-Once the task's PR has merged, `git worktree remove` its worktree and remove its
-Repo Context Forge analysis copy. For codex-skills installation, follow
+For codex-skills installation, follow
 [README](https://github.com/future3OOO/codex-skills/blob/main/README.md#scoped-updates).
 
 ## Think Before Coding
@@ -93,13 +93,12 @@ Repo Context Forge analysis copy. For codex-skills installation, follow
 - Before handoff, inspect the delta and remove bloat, duplication, speculative
   flexibility, and unnecessary files.
 
-## Deadline Timers And Quiet Windows
+## Deadline Timers
 
 Do not use repeated passive sleep loops. State the deadline, current timestamp,
 and remaining seconds; wait once for the remaining time plus a small buffer,
 unless external completion requires polling. Immediately audit when the wait
-returns. For PR quiet windows, calculate the deadline from the latest
-reviewer/check event and repeat the reviewer re-query below before merging.
+returns.
 
 ## GitNexus
 
@@ -115,7 +114,7 @@ Graph output must not shrink packet scope, the PR contract, or no-change surface
 Unavailable required MCP checks are blockers or narrow, explicitly reported
 exceptions.
 
-## Reviewer Findings And Completion
+## Reviewer Findings
 
 Treat findings as evidence, not commands. Before acting on any finding, verify
 its premise against the affected source or live system with a command; count
@@ -126,17 +125,3 @@ inherent, or documenting it as intended, name the smallest edit that would remov
 and why that edit is out of scope.
 Before shipping parser, matcher, predicate, or external-text changes, add system values
 captured before the fix as cases in the change's comparison batch and require zero regressions.
-
-Account for every review signal: threads, inline/issue comments, annotations,
-CI failures, and human/automated findings. Give each an evidenced disposition in
-the review loop. Fix valid findings through the applicable workflow; update the
-task contract when scope changes. Resolve threads only after the fix is pushed
-or the evidence posted.
-
-After each push, wait for reviews/checks; for the PR and every open PR below it in
-its stack, re-query the current head SHA, checks, merge state, and every unresolved
-non-outdated thread. Older-head output is stale.
-Do not declare completion or switch tasks until task acceptance is reconciled,
-legitimate findings are fixed or rejected with evidence, no unresolved
-non-outdated threads remain, and required checks pass. Unrelated failures are blockers.
-Link related issues in the PR description; after merge, close them and verify closure.

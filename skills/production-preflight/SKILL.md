@@ -70,7 +70,7 @@ readings of one behavior, is a pending `behaviorMap` item, not an unknown.
 
 ### `behaviorMap`
 
-Quote each load-bearing promise in TDD's [Behavior Map](../tdd/recorder.md#behavior-map)
+Quote each load-bearing promise in TDD's Behavior Map
 and name its responsible production Interface and real setup. Preservation uses the
 original's result, including other decisions controlled by shared logic the edit
 removes. New terms use the existing owner's result; use request-grounded properties
