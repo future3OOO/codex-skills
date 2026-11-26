@@ -1,19 +1,17 @@
 from __future__ import annotations
 
-import os
 import subprocess
 from pathlib import Path
 
 from hooks.lib.repo_identity import RepoIdentityError, resolve_repo_identity
 from hooks.lib.state_store import _active_candidate_tree
 
-from .findings import Numstat
 
-
-def run_git(repo: Path, args: list[str], *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    # No git child here consumes stdin, and mktree would otherwise block on an
-    # inherited open terminal the first time a repository has no HEAD.
-    return subprocess.run(
+def git_read(repo: Path, args: list[str]) -> tuple[str, str]:
+    """Output and the failure reason ("" on success). One place runs Git and
+    interprets its exit status, so failure-reporting and absence-tolerating
+    callers cannot drift."""
+    res = subprocess.run(
         ["git", *args],
         cwd=repo,
         encoding="utf-8",
@@ -21,185 +19,130 @@ def run_git(repo: Path, args: list[str], *, env: dict[str, str] | None = None) -
         # unaddressable. surrogateescape round-trips back through the argument
         # encoding, so a path Git reports can always be read again.
         errors="surrogateescape",
+        # No git child here consumes stdin, and mktree would otherwise block on
+        # an inherited open terminal the first time a repository has no HEAD.
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-        env={**os.environ, **env} if env else None,
+        capture_output=True,
     )
-
-
-def git_read(repo: Path, args: list[str]) -> tuple[str, str]:
-    """Output and the failure reason ("" on success). One place interprets Git
-    exit status, so failure-reporting and absence-tolerating callers cannot drift."""
-    res = run_git(repo, args)
     if res.returncode != 0:
         return "", res.stderr.strip() or str(res.returncode)
     return res.stdout, ""
 
 
-def git_text(repo: Path, args: list[str]) -> str:
-    # For callers where absence and failure are the same answer.
-    return git_read(repo, args)[0]
+def _parse_diff(raw: str) -> dict[str, object]:
+    """Each changed path's base and candidate blob, the new-to-old rename map,
+    its line counts and the patch, from one -z transport: --raw records, then
+    --numstat records, then, after an empty field, the patch.
 
-
-
-def git_ok(repo: Path, args: list[str]) -> bool:
-    return run_git(repo, args).returncode == 0
-
-
-def read_git_file(repo: Path, ref: str, rel_path: str) -> str | None:
-    if not ref:
-        return None
-    text, failure = git_read(repo, ["show", f"{ref}:{rel_path}"])
-    return None if failure else text
-
-
-def parse_numstat_z(raw: str) -> list[Numstat]:
-    records: list[Numstat] = []
-    tokens = raw.split("\0")
-    index = 0
-    while index < len(tokens):
-        parts = tokens[index].split("\t", 2)
-        if len(parts) < 3:
-            index += 1
-            continue
-        try:
-            added: int | None = int(parts[0])
-            deleted: int | None = int(parts[1])
-        except ValueError:
-            # Git writes "-" for a file it treats as binary. Record the absence
-            # so the evaluation can report it, rather than inventing counts.
-            added = deleted = None
-        if parts[2]:
-            records.append(Numstat(added=added, deleted=deleted, path=parts[2]))
-            index += 1
-        elif index + 2 < len(tokens):
-            # A rename record carries an empty path field, then the old and new
-            # names as their own NUL fields; the counts belong to the new path.
-            records.append(Numstat(added=added, deleted=deleted, path=tokens[index + 2]))
-            index += 3
-        else:
-            index += 1
-    return records
-
-
-def _parse_name_status(raw: str) -> tuple[set[str], dict[str, str]]:
-    """Changed paths plus the new-to-old rename map from one -z transport.
-
-    A rename record is R<score> followed by the old and new names. The entry,
-    hunks, and counts all key on the new path; the old path is where the base
-    text lives, which is what keeps a pure rename from reading as new content.
+    A rename record names the old then the new path. Entries, hunks and counts
+    key on the new path; the base text lives at the old one, which is what keeps
+    a pure rename from reading as new content. Git writes "-" counts for a file
+    it treats as binary: such a path is recorded as binary, with no counts invented.
     """
-    changed: set[str] = set()
-    renamed: dict[str, str] = {}
-    tokens = raw.split("\0")
-    index = 0
-    while index < len(tokens):
-        status = tokens[index]
-        if not status:
-            index += 1
-        elif status.startswith("R") and index + 2 < len(tokens):
-            renamed[tokens[index + 2]] = tokens[index + 1]
-            changed.add(tokens[index + 2])
-            index += 3
-        elif index + 1 < len(tokens):
-            changed.add(tokens[index + 1])
-            index += 2
+    blobs, renamed, counts, binary, special = {}, {}, {}, set(), set()
+    fields = iter(raw.split("\0"))
+    for field in fields:
+        if field.startswith(":"):
+            old_mode, new_mode, old, new, status = field[1:].split()
+            source = next(fields)
+            path = next(fields) if status.startswith("R") else source
+            for side, mode, name in ((0, old_mode, source), (1, new_mode, path)):
+                if mode in {"160000", "040000"}:
+                    special.add((side, name))
+            if "040000" not in (old_mode, new_mode):
+                blobs[path] = old, new
+                if source != path:
+                    renamed[path] = source
+        elif not field:
+            break
         else:
-            index += 1
-    return changed, renamed
+            added, deleted, path = field.split("\t", 2)
+            if not path:
+                next(fields, "")
+                path = next(fields, "")
+            if "-" in (added, deleted):
+                binary.add(path)
+            else:
+                counts[path] = int(added), int(deleted)
+    return {"blobs": blobs, "renamed": renamed, "counts": counts, "binary": binary, "special": special,
+            "raw_diff": "\0".join(fields)}
 
 
-def _resolve_base(repo: Path, base_ref: str | None) -> tuple[str, str, list[str]]:
-    """The one base commit for the comparison: (sha, source, errors)."""
+def _resolve_base(repo: Path, base_ref: str | None, git_paths: tuple[str, ...]) -> tuple[str, str, list[str], dict[str, str]]:
+    """The one base commit for the comparison: (sha, source, errors, the
+    caller's git paths resolved by the same rev-parse). The caller Adapter
+    selects the base; this module captures the commit it was given. Choosing a
+    different one here would drop the very difference the caller asked about."""
+    source = "caller" if base_ref else "HEAD"
+    out, failure = git_read(repo, ["rev-parse", *(arg for path in git_paths for arg in ("--git-path", path)),
+                                   "--verify", f"{base_ref or 'HEAD'}^{{commit}}"])
+    if not failure:
+        *located, sha = out.splitlines()
+        return sha, source, [], dict(zip(git_paths, located))
     if base_ref:
-        res = run_git(repo, ["rev-parse", "--verify", f"{base_ref}^{{commit}}"])
-        if res.returncode != 0:
-            return "", "caller", [f"base-ref not found: {base_ref}"]
-        # The caller Adapter selects the base; this module captures the commit
-        # it was given. Choosing a different one here would drop the very
-        # difference the caller asked about.
-        return res.stdout.strip(), "caller", []
-    head = run_git(repo, ["rev-parse", "--verify", "HEAD^{commit}"])
-    if head.returncode == 0:
-        return head.stdout.strip(), "HEAD", []
-    empty = run_git(repo, ["mktree"])
-    if empty.returncode != 0:
-        return "", "HEAD", ["cannot resolve an empty base tree"]
-    return empty.stdout.strip(), "HEAD", []
+        return "", source, [f"base-ref not found: {base_ref}"], {}
+    empty, failure = git_read(repo, ["mktree"])
+    return ("", source, ["cannot resolve an empty base tree"], {}) if failure else (empty.strip(), source, [], {})
 
 
-def _capture_worktree(repo: Path) -> tuple[str, list[str]]:
+def _capture_worktree(repo: Path, identity) -> tuple[str, list[str]]:
     """Capture the worktree as one tree OID, or report why it was unstable."""
     try:
-        return _active_candidate_tree(resolve_repo_identity(repo)), []
+        return _active_candidate_tree(identity or resolve_repo_identity(repo)), []
     except (OSError, RepoIdentityError) as exc:
         return "", [str(exc)]
 
 
-def _diff_scope(repo: Path, base: str, tree: str) -> tuple[set[str], dict[str, str], str, list[Numstat], list[str]]:
-    """The evaluated diff, plus the reads that failed to produce it.
+def _diff_scope(repo: Path, base: str, tree: str) -> tuple[dict[str, object], list[str]]:
+    """The evaluated diff from one Git call, plus the reads that failed to produce it.
 
     The diff belongs to the gate, not to repository configuration: an external
-    driver or textconv filter can empty the textual patch while --name-status
-    and --numstat still succeed. A non-zero exit becomes a recorded gap rather
-    than an empty string that reads as "no change". Rename detection and its
-    search budget are pinned with -M -l1000 so evaluation does not depend on
-    repository diff configuration; past the budget Git degrades to
+    driver or textconv filter could empty the textual patch, so both are off. A
+    non-zero exit becomes a recorded gap rather than an empty string that reads
+    as "no change". An unreadable blob fails the patch and counts while the
+    tree-level records still read, so the records alone are read again. Rename
+    detection and its search budget are pinned with -M -l1000 so evaluation does
+    not depend on repository diff configuration; past the budget Git degrades to
     delete-plus-add deterministically.
     """
-    diff = ["diff", "-M", "-l1000", "--no-ext-diff", "--no-textconv", base, tree]
+    diff = ["diff", "-M", "-l1000", "--no-ext-diff", "--no-textconv", "-t", "--raw", "--no-abbrev", "-z", base, tree]
+    raw, failure = git_read(repo, [*diff, "--numstat", "--unified=0", "--no-color"])
     errors: list[str] = []
-
-    def read(args: list[str], transport: str) -> str:
-        text, failure = git_read(repo, [*diff, *args])
+    if failure:
+        errors = [f"diff unified read failed: {failure}", f"diff numstat read failed: {failure}"]
+        raw, failure = git_read(repo, diff)
         if failure:
-            errors.append(f"diff {transport} read failed: {failure}")
-        return text
-
-    changed, renamed = _parse_name_status(read(["--name-status", "-z"], "name-status"))
-    raw_diff = read(["--unified=0", "--no-color"], "unified")
-    numstats = parse_numstat_z(read(["--numstat", "-z"], "numstat"))
-    return changed, renamed, raw_diff, numstats, errors
+            errors.insert(0, f"diff name-status read failed: {failure}")
+    return _parse_diff(raw), errors
 
 
-def collect_scope(repo: Path, base_ref: str | None, *, staged_only: bool = False) -> dict[str, object]:
+def collect_scope(repo: Path, base_ref: str | None, *, staged_only: bool = False, identity=None,
+                  git_paths: tuple[str, ...] = ()) -> dict[str, object]:
     """One collection flow: resolve the base, capture the candidate tree, diff
     the captured pair. `staged_only` selects the capture strategy — the exact
-    Git index instead of a worktree snapshot — not a second collection path."""
+    Git index instead of a worktree snapshot — not a second collection path.
+    `git_paths` ride on the base's rev-parse; scope["git_paths"] holds those resolved."""
     source = "index" if staged_only else "worktree-snapshot"
     unresolved = f"index-tree:{base_ref}...unresolved" if staged_only else f"commit-range:{base_ref}...worktree"
     if staged_only and not base_ref:
-        return _scope("", "caller", "index-tree:unresolved", ["staged-only mode requires --base-ref"], candidate_source=source)
-    base, base_source, errors = _resolve_base(repo, base_ref)
+        return _scope("", "caller", "index-tree:unresolved", ["staged-only mode requires --base-ref"], source)
+    base, base_source, errors, located = _resolve_base(repo, base_ref, git_paths)
     if errors:
-        return _scope("", base_source, unresolved, errors, candidate_source=source)
+        return _scope("", base_source, unresolved, errors, source)
     if staged_only:
         # Capture the tree, then diff the captured tree, not the live index:
         # `--cached` re-reads whatever is staged now, so a concurrent stage could
         # be evaluated as if it were the candidate that gets authorised.
-        tree = git_text(repo, ["write-tree"]).strip()
+        tree = git_read(repo, ["write-tree"])[0].strip()
         capture_errors = [] if tree else ["git write-tree failed"]
     else:
-        tree, capture_errors = _capture_worktree(repo)
+        tree, capture_errors = _capture_worktree(repo, identity)
     if capture_errors:
-        scope_name = unresolved if staged_only else f"commit-range:{base}...worktree"
-        return _scope(base, base_source, scope_name, capture_errors, candidate_source=source)
-    changed, renamed, raw_diff, numstats, errors = _diff_scope(repo, base, tree)
-    scope_name = f"index-tree:{base[:12]}...{tree[:12]}" if staged_only else f"commit-range:{base[:12]}...worktree-snapshot"
-    return _scope(
-        base,
-        base_source,
-        scope_name,
-        errors,
-        changed_files=changed,
-        renamed=renamed,
-        raw_diff=raw_diff,
-        numstats=numstats,
-        candidate_source=source,
-        candidate_tree=tree,
-    )
+        return _scope(base, base_source, unresolved if staged_only else f"commit-range:{base}...worktree", capture_errors, source,
+                      git_paths=located)
+    diff, errors = _diff_scope(repo, base, tree)
+    return _scope(base, base_source, f"index-tree:{base[:12]}...{tree[:12]}" if staged_only
+                  else f"commit-range:{base[:12]}...worktree-snapshot", errors, source, tree, diff, git_paths=located)
 
 
 def _scope(
@@ -207,23 +150,18 @@ def _scope(
     base_source: str,
     changed_scope: str,
     errors: list[str],
-    *,
-    changed_files: set[str] | None = None,
-    renamed: dict[str, str] | None = None,
-    raw_diff: str = "",
-    numstats: list[Numstat] | None = None,
-    candidate_source: str = "worktree-snapshot",
+    candidate_source: str,
     candidate_tree: str = "",
+    diff: dict[str, object] | None = None,
+    git_paths: dict[str, str] | None = None,
 ) -> dict[str, object]:
     return {
         "base_commit": base_commit,
         "base_source": base_source,
         "changed_scope": changed_scope,
-        "changed_files": changed_files or set(),
-        "renamed": renamed or {},
-        "raw_diff": raw_diff,
-        "numstats": numstats or [],
+        **(diff or _parse_diff("")),
         "errors": errors,
         "candidate_source": candidate_source,
         "candidate_tree": candidate_tree,
+        "git_paths": git_paths or {},
     }

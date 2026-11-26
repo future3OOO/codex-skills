@@ -8,7 +8,7 @@ from .checks import changed_file_failures, evaluate_growth, scan_quality_escapes
 from .git_scope import collect_scope
 from .findings import RULE_GROWTH, Finding, incompleteness_findings, promoted_errors
 from .redundancy import find_exact_duplicates, find_owner_competition
-from .snapshot import EvaluationSnapshot
+from .snapshot import DISPOSITIONS_CARRIER, EvaluationSnapshot
 
 GATE_VERSION = "2026-08-10.1"
 
@@ -50,8 +50,9 @@ def check(
     repo_context_packet: str = "",
     gitnexus_context_json: str = "",
     staged_only: bool = False,
+    identity=None,
 ) -> dict[str, object]:
-    scope = collect_scope(repo, base_ref, staged_only=staged_only)
+    scope = collect_scope(repo, base_ref, staged_only=staged_only, identity=identity, git_paths=(DISPOSITIONS_CARRIER,))
     errors: list[str] = list(scope["errors"])
     snapshot = EvaluationSnapshot.from_scope(repo, scope, repo_context_packet, gitnexus_context_json)
 
@@ -119,11 +120,8 @@ def check(
         # and an unknown sibling cannot undo it, while an unknown contributing
         # check still leaves an otherwise-passing rule unestablished.
         results = [outcome[name] for name in names]
-        if any(result is False for result in results):
-            return {"status": "evaluated", "passed": False, "checks": list(names)}
-        if any(result is None for result in results):
-            return {"status": "incomplete", "passed": None, "checks": list(names)}
-        return {"status": "evaluated", "passed": True, "checks": list(names)}
+        passed = False if False in results else None if None in results else True
+        return {"status": "evaluated" if passed is not None else "incomplete", "passed": passed, "checks": list(names)}
 
     evaluation_gaps: set[str] = set().union(*streams.values())
     for finding in findings:
@@ -195,8 +193,8 @@ def format_text(result: dict[str, object]) -> str:
         lines.append(f"- {check['name']}: {outcome}" + (f" ({', '.join(_some(check['sample']))})" if check.get("sample") else ""))
     lines += ["", "Warnings:"]
     # Measured growth stays visible even when unbased, then each rule's first located findings.
-    net = result["evaluation"]["growth"]["humanAuthored"]["net"]
-    active = [f"{RULE_GROWTH}: human-authored net growth {net} exceeds the 500-line review budget"] if net > 500 else []
+    tokens = result["evaluation"]["growth"]["humanAuthored"]["tokens"]
+    active = [f"{RULE_GROWTH}: human-authored net growth {tokens} tokens exceeds the 5,000-token review budget"] if tokens > 5000 else []
     by_rule: dict[str, list[str]] = {}
     if candidates:
         by_rule["candidates"] = candidates

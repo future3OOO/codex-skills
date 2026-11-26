@@ -21,12 +21,12 @@ tests, build, or domain-specific gates.
   with a content anchor, over production, test, and test-support roles, and a
   decorator counts as part of the definition it decorates. Comparison is exact — identifiers, literals, operators,
   control flow, symbol boundaries, and hunk boundaries all discriminate, and
-  separate hunks are never joined. Only Python is canonicalized, by its real
-  tokenizer; any other language in scope is reported as incomplete rather than
-  guessed. Git history retains the pinned-corpus calibration for the minimum region size.
+  separate hunks are never joined; lines compare exactly in every language.
+  Git history retains the pinned-corpus calibration for the minimum region length.
 - Growth is warning-only: `QG54-GROWTH-CUMULATIVE` reports cumulative
-  production, test, test-support, generated, and human-authored added/deleted/
-  net, warning when human-authored net exceeds the 500-line review budget.
+  production, test, test-support, generated, and human-authored size
+  (delivery-governance; files no lexer reads are estimated and listed) and Git's
+  line counts, warning when human-authored tokens exceed the review budget.
   There are no per-file size blockers, same-directory shrink credits, or
   additive-ratio failures.
 - Incomplete required scope never reads clean: missing base refs, capture
@@ -73,8 +73,8 @@ tests, build, or domain-specific gates.
   per list and findings per rule, items clipped at 160 characters, 4,000 bytes), then the whole
   JSON on one line: redirect a direct run to a file; typed verify keeps it out of chat.
 - Checks are path-aware through one stored classification per entry (role,
-  parser language, human-authored/source status, test-like compatibility,
-  exclusion reason). Production source remains strict; tests still fail
+  parser language, human-authored/source status, exclusion reason, binary and
+  temp-artifact flags). Production source remains strict; tests still fail
   suppression, broad catch/pass, TODO/FIXME/HACK, and `|| true` patterns.
 - Base-tree owner capture covers production, test, and test-support source,
   kept apart per role so one rule family's discovery cannot widen or dirty

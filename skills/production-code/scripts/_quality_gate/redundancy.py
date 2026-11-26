@@ -11,7 +11,6 @@ from .findings import (
     anchor, finding_id, pass_condition,
 )
 from .snapshot import BASELINE_ROLES, EvaluationSnapshot
-from .symbols import canonical_lines, extract_symbols
 
 # Shortest canonical implementation any exact rule reports, for a complete
 # symbol as much as for a contiguous block. Pinned by the checked-in corpus
@@ -54,13 +53,13 @@ def find_exact_duplicates(snapshot: EvaluationSnapshot) -> tuple[list[Finding], 
     })
     # Only the baseline rule reads owners, and an unread owner can hide one
     # only while there is a candidate to match against it.
-    owner = streams["baseline"] + streams["baseline_roles"] + streams["baseline_scope"]
+    owner = streams["baseline"] + streams["baseline_roles"]
     owner_gaps = list(owner) if symbols or blocks else []
     # A body copied under a different name is still a copy of the owner's
     # implementation, so each added symbol also offers its body alone as a
     # baseline candidate; the symbol wins when both match.
     bodies = [region for scan in scans for region in scan["bodies"]]
-    retained = _retained_baseline(snapshot, symbols + blocks + bodies, owner_gaps)
+    retained = _retained_baseline(snapshot, symbols + blocks + bodies)
     # A copy whose owner is still retained belongs to the baseline rule, and a
     # block inside a retained symbol is that same copy seen twice.
     owned = {(region["path"], number) for region in symbols
@@ -90,11 +89,7 @@ def find_exact_duplicates(snapshot: EvaluationSnapshot) -> tuple[list[Finding], 
     return states, duplicates
 
 
-def _retained_baseline(
-    snapshot: EvaluationSnapshot,
-    added: list[dict[str, object]],
-    gaps: list[str],
-) -> dict[str, dict[str, object]]:
+def _retained_baseline(snapshot: EvaluationSnapshot, added: list[dict[str, object]]) -> dict[str, dict[str, object]]:
     """Base-tree owners of added implementations the candidate still carries,
     keyed by the fingerprint the added copy shares.
 
@@ -103,78 +98,82 @@ def _retained_baseline(
     so copy-then-delete, move, and extraction all clear this rule while a
     surviving second copy keeps it.
     """
-    wanted = {
-        str(region["fingerprint"]): (str(region["role"]), str(region["language"]), str(region["body"]))
-        for region in added
-    }
-    heads = {body.split("\n", 1)[0] for _, _, body in wanted.values()}
+    # Each wanted body as its lines, by role and language, then first line:
+    # an owner is compared only where such a line opens, whole lines only.
+    wanted, bodies = {}, {}
+    for region in added:
+        body, fingerprint = str(region["body"]), str(region["fingerprint"])
+        split = body.split("\n")
+        wanted.setdefault((str(region["role"]), str(region["language"])), {}).setdefault(split[0], {})[fingerprint] = split
+        bodies[fingerprint] = body
+    if not wanted:
+        return {}
     owners: dict[str, dict[str, object]] = {}
     for base in snapshot.baseline:
-        # Canonicalization only drops blank and comment lines, so a copied
-        # body's first canonical line survives verbatim in its owner's text.
-        if base.text is None or not any(head in base.text for head in heads):
+        heads = wanted.get((base.role, base.language))  # a base no wanted body can open in is never split
+        if base.text is None or not heads or not (found := _first_lines(lines := snapshot.lines(base.text), heads, owners)):
             continue
-        canonical = canonical_lines(base.text, base.language)
-        if canonical is None:
-            # This file carries a copied body's first line and could not be
-            # read. Skipping it quietly would report the copy as unique.
-            gaps.append(f"{base.path}: exact duplicate owner is unreadable {base.language}")
-            continue
+        # The candidate must still carry each body: an unchanged path is its own
+        # candidate text, holding each at its first match; a changed one is
+        # reread once for every body it owns.
         path = snapshot.renamed_to.get(base.path, base.path)
         entry = snapshot.entry(path)
-        # Retention is judged in the same canonical form as the match, or
-        # adding one comment to the owner would erase a live duplicate. An
-        # unchanged path is its own candidate text; a changed one is reread.
-        current = canonical if entry is None else canonical_lines(entry.current_text or "", base.language)
-        anchored = "\n" + "\n".join(canonical.values()) + "\n"
-        held = "\n" + "\n".join((current or {}).values()) + "\n"
-        for fingerprint, (role, language, body) in wanted.items():
-            # The base must own the anchor and the candidate must still carry
-            # it; newline-anchored so a body can only match whole lines.
-            if fingerprint in owners or (role, language) != (base.role, base.language):
-                continue
-            if f"\n{body}\n" not in anchored or f"\n{body}\n" not in held:
-                continue
-            # held joins the canonical lines in order behind one leading
-            # separator, so newlines before the match count the lines above it.
-            found_at = held[: held.index(f"\n{body}\n")].count("\n")
+        held = snapshot.lines(base.text if entry is None else entry.current_text or "")
+        shown = found if held is lines else _first_lines(held, {head: {key: split for key, split in group.items() if key in found}
+                                                                for head, group in heads.items()})
+        for fingerprint in [key for key in found if key in shown]:
             owners[fingerprint] = {
                 "fingerprint": fingerprint, "path": path, "role": base.role,
-                "language": base.language, "displayLine": list(current or {})[found_at],
-                "evidenceRole": "retained-baseline", "lines": (), "body": body,
+                "language": base.language, "displayLine": shown[fingerprint],
+                "evidenceRole": "retained-baseline", "lines": (), "body": bodies[fingerprint],
                 "kind": next((str(node["id"]).partition(":")[0] for node in snapshot.symbols(path)
-                              if node["startLine"] + 1 == list(current or {})[found_at]), "block"),
+                              if node["startLine"] + 1 == shown[fingerprint]), "block"),
             }
     return owners
+
+
+def _first_lines(lines: list[str], heads: dict[str, dict[str, list[str]]], skip=()) -> dict[str, int]:
+    """Each body's first whole-line match in lines, numbered from 1, compared only where its first line opens."""
+    found: dict[str, int] = {}
+    for index, line in enumerate(lines):
+        for fingerprint, body in heads.get(line, {}).items():
+            if fingerprint not in found and fingerprint not in skip and lines[index:index + len(body)] == body:
+                found[fingerprint] = index + 1
+    return found
 
 
 def _scan(snapshot: EvaluationSnapshot) -> tuple[list[dict[str, object]], list[str]]:
     """One canonicalized read per changed hunk, and the scopes it could not read."""
     scans, gaps = [], []
     for entry in snapshot.role_entries(*BASELINE_ROLES):
-        language = entry.classification.language
-        text = entry.current_text or ""
-        canonical = canonical_lines(text, language)
-        symbols = extract_symbols(entry.path, text, language, snapshot.symbols(entry.path))
         if entry.path not in snapshot.graph_files:
             gaps.append(f"{entry.path}: no snapshot-bound graph ranges")
             continue
-        # Every symbol edge, opening and closing: a block running out of one
-        # symbol into the next would span a boundary the contract forbids.
-        edges = {symbol.line for symbol in symbols} | {
-            symbol.line + len(symbol.content.splitlines()) for symbol in symbols}
-        role = entry.classification.role
+        language, role = entry.classification.language, entry.classification.role
+        canonical = snapshot.lines(entry.current_text or "")
+        # Each symbol's extent once, by its opening line. Every edge, opening
+        # and closing: a block running out of one symbol into the next would
+        # span a boundary the contract forbids.
+        opening, edges = {}, set()
+        for index, node in enumerate(node for node in snapshot.symbols(entry.path)
+                                     if 0 <= node["startLine"] <= node["endLine"] < len(canonical)):
+            # The node's lines as Git splits their joined text: a trailing empty line only ends the one before.
+            start, end = node["startLine"] + 1, node["endLine"]
+            extent = range(start, end + 2 - (canonical[end] == ""))
+            opening.setdefault(start, []).append((index, str(node["id"]).partition(":")[0], extent))
+            edges |= {extent.start, extent.stop}
         for hunk in entry.hunks:
             added = sorted({number for number, _ in hunk.added})
             scans.append({
                 "path": entry.path, "role": role, "language": language, "added": added,
                 "canonical": canonical, "starts": edges,
-                **_symbol_regions(entry.path, role, language, symbols, set(added), canonical),
+                **_symbol_regions(entry.path, role, language, sorted(
+                    symbol for number in added for symbol in opening.get(number, ())), set(added), canonical),
             })
     return scans, gaps
 
 
-def _symbol_regions(path: str, role: str, language: str, symbols: list, added: set[int], canonical: dict[int, str]) -> dict[str, list[dict[str, object]]]:
+def _symbol_regions(path: str, role: str, language: str, symbols: list, added: set[int], canonical: list[str]) -> dict[str, list[dict[str, object]]]:
     """Complete symbol bodies this one hunk added in full, and each body alone.
 
     A hunk that edited part of an existing helper did not add it, and joining
@@ -184,22 +183,21 @@ def _symbol_regions(path: str, role: str, language: str, symbols: list, added: s
     """
     regions: list[dict[str, object]] = []
     bodies: list[dict[str, object]] = []
-    for symbol in symbols:
-        start, suite = symbol.line, symbol.line + 1
-        extent = range(start, symbol.line + len(symbol.content.splitlines()))
-        if not all(number in added for number in extent):
+    for _, kind, extent in symbols:
+        start, suite = extent.start, extent.start + 1
+        # The body's line count once joined, as for the extent: a trailing empty line only ends the one before.
+        length = len(extent) - (canonical[extent.stop - 2] == "")
+        if not all(number in added for number in extent) or length < MIN_REGION_LINES:
             continue
-        body = "\n".join(canonical[number] for number in extent if number in canonical)
-        if len(body.splitlines()) < MIN_REGION_LINES:
-            continue
+        body = "\n".join(canonical[start - 1:extent.stop - 1])
         fingerprint = anchor("symbol", role, language, body)
         regions.append({
             "fingerprint": fingerprint, "path": path, "role": role, "language": language,
-            "displayLine": start, "lines": tuple(extent), "evidenceRole": "duplicate", "body": body, "kind": symbol.kind,
+            "displayLine": start, "lines": tuple(extent), "evidenceRole": "duplicate", "body": body, "kind": kind,
         })
         # A graph-bounded exact suffix, not a guessed language-specific body.
-        inner = "\n".join(canonical[number] for number in extent if number in canonical and number >= suite)
-        if len(inner.splitlines()) >= MIN_REGION_LINES:
+        if length - 1 >= MIN_REGION_LINES:
+            inner = "\n".join(canonical[suite - 1:extent.stop - 1])
             bodies.append({
                 "fingerprint": anchor("block", role, language, inner), "path": path, "role": role,
                 "language": language, "displayLine": suite, "lines": (),
@@ -215,18 +213,19 @@ def _blocks(scans: list[dict[str, object]], consumed: set[tuple[str, int]]) -> l
     already owns, so no block spans two hunks, two symbols, or a named copy.
     """
     scopes = _scopes(scans, consumed)
+    keys = [[_key(scan, lines, start, MIN_REGION_LINES) for start in range(len(lines) - MIN_REGION_LINES + 1)]
+            for scan, lines in scopes]
     windows: dict[str, list[tuple[int, int]]] = {}
-    for index, (scan, lines) in enumerate(scopes):
-        for start in range(len(lines) - MIN_REGION_LINES + 1):
-            windows.setdefault(_key(scan, lines, start, MIN_REGION_LINES), []).append((index, start))
+    for index, scope_keys in enumerate(keys):
+        for start, key in enumerate(scope_keys):
+            windows.setdefault(key, []).append((index, start))
 
     regions, covered = [], set()
-    for index, (scan, lines) in enumerate(scopes):
-        for start in range(len(lines) - MIN_REGION_LINES + 1):
+    for index, scope_keys in enumerate(keys):
+        for start, key in enumerate(scope_keys):
             if (index, start) in covered:
                 continue
-            positions = _disjoint(windows[_key(scan, lines, start, MIN_REGION_LINES)], covered)
-            if len(positions) < 2:
+            if len(windows[key]) < 2 or len(positions := _disjoint(windows[key], covered)) < 2:
                 continue
             length = MIN_REGION_LINES
             while _extends(scopes, positions, length):
@@ -234,12 +233,13 @@ def _blocks(scans: list[dict[str, object]], consumed: set[tuple[str, int]]) -> l
             for position, offset in positions:
                 found, found_lines = scopes[position]
                 covered.update((position, offset + step) for step in range(length))
+                body = _body(found_lines, offset, length)
                 regions.append({
-                    "fingerprint": anchor("block", str(found["role"]), str(found["language"]), _body(found_lines, offset, length)),
+                    "fingerprint": anchor("block", str(found["role"]), str(found["language"]), body),
                     "path": found["path"], "role": found["role"], "language": found["language"],
                     "displayLine": found_lines[offset][0], "evidenceRole": "duplicate",
                     "lines": tuple(number for number, _ in found_lines[offset : offset + length]),
-                    "body": _body(found_lines, offset, length),
+                    "body": body,
                 })
     return regions
 
@@ -255,9 +255,8 @@ def _scopes(scans: list[dict[str, object]], consumed: set[tuple[str, int]]) -> l
             if (cut or owned) and run:
                 scopes.append((scan, run))
                 run = []
-            # A blank or comment line carries no code, so it breaks no run.
-            if not owned and number in canonical:
-                run.append((number, canonical[number]))
+            if not owned:
+                run.append((number, canonical[number - 1]))
         if run:
             scopes.append((scan, run))
     return scopes
@@ -274,9 +273,9 @@ def _body(lines: list[tuple[int, str]], start: int, length: int) -> str:
 
 
 def _disjoint(positions: list[tuple[int, int]], covered: set[tuple[int, int]]) -> list[tuple[int, int]]:
-    """Occurrences that are still free and do not overlap each other."""
+    """Occurrences, in visitation order, that are still free and do not overlap each other."""
     kept: list[tuple[int, int]] = []
-    for index, start in sorted(positions):
+    for index, start in positions:
         if (index, start) in covered or (kept and kept[-1][0] == index and start < kept[-1][1] + MIN_REGION_LINES):
             continue
         kept.append((index, start))
@@ -385,16 +384,17 @@ def _owner_units(snapshot: EvaluationSnapshot, roles: tuple[str, ...]) -> tuple[
         if path not in snapshot.graph_files:
             gaps.append(path + ": no snapshot-bound graph symbols")
             continue
+        numbered, entry = snapshot.lines(text), snapshot.entry(path)
+        language = entry.classification.language if entry else snapshot.baseline_file(path, "base").language
         for node in snapshot.symbols(path):
-            lines = text.splitlines()[node["startLine"]:node["endLine"] + 1]
+            lines = numbered[node["startLine"]:node["endLine"] + 1]
             if not lines:
                 continue
             # Remove only the reported declaration name from the first line.
             # Equality is a source-overlap hint, not semantic equivalence.
             lines[0] = lines[0].replace(str(node["name"]), "<declared-name>", 1)
             units.append({"id": node["id"], "name": node["name"], "path": path, "line": node["startLine"] + 1,
-                          "role": "production", "language": (snapshot.entry(path).classification.language if snapshot.entry(path) else next(base.language for base in snapshot.baseline if base.path == path)),
-                          "changed": snapshot.entry(path) is not None, "kind": str(node["id"]).partition(":")[0], "calls": tuple(node.get("calls") or []),
+                          "role": "production", "language": language, "changed": entry is not None, "kind": str(node["id"]).partition(":")[0], "calls": tuple(node.get("calls") or []),
                           "implementation": "\n".join(lines), "weight": len(lines)})
     return units, len(paths), gaps
 
@@ -430,9 +430,7 @@ def find_owner_competition(
     for rule_id, roles in _OWNER_ROLES.items():
         # Capture/attribution failures hide any candidate; measurement gaps
         # stay with the owning role family.
-        hidden = list(streams["attribution"] + streams["capture"]) + sorted(
-            {gap for entry in snapshot.role_entries(*roles) for gap in entry.gaps}
-        )
+        hidden = list(streams["attribution"] + streams["capture"]) + snapshot.role_gaps(*roles)
         units, file_count, parse_gaps = _owner_units(snapshot, roles)
         groups = _owner_groups(units)
         retained = [
@@ -461,7 +459,7 @@ def find_owner_competition(
         graph_gaps = [gap for gap in (snapshot.graph_gap, coverage_gap) if gap]
         owner_gaps = hidden + parse_gaps + list(snapshot.gitnexus_warnings) + graph_gaps
         if any(unit["changed"] for unit in units):
-            owner_gaps += list(streams["baseline"] + streams["baseline_scope"])
+            owner_gaps += list(streams["baseline"])
         owner_gaps = tuple(dict.fromkeys(owner_gaps))
         applied, rule_resolved, consumed, notes = _apply_dispositions(
             snapshot, rule_id, records, rule_candidates, not owner_gaps
@@ -555,21 +553,20 @@ def _captured_text(snapshot: EvaluationSnapshot, path: str, side: str) -> str | 
     entry = snapshot.entry(path)
     if entry is not None:
         return entry.base_text if side == "base" else entry.current_text
-    for base in snapshot.baseline:
-        if (base.path if side == "base" else snapshot.renamed_to.get(base.path, base.path)) == path:
-            return base.text
-    return None
+    base = snapshot.baseline_file(path, side)
+    return None if base is None else base.text
 
 
 def _anchor_line(snapshot: EvaluationSnapshot, path: str, side: str, ref: dict[str, object]) -> int | None:
     text = _captured_text(snapshot, path, side)
     if text is None:
         return None
+    lines = snapshot.lines(text)
     if isinstance(content := ref.get("content"), str) and content.strip():
-        return next((number for number, line in enumerate(text.splitlines(), 1) if line.strip() == content.strip()), None)
+        return next((number for number, line in enumerate(lines, 1) if line.strip() == content.strip()), None)
     if side == "base":
         symbol = ref.get("symbol")
-        matches = [number for number, line in enumerate(text.splitlines(), 1)
+        matches = [number for number, line in enumerate(lines, 1)
                    if isinstance(symbol, str) and re.search(r"(?<!\w)" + re.escape(symbol) + r"(?!\w)", line)]
     else:
         matches = [node["startLine"] + 1 for node in snapshot.symbols(path) if node["name"] == ref.get("symbol")]
@@ -650,8 +647,8 @@ def _record_problem(snapshot: EvaluationSnapshot, record: dict[str, object]) -> 
 
 
 def _path_known_unread(snapshot: EvaluationSnapshot, path: str) -> bool:
-    return any(base.text is None and snapshot.renamed_to.get(base.path, base.path) == path
-               for base in snapshot.baseline)
+    base = snapshot.baseline_file(path, "candidate")
+    return base is not None and base.text is None
 
 
 def _apply_dispositions(
@@ -755,14 +752,13 @@ def _record_finding(
     state: str,
     extra: dict[str, object] | None = None,
 ) -> Finding:
-    stored = {entry.path: entry.classification for entry in snapshot.entries}
     regions = []
     for path, line, ref in sorted(present, key=lambda item: (item[0], item[1])):
-        classification = stored.get(path)
-        role = classification.role if classification else next(
-            (base.role for base in snapshot.baseline if snapshot.renamed_to.get(base.path, base.path) == path), "unknown")
+        classification = entry.classification if (entry := snapshot.entry(path)) else None
+        role = classification.role if classification else getattr(
+            snapshot.baseline_file(path, "candidate"), "role", "unknown")
         language = classification.language if classification else "other"
-        resolved = (_captured_text(snapshot, path, "candidate") or "").splitlines()
+        resolved = snapshot.lines(_captured_text(snapshot, path, "candidate") or "")
         content = resolved[line - 1].strip() if line <= len(resolved) else str(ref.get("symbol") or ref.get("content") or path)
         regions.append({
             "path": path, "role": role, "language": language, "displayLine": line,

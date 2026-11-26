@@ -10,15 +10,15 @@ before invoking `$repo-production-workflow`, creating its slug/state, or
 editing. Enter it yourself by running, as the turn's last action:
 `python3 "$HOME/.codex/skills/repo-production-workflow/scripts/codex-relocate" <absolute whitespace-free worktree>`
 Select a task branch before workflow state or edits. Never edit the
-main/shared checkout or clobber another agent's state or files.
+main/shared checkout or clobber another agent's state or files. Never reread `$`-named skills.
 
 Invoke `$repo-production-workflow` first, only when production changes are required
 (code, config, runtime, deploy, generated source, or production behavior). It owns
 phase order, evidence, independent review, advisor checks, and delivery. Do not
 jump from Repo Context Forge straight to edits.
 
-`$production-code` owns the comparison procedure. Use `$diagnose` when an
-observed failure needs causal investigation.
+`$tdd` owns the original/candidate comparison. Use `$diagnose` only when a
+repair or a raised issue stays unresolved.
 
 Docs-only work creates no workflow or slug. Verify checkout/branch, inspect files
 directly, edit minimally, clean up, run diff checks, and after any required review,
@@ -29,8 +29,7 @@ handoff.
 
 - Escalate to `$repo-large-implementation` before coding when work needs a new
   tracked plan, branch strategy, remediation map, or multi-PR coordination.
-- Target ~500 net lines of human-authored code per PR. `$delivery-governance`
-  owns measurement and the 1,000-net-line split threshold; shrink, split, or
+- Keep each PR within `$delivery-governance`'s review budget; shrink, split, or
   consolidate oversized scope before coding.
 - Execute against the governing artifact: requirements, constraints and preserved behavior bind; proposed mechanisms remain revisable unless explicitly required. Approval does not change authority. Keep its checklist current; do not re-invoke `$execution-planning` for an execution-only pass.
 - `$production-preflight` owns Module shape, reuse-before-new, and shallow-helper
@@ -45,6 +44,10 @@ Repo Context Forge analysis copy. For codex-skills installation, follow
 - State assumptions before implementing; surface materially different readings
   of the request and simpler approaches. Code is truth: wording about behavior the
   request keeps summarizes the original code, so the original's result stands.
+  When an instruction file or doc disagrees with the code, trace the code to the
+  real owner and follow it; the doc alone never justifies changing code. Fix a
+  stale doc in the change's scope, report any other mismatch, and name each in
+  your final reply. The request, its governing artifact and these rules still bind.
   For new behavior, the code or engine that already defines a term is its
   authority: probe the new code against that owner's result.
   Replacements and bypasses must preserve the owner's supported protocol behavior,
@@ -55,12 +58,12 @@ Repo Context Forge analysis copy. For codex-skills installation, follow
 
 ## Minimal Whole-System Cost
 
-- Performance is a requirement: the objective is the minimal whole-system cost for the required behavior. Ask what the change costs the person using it: they demand bare-metal performance with no regressions. A measured or obvious cost in code the change touches or its operation runs through, including behavior intersecting it, is part of the change. Include every optimization whose measured cost is less than what it saves, in lines, in work on every operation it touches and in stored data. A cost stays only with a measurement showing its cheapest removal costs more.
+- Performance is a requirement: the objective is the minimal whole-system cost for the required behavior. Ask what the change costs the person using it: they demand bare-metal performance with no regressions. A measured or obvious cost in code the change touches or its operation runs through, including behavior intersecting it, is part of the change. Include every optimization whose measured cost is less than what it saves, in `$delivery-governance` size, in work on every operation it touches and in stored data. A cost stays only with a measurement showing its cheapest removal costs more.
 - Assume your first implementation is bloated. Find the best justified whole-system design for the objective, including production code,
   tests, scripts, documentation, maintenance and execution; keep only what it needs while preserving required behavior and proof. Retain real
   attack probes; cut redundant scaffolding and mocked unit-test bloat from this change.
 - Every change must remove unnecessary workflow ceremony. Reviewer-requested
-  follow-up commits must reduce net lines of code unless a demonstrated lower whole-system cost at the same required behavior justifies necessary growth.
+  follow-up commits must reduce `$delivery-governance` size unless a demonstrated lower whole-system cost at the same required behavior justifies necessary growth.
 - Preserve required behavior and proof. Every changed line must serve the request; lowering the whole-system cost of code the change touches serves it.
 - Patch size, verification effort and the kind of change (a cache, a stored field, a schema version, a wider edit) are not measurements.
 

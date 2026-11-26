@@ -63,7 +63,7 @@ owns, and no review-local plan may narrow that surrounding surface.
 - For existing-PR remediation, use one explicit implementation checkout and realign that exact checkout to the live PR head before editing.
 - Detached review worktrees are for inspection only unless they are deliberately realigned and used as the implementation checkout.
 - Keep active dependent stack depth as low as possible. If the plan would create more than `3` active dependent PRs, stop and regroup.
-- Keep each PR near the review budget (target ~500 net lines; measurement and split threshold in the delivery-governance skill).
+- Keep each PR near delivery-governance's review budget.
 - If a planned or active PR is likely to exceed the split threshold, stop adding scope and apply delivery-governance's split threshold rule.
 - When drift appears, preserve behavior, not branch archaeology.
 
@@ -76,7 +76,7 @@ Before implementation edits begin, the governing design must define:
 - target branch
 - commit structure
 - PR structure and ownership map
-- estimated net-line budget per PR, including a split plan for any slice likely to exceed the split threshold
+- estimated size per PR, with a split plan for any slice likely to exceed delivery-governance's split threshold
 - verification gates per PR
 - active branch order
 - stack depth limit
