@@ -32,7 +32,7 @@ The repository-scoped SQLite event ledger remembers accepted transitions, logica
 ## Continuation
 
 Each operation's result names the next step. Where `next.tool` is set, call that
-tool with the checkout as `cwd` and `next.args` as its `args`, filling the `<…>`
+tool with `next.args` as its `args`, filling the `<…>`
 placeholders `next.input` describes: it runs the step to its end and returns the
 result, so there is nothing to wait on or poll. Without a tool, `next.input` names
 the judgment or delegation still needed. Retain the returned evidence IDs.
@@ -64,9 +64,8 @@ Draft the two fields with `production-preflight`; the draft owns the contract an
 
 Submit the exact draft as the next step's `--preflight-file`; after `--`, pass only user
 instructions given after `begin`, each line verbatim after `> `.
-The lead checks deletion claims against every original
-outcome controlled by the affected logic and corrects false premises. The advisor
-then finalises and approves the draft in the same session; that consult records it.
+The advisor investigates the same operation, finds further savings, and finalises and approves the draft in that one call.
+The lead builds the approved draft: its first implementation meets every approved remaining count on the whole operation.
 
 ### 5. One recorded preflight
 

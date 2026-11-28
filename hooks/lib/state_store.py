@@ -13,7 +13,7 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
-from typing import Iterable, Iterator
+from typing import Iterator
 
 import fcntl
 
@@ -32,7 +32,7 @@ _EXECUTION = ContextVar("comparison_execution", default=None)
 
 
 @contextlib.contextmanager
-def _comparison_scope():
+def comparison_scope():
     if _EXECUTION.get() is not None:
         yield _EXECUTION.get()
         return
@@ -51,6 +51,9 @@ def _comparison_scope():
                     finish()
             finally:
                 _EXECUTION.reset(token)
+
+
+_comparison_scope = comparison_scope
 
 
 def repo_state_dir(identity: RepoIdentity) -> Path:
@@ -210,8 +213,8 @@ def _write_candidate_tree(identity: RepoIdentity) -> str:
             Path(handle.name).unlink(missing_ok=True)
 
 
-@_comparison_scope()
-def _active_candidate_tree(identity: RepoIdentity) -> str:
+@comparison_scope()
+def active_candidate_tree(identity: RepoIdentity) -> str:
     scope = _EXECUTION.get()
     if identity.root in scope.setdefault("candidates", {}):
         return scope["candidates"][identity.root]
@@ -223,10 +226,13 @@ def _active_candidate_tree(identity: RepoIdentity) -> str:
     return first
 
 
+_active_candidate_tree = active_candidate_tree
+
+
 def _candidate_matches(identity: RepoIdentity, expected: str) -> bool:
     scope = _EXECUTION.get()
     if scope is None or identity.root not in scope.get("candidates", {}):
-        return _active_candidate_tree(identity) == expected
+        return active_candidate_tree(identity) == expected
     if scope["candidates"][identity.root] != expected:
         return False
     env = {**os.environ, "GIT_INDEX_FILE": scope["indices"][identity.root]}
@@ -239,10 +245,6 @@ def _candidate_matches(identity: RepoIdentity, expected: str) -> bool:
 
 def _paths(identity: RepoIdentity, *args: str) -> list[str]:
     return sorted(os.fsdecode(item) for item in _git(identity, *args).split(b"\0") if item)
-
-
-def untracked_paths(identity: RepoIdentity) -> list[str]:
-    return _paths(identity, "ls-files", "--others", "--exclude-standard", "-z")
 
 
 def analysis_unchanged(identity: RepoIdentity, before: str, after: str) -> bool:
@@ -260,14 +262,10 @@ def analysis_unchanged(identity: RepoIdentity, before: str, after: str) -> bool:
         return False
 
 
-def is_docs_or_scratch(path: str) -> bool:
-    normalized = path.replace("\\", "/")
-    parts = set(Path(normalized).parts)
-    return Path(normalized).suffix.lower() in DOC_SUFFIXES or bool(parts & SCRATCH_PARTS) or normalized.startswith("docs/")
-
-
 def is_reviewable_path(path: str) -> bool:
-    return not is_docs_or_scratch(path.replace("\\", "/"))
+    normalized = path.replace("\\", "/")
+    p = Path(normalized)
+    return not (p.suffix.lower() in DOC_SUFFIXES or bool(set(p.parts) & SCRATCH_PARTS) or normalized.startswith("docs/"))
 
 
 def _path_policy_module() -> ModuleType | None:
@@ -296,10 +294,6 @@ def is_governance_path(path: str) -> bool:
         or normalized.startswith("skills/")
         or normalized.startswith("docs/agents/")
     )
-
-
-def reviewable_paths(paths: Iterable[str]) -> list[str]:
-    return sorted({path for path in paths if is_reviewable_path(path)})
 
 
 def _file_mode(path: Path) -> str | None:
@@ -354,9 +348,7 @@ def _gitlink_entries(identity: RepoIdentity, listing: list[bytes]) -> dict[str, 
     Only the commit is recorded. Uncommitted content inside an initialised
     submodule belongs to that repository, not to this one's reviewable surface.
     """
-    paths = reviewable_paths(
-        os.fsdecode(entry.split(b"\t", 1)[1]) for entry in listing if entry.startswith(b"160000 ")
-    )
+    paths = sorted({name for entry in listing if entry.startswith(b"160000 ") and is_reviewable_path(name := os.fsdecode(entry.split(b"\t", 1)[1]))})
     entries = {}
     for path in paths:
         try:
@@ -380,7 +372,8 @@ def tree_manifest(identity: RepoIdentity) -> dict[str, str]:
     """
     listing = _git(identity, "ls-files", "-s", "-z").split(b"\0")
     tracked = [os.fsdecode(entry.split(b"\t", 1)[1]) for entry in listing if entry]
-    candidates = reviewable_paths([*tracked, *untracked_paths(identity)])
+    untracked = _paths(identity, "ls-files", "--others", "--exclude-standard", "-z")
+    candidates = sorted({path for path in (*tracked, *untracked) if is_reviewable_path(path)})
     modes = {path: _file_mode(Path(identity.root) / path) for path in candidates}
     present = [path for path in candidates if modes[path] in {"100644", "100755"}]
     manifest = _gitlink_entries(identity, listing)

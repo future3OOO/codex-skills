@@ -23,11 +23,13 @@ import sys
 import threading
 from contextlib import redirect_stdout
 from pathlib import Path
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-TOOL = {"name": "run", "description": "Run the active workflow pass's next step for the repository at `cwd` to its end and return its whole output. "
-        "`args`: the arguments the step's `input` names, or another workflow.py verb with its arguments (begin, summary, status, tdd, verify, consult, context).",
-        "inputSchema": {"type": "object", "required": ["cwd"], "properties": {
+TOOL = {"name": "run", "description": "Run the active workflow pass's next step in this session's checkout to its end and return its whole output. "
+        "`args`: empty, or the arguments the last reply's `next` names; `begin --slug NAME` starts a pass.",
+        "inputSchema": {"type": "object", "properties": {
             "cwd": {"type": "string"}, "args": {"type": "array", "items": {"type": "string"}}}}}
 
 
@@ -66,7 +68,7 @@ def lead(args: list[str]) -> int:
 
 
 def serve() -> None:
-    from hooks.lib.command_runner import emit_json, run
+    from hooks.lib.command_runner import run
     from hooks.lib.repo_identity import RepoIdentityError, resolve_repo_identity
     from hooks.lib.workflow_state import LedgerError, abandon, operation_receipt
 
@@ -78,24 +80,21 @@ def serve() -> None:
     asked: dict[str, list] = {}  # a question to the user by its request id: [answered, the host's result]
     host: dict = {}  # the capabilities the host declared
     lock, finishing, writer = threading.Lock(), threading.Lock(), None
-    def send(ident: object, message, given: bytes = b"") -> None:
-        def write(body="", commit=None):
-            nonlocal writer
-            wire = memoryview((json.dumps({"jsonrpc": "2.0", "id": ident, **(message(body) if callable(message) else message)}) + "\n").encode())
-            with lock:
-                if commit:
-                    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGPIPE})
-                    writer = threading.current_thread()  # published before any write; retired under finishing
-                try:
-                    while wire: wire = wire[os.write(1, wire):]
-                    if commit: commit()
-                except OSError:
-                    if not wire or not os.path.sameopenfile(0, 1): raise  # not the write deliberately interrupted at input EOF
-                finally:
-                    if commit:
-                        with finishing: writer = None
-        if given: emit_json(*json.loads(given), send=write)
-        else: write()
+    def send(ident: object, message: dict) -> None:
+        nonlocal writer
+        wire = memoryview((json.dumps({"jsonrpc": "2.0", "id": ident, **message}) + "\n").encode())
+        with lock:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGPIPE})
+            writer = threading.current_thread()  # published before any write; retired under finishing
+            try:
+                while wire:
+                    wire = wire[os.write(1, wire):]
+            except OSError:
+                if not wire or not os.path.sameopenfile(0, 1):
+                    raise  # not the write deliberately interrupted at input EOF
+            finally:
+                with finishing:
+                    writer = None
 
     def ask(message: str, cancel: threading.Event) -> str:
         """The user's answer, as the host asks them: accept only when they answer yes, else decline or cancel; unavailable
@@ -117,34 +116,38 @@ def serve() -> None:
             return "accept" if (answer.get("content") or {}).get("abandon") is True else "decline"
         return "decline" if answer.get("action") == "decline" else "cancel"
 
-    def call(ident: object, arguments: dict, cancel: threading.Event) -> None:
-        with os.fdopen(os.memfd_create("workflow-given"), "rb") as held:
-            try:
-                cwd, args, suffix = arguments.get("cwd"), arguments.get("args", []), ""
-                if not isinstance(cwd, str) or not isinstance(args, list) or not all(isinstance(value, str) for value in args):
-                    raise ValueError("run takes cwd, a path, and args, a list of strings")
-                if not args or args[0].startswith("-"):
-                    args = ["next", *args]
-                env = environment
-                if args[0] == "begin":  # it reads the calling session's opening message by CODEX_THREAD_ID; with no single session, none
-                    thread = session(os.getppid())
-                    env = {key: value for key, value in environment.items() if key != "CODEX_THREAD_ID"} | ({"CODEX_THREAD_ID": thread} if thread else {})
-                identity = resolve_repo_identity(cwd)
-                if args == ["abandon"]:  # the user is asked, by the host, whether to end the open pass; it ends here only on their acceptance
-                    raw, code, _ = run([sys.executable, __file__, "status", "--fields", "slug,phase,workflowId"], identity, float("inf"), env, cancel)
-                    state = json.loads(raw) if not code else {}
-                    answer = ask(f"Abandon workflow pass {state['slug']} in {identity.root}? It ends without completing; its evidence stays.",
-                                 cancel) if state.get("phase") not in {None, "complete", "abandoned"} else None
-                    ended = abandon(identity, answer, state.get("workflowId"))
-                    code, text = 0, json.dumps(operation_receipt(ended, identity, abandoned=ended["abandoned"]), sort_keys=True)
-                else:
-                    raw, code, _ = run([sys.executable, __file__, *args], identity, float("inf"), env | {"CODEX_WORKFLOW_HELD": f"/proc/{os.getpid()}/fd/{held.fileno()}"}, cancel)
-                    text, suffix = raw.decode(errors="replace"), f"exit status {code}" if code else ""
-            except (RepoIdentityError, LedgerError, ValueError, OSError) as exc:
-                code, text = 2, f"error: {exc}"
-            running.pop(ident, None)
-            if not cancel.is_set():
-                send(ident, lambda body: {"result": {"content": [{"type": "text", "text": text + body + suffix}], "isError": bool(code)}}, held.read())
+    def call(ident: object, params: dict, cancel: threading.Event) -> None:
+        try:
+            arguments = params.get("arguments") or {}
+            sandbox = (params.get("_meta") or {}).get("codex/sandbox-state-meta") or {}
+            raw_cwd = str(sandbox.get("sandboxCwd") or "")
+            parsed = urlparse(raw_cwd) if raw_cwd else None
+            cwd = (url2pathname(parsed.path) if parsed and parsed.scheme == "file" else raw_cwd) or arguments.get("cwd")
+            args, suffix = arguments.get("args", []), ""
+            if not isinstance(cwd, str) or not cwd or not isinstance(args, list) or not all(isinstance(value, str) for value in args):
+                raise ValueError("run requires a checkout from codex/sandbox-state-meta or explicit cwd, and args as a list of strings")
+            if not args or args[0].startswith("-"):
+                args = ["next", *args]
+            env = environment
+            if args[0] == "begin":  # it reads the calling session's opening message by CODEX_THREAD_ID; with no single session, none
+                thread = session(os.getppid())
+                env = {key: value for key, value in environment.items() if key != "CODEX_THREAD_ID"} | ({"CODEX_THREAD_ID": thread} if thread else {})
+            identity = resolve_repo_identity(cwd)
+            if args == ["abandon"]:  # the user is asked, by the host, whether to end the open pass; it ends here only on their acceptance
+                raw, code, _ = run([sys.executable, __file__, "status", "--fields", "slug,phase,workflowId"], identity, float("inf"), env, cancel)
+                state = json.loads(raw) if not code else {}
+                answer = ask(f"Abandon workflow pass {state['slug']} in {identity.root}? It ends without completing; its evidence stays.",
+                             cancel) if state.get("phase") not in {None, "complete", "abandoned"} else None
+                ended = abandon(identity, answer, state.get("workflowId"))
+                code, text = 0, json.dumps(operation_receipt(ended, identity, abandoned=ended["abandoned"]), sort_keys=True)
+            else:
+                raw, code, _ = run([sys.executable, __file__, *args], identity, float("inf"), env, cancel)
+                text, suffix = raw.decode(errors="replace"), f"exit status {code}" if code else ""
+        except (RepoIdentityError, LedgerError, ValueError, OSError) as exc:
+            code, text = 2, f"error: {exc}"
+        running.pop(ident, None)
+        if not cancel.is_set():
+            send(ident, {"result": {"content": [{"type": "text", "text": text + suffix}], "isError": bool(code)}})
 
     for line in messages:
         try:
@@ -158,12 +161,13 @@ def serve() -> None:
             waiting[0].set()
         elif method == "tools/call":
             cancel = running[ident] = threading.Event()
-            threading.Thread(target=call, args=(ident, params.get("arguments") or {}, cancel), daemon=True).start()
+            threading.Thread(target=call, args=(ident, params, cancel), daemon=True).start()
         elif method == "notifications/cancelled":
             running.get(params.get("requestId"), threading.Event()).set()
         elif method == "initialize":
             host.update(params.get("capabilities") or {})
-            send(ident, {"result": {"protocolVersion": params.get("protocolVersion"), "capabilities": {"tools": {}},
+            send(ident, {"result": {"protocolVersion": params.get("protocolVersion"),
+                                   "capabilities": {"tools": {}, "experimental": {"codex/sandbox-state-meta": {}}},
                                    "serverInfo": {"name": "workflow", "version": "1"}}})
         elif method == "tools/list":
             send(ident, {"result": {"tools": [TOOL]}})

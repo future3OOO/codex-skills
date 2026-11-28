@@ -33,8 +33,7 @@ work names the full surrounding surface.
 ### `authoritativeContract`
 
 State required outcomes, preservation obligations, applicable constraints and their sources.
-The lead checks the advisor's source claims before the advisor finalizes the draft. Keep unresolved predictions
-visible. Preserve required outcomes rather than a proposed mechanism's intermediate
+Keep unresolved predictions visible. Preserve required outcomes rather than a proposed mechanism's intermediate
 state. TDD revisits those responsibilities against the actual diff.
 
 Before choosing an implementation or writing tests, investigate each behavioral

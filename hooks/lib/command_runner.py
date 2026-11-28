@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -14,10 +16,19 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .repo_identity import RepoIdentity
-from .state_store import read_json, utc_timestamp
+from .state_store import utc_timestamp
 
 MAX_CAPTURE = 16000
-HELD = os.environ.pop("CODEX_WORKFLOW_HELD", None)  # where the tool relaying this call takes what its reply gives; nothing this call starts inherits it
+_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z_0-9]*=")
+_QUOTED_OR_VAR_RE = re.compile(r"'[^']*'|\\.|\"(?:\\.|[^\"\\])*\"|\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
+_DQUOTE_PART_RE = re.compile(r"\\(.)|\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
+_OWNED_ENV = frozenset({
+    "SHLVL", "_", "PWD", "OLDPWD", "PYTHONHOME", "TMPDIR", "CODEX_WORKFLOW_STATE_ROOT", "PYTHONDONTWRITEBYTECODE",
+    "CODEX_TOOL_CALL_ID", "CODEX_WORKFLOW_EXEC_TRACE", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_CI",
+    "CODEX_VERSION", "CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS", "ADVISOR_ACTIVE", "CODEX_ADVISOR_ACTIVE",
+    "ADVISOR_PHASE", "CODEX_WORKFLOW_HELD", "GH_PAGER", "GIT_PAGER", "PAGER", "NO_COLOR", "LC_ALL", "LC_CTYPE",
+})
+_PARSED_CACHE: dict[tuple[str, str, str], tuple[tuple[str, ...], int, int, dict[str, str], str]] = {}
 TERM_GRACE_SECONDS = 0.2
 KILL_GRACE_SECONDS = 0.2
 GROUP_POLL_SECONDS = 0.05
@@ -25,6 +36,84 @@ GROUP_POLL_SECONDS = 0.05
 
 def _interrupt(signum, frame):
     raise KeyboardInterrupt
+
+
+def base_environment() -> dict[str, str]:
+    """Clean subprocess environment stripped of workflow/harness-owned variables."""
+    return {**{key: value for key, value in os.environ.items() if key not in _OWNED_ENV and not key.startswith("CODEX_ADVISOR_")},
+            "SHLVL": "0", "PYTHONDONTWRITEBYTECODE": ""}
+
+
+def _join_shell_command(assignments: dict[str, str], exec_words: tuple[str, ...] | list[str]) -> str:
+    """Format leading `NAME=VALUE` assignments with value-only quoting so bash interprets them as assignments."""
+    return " ".join([*(f"{k}={shlex.quote(v)}" for k, v in assignments.items()), *map(shlex.quote, exec_words)])
+
+
+def _expand_pass_vars(text: str, pass_vars: dict[str, str]) -> str:
+    """Expand only explicit pass variables respecting shell single/double quotes and POSIX backslash escapes."""
+    if "$" not in text:
+        return text
+    def sub_dquote(m: re.Match[str]) -> str:
+        if m.group(1) == "$":
+            return '"\'$\'"'  # POSIX inside "...": \$ yields literal $ without passing a backslash to shlex
+        val = pass_vars.get(m.group(2) or m.group(3) or "")
+        return m.group(0) if val is None else val.replace("\\", "\\\\").replace('"', '\\"')
+    def sub_token(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        if tok[0] == '"':
+            return '"' + _DQUOTE_PART_RE.sub(sub_dquote, tok[1:-1]) + '"'
+        val = pass_vars.get(m.group(1) or m.group(2) or "")
+        return tok if val is None else shlex.quote(val)
+    return _QUOTED_OR_VAR_RE.sub(sub_token, text)
+
+
+def parse_case_command(
+    identity: RepoIdentity, text: str, scratch: str | None = None, *, require: bool = False,
+) -> tuple[tuple[str, ...], tuple[str, ...], dict[str, str], str]:
+    """Parse and bind a case command once, caching both incoming and bound forms.
+
+    Only explicit pass variables (PWD, REPO_ROOT, and SCRATCH/scratchPath/SCRATCH_PATH
+    when `scratch` is given) expand; all other `$VAR` references remain literal.
+    Returns `(full_words, exec_words, leading_assignments, bound_command_text)`.
+    """
+    effective_scratch = (scratch or "") if "$" in text else ""
+    key = (identity.root, effective_scratch, text)
+    cached = _PARSED_CACHE.get(key)
+    if cached is None:
+        pass_vars = {"PWD": identity.root, "REPO_ROOT": identity.root}
+        if effective_scratch:
+            pass_vars.update(SCRATCH=effective_scratch, scratchPath=effective_scratch, SCRATCH_PATH=effective_scratch)
+        words = tuple(shlex.split(_expand_pass_vars(text, pass_vars)))
+        leading = next((i for i, word in enumerate(words) if not _ASSIGN_RE.match(word)), len(words))
+        env_pos = next((i for i in range(1, len(words)) if not _ASSIGN_RE.match(words[i])), len(words)) if words and Path(words[0]).name == "env" else leading
+        assignments = dict(word.split("=", 1) for word in words[:leading])
+        bound = _join_shell_command(assignments, words[leading:])
+        cached = (words, leading, env_pos, assignments, bound)
+        if len(_PARSED_CACHE) > 2048:
+            _PARSED_CACHE.clear()
+        _PARSED_CACHE[key] = cached
+        _PARSED_CACHE[(identity.root, "" if "$" not in bound else effective_scratch, bound)] = cached
+    words, leading, env_pos, assignments, bound = cached
+    if "WORKFLOW_CASE" in assignments:
+        raise ValueError(f"WORKFLOW_CASE is retired: {bound}: tdd --correct its items to a command that prints WORKFLOW_RESULT=<JSON> and WORKFLOW_METRICS=<JSON counts by item id>")
+    if require and env_pos == len(words):
+        raise ValueError("probe command must name an executable")
+    return words, words[leading:], dict(assignments), bound
+
+
+def case_environment(identity: RepoIdentity, text: str, scratch: str | None = None) -> tuple[list[str], dict[str, str], dict[str, str]]:
+    """Bound command words after leading assignments, those assignments, and the runner environment."""
+    _, exec_words, assignments, _ = parse_case_command(identity, text, scratch)
+    environment = base_environment() | assignments
+    environment["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(
+        os.path.normpath(os.path.join(identity.root, entry)) for entry in (identity.root, *environment.get("PYTHONPATH", "").split(os.pathsep))))
+    return list(exec_words), assignments, environment
+
+
+def display_case_command(identity: RepoIdentity, text: str, scratch: str | None = None) -> str:
+    """The command, including the import path its processes inherit from the runner."""
+    words, assignments, environment = case_environment(identity, text, scratch)
+    return _join_shell_command({**assignments, "PYTHONPATH": environment["PYTHONPATH"]}, words)
 
 
 @contextmanager
@@ -148,27 +237,14 @@ def run_entry(raw: bytes, exit_code: int, timed_out: bool, **fields: object) -> 
     }
 
 
-def emit_json(value: object, given: tuple[str, str, str] | None = None, *, sort_keys: bool = True, send=None) -> None:
-    """Choose and record at the final write. Only a relay's pending first package needs that choice handed along."""
-    remember = given and (lambda: Path(HELD).write_text(json.dumps((None, given)), encoding="utf-8") if HELD else record(*given))
-    (send or print_output)("" if send and value is None else json.dumps(value, sort_keys=sort_keys) + "\n", remember)
+def emit_json(value: object, *, sort_keys: bool = True) -> None:
+    print_output(json.dumps(value, sort_keys=sort_keys) + "\n")
 
 
-def record(path: str, before: str, after: str) -> None:
-    """Write `after`, what a delivered reply gave its reader. A reply recorded since `before` was read keeps all this one did not change."""
-    if before != (Path(path).read_text(encoding="utf-8", errors="replace") if os.path.exists(path) else ""):
-        kept, old = read_json(Path(path)) or {}, json.loads(before or "{}")
-        after = json.dumps({key: kept.get(key, value) if old.get(key, type(value)()) == value else value if not isinstance(value, dict) else {**{name: entry for name, entry in kept.get(key, {}).items() if name in value or name not in old.get(key, {})},
-                            **{name: entry for name, entry in value.items() if old.get(key, {}).get(name) != entry}} for key, value in json.loads(after).items()}, sort_keys=True)
-    Path(path).write_text(after, encoding="utf-8")
-
-
-def print_output(raw: str | bytes, commit=None) -> None:
+def print_output(raw: str | bytes) -> None:
     if not (text := raw if isinstance(raw, str) else _tail(raw)): return
     try:
         print(text, end="" if text.endswith("\n") else "\n", flush=isinstance(raw, str))
     except OSError:
         with open(os.devnull, "wb") as sink:
             os.dup2(sink.fileno(), sys.stdout.fileno())
-    else:
-        if commit: commit()

@@ -15,10 +15,9 @@ The advisor designs against [Production Preflight's frozen evaluation and archit
 checking preservation against executed original results and challenging change expectations and costs.
 
 The advisor derives required work and outcomes using the proposed owners and reuse
-paths as inputs, and proposes the performance cases with their bounds. The lead checks
-its source claims and updates the draft, listing those cases' commands in it. Resume
-with `--reconsult` for the advisor to
-finalise and approve it. Preflight is exactly these two consultations in one advisor session:
+paths as inputs, and proposes the performance cases with their bounds. A changes-required
+answer resumes the same session at once with `--reconsult`, where the advisor finalises
+and approves the draft; the lead does not revise between them. Preflight is exactly these two consultations:
 the second completes and records the draft, so `approved` is its only verdict and a third is refused.
 The first consult receives the whole draft. Reconsults send its delta with both
 content identities; failed results keep that base. A resumed consult, preflight or
