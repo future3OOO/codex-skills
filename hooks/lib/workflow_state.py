@@ -1289,7 +1289,7 @@ def _review_entries(
     rejected: dict[str, JsonObject], earned: dict[str, float],
 ) -> list[JsonObject]:
     """Each map item as a reviewer or advisor reads it: its obligation, its comparison's results, command and failure
-    output, and its decline, a settled one without its output, command and reason. Tree, run and probe-tree labels
+    output, and its decline, a settled one without its output and command (retaining bounded reason). Tree, run and probe-tree labels
     change with every candidate and stay in the evidence read; `proof` changes when a recorded assertion, test input or
     execution input does: the original arms' execution keys and every arm's input digest. Identical displayed proof or
     decline renders once; each later owner names the first."""
@@ -1304,11 +1304,14 @@ def _review_entries(
             entry.pop("boundaryInputs", None)
         if (rejection := rejected.get(eid)) is not None:
             pending = rejection.get("status") == "pending"
-            shown = {key: value for key, value in behavior_map.rejection_view(rejection).items() if (key, value) != ("exitCode", 0)
-                     and key not in ("target", "kind", "claim", *(() if pending else ("output", "command", "reason")))}
+            omit = ("target", "kind", "claim", *(() if pending else ("output", "command")))
+            key_fields = {key: value for key, value in rejection.items() if (key, value) != ("exitCode", 0) and key not in omit}
+            shown = {key: value for key, value in behavior_map.rejection_view(rejection).items() if (key, value) != ("exitCode", 0) and key not in omit}
+            if not pending and shown.get("reason"):
+                shown["reason"] = behavior_map.bounded_excerpt(str(shown["reason"]), limit=120)
             if shown.get("command"):
                 shown["command"] = compact_case_command(identity, str(shown["command"]), scratch)
-            owner = declines.setdefault(_canonical(shown), eid)
+            owner = declines.setdefault(_canonical(key_fields), eid)
             entry["rejection"] = shown if owner == eid else {"sameRejectionAs": owner}
         if run := item.get("comparison"):
             own = (run.get("counts") or {}).get(eid)

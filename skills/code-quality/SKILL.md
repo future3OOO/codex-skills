@@ -13,6 +13,8 @@ diff, contract and concrete proof. `AGENTS.md` owns the hard invariants.
 
 For a first design, run the original production operation under its profiler on a representative input, once: in a governed pass the preflight advisor does it and binds that measurement as each cost's case, which the lead implements against and reuses. For Python, use `cProfile` on the call and read the busiest internal functions in `pstats`. Follow the expensive operation to every caller that repeats it on this workload. Record the work at those sites and the count that must remain after the first implementation. For a reusable index, measure construction once and lookups at the observed reuse frequency.
 
+Derive the information and work each result actually needs, find where existing owners already provide it, and do work that depends only on stored data once where the data is stored rather than on each read. Attribute the dominant work to its term—removing a smaller or unrelated term never excuses leaving the dominant cost. Measure real internal work inside existing machinery and collaborators, never wrapper pass-counts. Name the smallest owning edit that removes each material avoidable term before dismissing it, and keep a material cost only with a measurement showing removing it costs more; patch size, "broader rewrite", a stored field, a schema version, or an earlier design choice are not cost evidence.
+
 ## Seven principles
 
 ### 1. Minimal whole-system cost

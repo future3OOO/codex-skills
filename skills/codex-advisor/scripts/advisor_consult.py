@@ -214,22 +214,22 @@ _PREFLIGHT_R1 = (
     "Profile construction and repeated reads on real caller workloads first. "
     "Trace every material cost across callers and sibling loops, name the cheapest justified design, and bind one shared single-tree scratch command per cost family: "
     "print WORKFLOW_RESULT=<JSON of request-kept results only—deterministic across trees, no timings/paths/changed outputs> "
-    "and WORKFLOW_METRICS=<flat JSON counts keyed by item id>. "
-    "Bound enforced costs (including storage/replacement work) as mapped items with inclusive ceilings (0 for avoidable scans; for positive ceilings, cite and measure necessary remaining work); unmapped keys are diagnostics only. "
-    "Run it here for baselines, reuse valid cases, and cite commands in findings. "
-    "Patch size, stored fields, or schema changes are not cost evidence. "
-    "Approve only with no material gaps; return only checkpoint JSON with findings, cost model, design, commands, and deciding evidence."
+    "and WORKFLOW_METRICS=<flat JSON counts keyed by UPPERCASE item id>. "
+    "Run on original for baselines: measured=true marks a WORKFLOW_METRICS-tracked item whose original baseline is measured and whose remaining is the target ceiling the lead builds against (not an achieved candidate count). "
+    "Bound enforced costs (storage/replacement work included) as mapped items with inclusive ceilings (0 for avoidable scans; positive ceilings cite and measure necessary remaining work); unmapped keys are diagnostics only. "
+    "Reuse valid cases and cite commands in findings. "
+    "Approve only with no material gaps; return checkpoint JSON only."
 )
 _PREFLIGHT_R2 = (
     "Checkpoint Interface: preflight-advice\n"
-    "Finalize draft (changed authoritativeContract, changed items by id with changed fields only or null to drop optional fields, new items, removed ids). "
-    "Reconcile all material functional and cost findings, binding each cost item's cases to the exact command run (no new probes) with remaining set to the justified final count across all traced sites. "
-    "Ground expectations in the request, executed original behavior, or existing owning code/engine (establishing requested effects, not just round-trips). "
-    "Return approved with cost model, chosen design, and deciding evidence in findings."
+    "You own every remaining draft edit, so this round has no changes-required verdict: return verdict=approved to finalize the preflight spec/ceilings in draft for the lead to implement against (changed authoritativeContract, changed items by id with changed fields only or null to drop optional fields, new items, removed ids)—approving the spec does not claim candidate proof is complete. "
+    "Reconcile all material findings, binding each cost item's cases to the exact command run (no new probes) with remaining set to its justified final ceiling across all traced sites. "
+    "Ground expectations in the request, executed original behavior, or existing owning code/engine (establishing requested effects, not round-trips). "
+    "State cost model, chosen design, and deciding evidence in findings."
 )
 _PREFLIGHT_DECLINE = (
     "Checkpoint Interface: preflight-advice, the lead's declines\n"
-    "The behavior map lists declined measured items with measurement output and reason. "
+    "The behavior map lists declined measured items with output and reason. "
     "Release an item in draft.removed only when its measurement proves keeping that cost is cheaper in real use than removing it; otherwise keep it. "
     "List revised ceilings in draft.items (id, remaining) and accepted readings in draft.accepted. "
     "Return approved with reasons in findings."
@@ -237,9 +237,9 @@ _PREFLIGHT_DECLINE = (
 _FINAL_BASE = (
     "Checkpoint Interface: final-review\n"
     "Start with each approved cost, ceiling, current count, and earned best; reuse recorded comparisons and inspect the original overlay only where they do not answer. "
-    "Check regressions, surviving outcomes at original decision sites, and whether a demonstrated cheaper correct design across the requested path beats the candidate—blocking commit-ready even if candidate beat original.\n"
+    "Investigate uncovered paths, dominant original work no item covers, regressions, and surviving outcomes at original decision sites; derive remaining material work inside existing machinery/collaborators (not wrapper counts)—a demonstrated cheaper correct design blocks commit-ready even if candidate beat original.\n"
     "Group failures by root cause and repair each in its owning module (codebase-design); never add code per finding. "
-    "Record each cause via the call below: its statement, one test naming what decides each input (fails on reviewed tree, passes with repair, or passes on both printing WORKFLOW_METRICS=<JSON counts> with no threshold), and one cumulative diff outside the checkout; add --retire for disproved frozen cases. "
+    "Record each cause via the call below: its statement, one test naming what decides each input (fails on reviewed tree and passes with repair, or passes on both printing WORKFLOW_METRICS=<JSON counts> with no threshold), and one cumulative diff outside the checkout; add --retire for disproved frozen cases. "
     "The workflow runs tests and recorded cases on the diff—do not run comparisons yourself; keep total tests under 1 minute and note cut bounds. "
     "Return only verdict and report lines (never recorded causes; findings nothing independent decides are report lines); for blockers without a recordable cause, state evidence and exact resolution in decision. "
     "commit-ready only when every material obligation is settled; context-mismatch only for mismatched identities."
@@ -616,8 +616,14 @@ def main(argv: list[str] | None = None) -> int:
                 receipt = turn(cur_cp, "create" if creating else "resume", cur_reconsult)
                 # Auto-chain preflight round 2 in-process on changes-required, reusing lock, identity, and SID.
                 if stage == "preflight" and not cur_reconsult and submitted_draft is not None and (evidence_document(identity, receipt.get("intake")) or {}).get("verdict") == "changes-required":
-                    cur_reconsult, cur_cp = True, load_cp(True, 2)
-                    receipt = turn(cur_cp, "resume", True)
+                    try:
+                        cur_reconsult, cur_cp = True, load_cp(True, 2)
+                        receipt = turn(cur_cp, "resume", True)
+                    except (_ConsultError, WorkflowError, LedgerError, RepoIdentityError, ValueError, OSError):
+                        # Round 1 is already committed; emit its findings digest so the lead is not blinded if round 2 fails.
+                        sys.stdout.write(_digest(identity, stage, receipt, scratch_dir, False))
+                        sys.stdout.flush()
+                        raise
                 record_draft = bool(cur_reconsult and submitted_draft is not None)
                 sys.stdout.write(_digest(identity, stage, receipt, scratch_dir, record_draft))
                 sys.stdout.flush()
