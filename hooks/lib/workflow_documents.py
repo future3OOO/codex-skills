@@ -107,9 +107,13 @@ def advisor_envelope(
         if stage != "preflight" and any(key in item and not _text(item[key]) for key in ("decides", "quote", "decision")) or "items" in item and (stage != "review" or (_strings(item["items"]) or ()) != item["items"]):  # exact map ids
             raise ValueError(f"advisor finding {identifier}: decides, quote and decision are text when given; a review finding's items, map ids")
         prior, withdrawn = item.get("priorFinding"), stage == "review" and item.get("rejected") is True  # its author's withdrawal
-        if (prior is not None or withdrawn) and (not isinstance(prior, dict) or set(prior) != {"evidenceId", "id"}
-                                                 or not all(map(_text, prior.values()))):
-            raise ValueError("priorFinding requires evidenceId and id")
+        valid_prior = (
+            isinstance(prior, dict) and set(prior) == {"evidenceId", "id"} and all(map(_text, prior.values()))
+            or isinstance(prior, str) and bool(_text(prior))
+        )
+        if (prior is not None or withdrawn) and not valid_prior:
+            raise ValueError("priorFinding requires {evidenceId, id} or an open finding id")
+        prior = prior.strip() if isinstance(prior, str) else prior
         # a verdict's finding binds through its cause, or stays open with the user's decision; a preflight finding says itself
         finding = {"id": identifier, "claim": item["claim"], "kind": kind,
                    "material": item.get("material") is True if stage == "preflight" else _text(item.get("decision"))}

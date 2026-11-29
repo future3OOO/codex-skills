@@ -482,16 +482,40 @@ def _settle_executed(state: JsonObject, execution: JsonObject, evidence_id: str)
                          dispositionEvidenceId=evidence_id)
 
 
-def _settle_accepted(state: JsonObject, stage: str, source: str, findings: list[JsonObject], evidence_id: str, every: bool = False) -> None:
-    """A finding with no test settles by its author's verdict: each one the verdict restates without a decision, its
-    author accepting the recorded proof, and all of them when `every`. The finding and its evidence stay in the ledger."""
+def _settle_accepted(
+    state: JsonObject, stage: str, source: str, findings: list[JsonObject], evidence_id: str,
+    every: bool = False, *, verdict: str | None = None,
+) -> None:
+    """Settle open author findings accepted by their author's verdict.
+
+    When `code-review` returns `verdict == "complete"`, any open author finding that is not re-bound in this verdict
+    and has no remaining live executable bindings closes cleanly (clearing `proof` and `decision`). Other verdicts
+    settle decision-only findings (clearing `decision` alone while `proof` still holds). The finding and its evidence
+    stay in the ledger.
+    """
     settled = {finding["id"] for finding in findings if not finding["material"]}
+    still_binding = {finding["id"] for finding in findings if finding["material"]}
     for entry in state.get("findingStates", ()):
-        if entry.get("decision") and entry["stage"] == stage and entry["producer"] == source and _finding_unresolved(entry) and (every or entry["findingId"] in settled):
-            if entry.get("proof"):
-                del entry["decision"]  # the verdict accepts the decision alone
-            else:
+        if (entry["stage"] == stage and entry["producer"] == source and _finding_unresolved(entry)
+                and entry["findingId"] not in still_binding and (every or entry["findingId"] in settled)):
+            if stage == "code-review" and verdict == "complete" and not entry.get("bindings"):
+                entry.pop("decision", None)
+                entry.pop("proof", None)
                 entry.update(status="resolved", dispositionEvidenceId=evidence_id)
+            elif entry.get("decision"):
+                if entry.get("proof"):
+                    del entry["decision"]  # the verdict accepts the decision alone
+                else:
+                    entry.update(status="resolved", dispositionEvidenceId=evidence_id)
+
+
+def _review_proof_owed(state: JsonObject) -> list[str]:
+    """Open code-review findings that still owe bound TDD cases (`FINDING (ITEM, ...)`)."""
+    return [
+        f"{entry['findingId']} ({', '.join(sorted(entry['proof']))})"
+        for entry in state.get("findingStates", ())
+        if entry.get("stage") == "code-review" and entry.get("producer") == "code-review" and _finding_unresolved(entry) and entry.get("proof")
+    ]
 
 
 def _stage_unresolved(state: JsonObject, stage: str, source: str, *, decisions: bool = True) -> bool:
@@ -529,7 +553,10 @@ def commit_findings(
         reference = _register_finding_intake(transaction, state, write.evidence_id, summary_doc, {})
         _settle_executed(state, execution, write.evidence_id)
         if summary_doc["stage"] == "code-review" and "verdict" in summary_doc:  # the verdict that records the review settles what its reviewer accepts
-            _settle_accepted(state, "code-review", "code-review", intake, write.evidence_id)
+            _settle_accepted(
+                state, "code-review", "code-review", intake, write.evidence_id,
+                every=summary_doc["verdict"] == "complete", verdict=str(summary_doc["verdict"]),
+            )
         current = _review_current(state, summary_doc if "verdict" in summary_doc else transaction.evidence(
             state.get("codeReviewEvidence"), restore_runs=False) if summary_doc["stage"] == "code-review" else None, execution["measuredTree"])
         if "verdict" not in summary_doc and not current:
@@ -1286,6 +1313,8 @@ def checkpoint(identity: RepoIdentity, phase: str, *, reconsult: bool = False,
         *((step, _allows_next(state, step)) for step in phase_steps),
     )
     missing = [name for name, ready in requirements if not ready]
+    if reviewing and (owed_proof := _review_proof_owed(state)):
+        missing.append("bind cases for open review finding proof before returning to code-review: " + "; ".join(owed_proof))
     declining = reconsult and declined(state)  # a consult on the lead's declines
     if phase == "preflight-advice" and not declining:
         if preflight_draft is None:
@@ -1686,9 +1715,17 @@ def next_operation(identity: RepoIdentity, state: JsonObject, receipt: JsonObjec
         operation = {"command": None if "no case is bound" in " ".join((receipt or {}).get("open") or ()) else shlex.join(command), "args": []}
         if pending:
             operation["findings"] = pending
-            operation["input"] = ("Repair every reviewer finding and bind a case under each item its proof names, then tdd; the reviewer gets the combined repair once." if not state.get("finalStarted")
-                                  and _stage_unresolved(state, "code-review", "code-review") else
-                                  "A final finding closes when its repair passes, or at its advisor's return review; tdd --reject ID 'COMMAND' disproves its premise, --report 'REASON' gives a user rule or decision.")
+            if not state.get("finalStarted") and _stage_unresolved(state, "code-review", "code-review"):
+                owed = _review_proof_owed(state)
+                operation["input"] = (
+                    f"Bind a case under each item named in finding proof ({'; '.join(owed)}) via tdd --case ITEM 'COMMAND' before returning to code-review."
+                    if owed and not any(row.get("probe") for row in pending) and state.get("verification") == "passed" else
+                    "Repair every reviewer finding and bind a case under each item its proof names, then tdd; the reviewer gets the combined repair once."
+                )
+                if owed and state.get("verification") == "passed":
+                    operation["proofOwed"] = owed
+            else:
+                operation["input"] = "A final finding closes when its repair passes, or at its advisor's return review; tdd --reject ID 'COMMAND' disproves its premise, --report 'REASON' gives a user rule or decision."
         return operation
     else:
         command = [*cli, "status", "--repo", identity.root]

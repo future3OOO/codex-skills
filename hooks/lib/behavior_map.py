@@ -46,8 +46,13 @@ def _recorded_fields(raw: JsonObject) -> JsonObject:
 
 
 def _normalize_raw(raw: object) -> object:
-    """Infer measured=True from a nonnegative int remaining (when omitted) and expected from behavior + remaining."""
-    if not isinstance(raw, dict) or type(remaining := raw.get("remaining")) is not int or remaining < 0:
+    """Normalize cost ceilings and drop redundant measured=True on unceilinged preservation items."""
+    if not isinstance(raw, dict):
+        return raw
+    if raw.get("kind") == "preservation" and raw.get("measured") is True and "remaining" not in raw:
+        return {key: value for key, value in raw.items() if key != "measured"}
+    remaining = raw.get("remaining")
+    if type(remaining) is not int or remaining < 0:
         return raw
     extra: JsonObject = {"measured": True} if "measured" not in raw else {}
     if not _text(raw.get("expected")) and (behavior := _text(raw.get("behavior"))):

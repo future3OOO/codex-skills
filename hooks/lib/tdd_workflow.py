@@ -222,30 +222,66 @@ def execute_findings(identity: RepoIdentity, state: JsonObject, findings: list[J
                           if tuple(arm.get("key") for arm in run["arms"]) not in loaded_keys}.values())}
 
 
-def execute_verdict(identity: RepoIdentity, state: JsonObject, verdict: JsonObject, candidate: str) -> JsonObject:
-    findings, causes, failures, lines = {item["id"]: item for item in verdict["findings"]}, verdict.get("causes", []), [], []
+def _resolve_prior_finding(state: JsonObject, stage: str, producer: str, prior: object, *, withdrawn: bool = False) -> JsonObject:
+    """Resolve a string finding id to its unique open `{evidenceId, id}` ref; pass dict refs through."""
+    if isinstance(prior, dict):
+        return prior
+    if not isinstance(prior, str):
+        raise WorkflowError("priorFinding requires {evidenceId, id} or an open finding id")
+    def _refs(entries: list[JsonObject]) -> list[JsonObject]:
+        seen: dict[tuple[str, str], JsonObject] = {}
+        for entry in entries:
+            if withdrawn and entry.get("bindings"):
+                for bound_key in entry["bindings"]:
+                    ev_id, _, fid = bound_key.partition(":")
+                    if fid == prior or entry.get("findingId") == prior:
+                        seen[(ev_id, fid)] = {"evidenceId": ev_id, "id": fid}
+            elif entry.get("findingId") == prior:
+                seen[(entry["intakeEvidenceId"], entry["findingId"])] = {
+                    "evidenceId": entry["intakeEvidenceId"],
+                    "id": entry["findingId"],
+                }
+            else:
+                for obs in entry.get("observations", ()):
+                    if obs.get("id") == prior:
+                        seen[(obs["evidenceId"], obs["id"])] = {"evidenceId": obs["evidenceId"], "id": obs["id"]}
+        return list(seen.values())
+
+    open_entries = [entry for entry in state.get("findingStates", ()) if _finding_unresolved(entry)]
+    own_entries = [entry for entry in open_entries if entry.get("stage") == stage and entry.get("producer") == producer]
+    matches = _refs(own_entries) if withdrawn else (_refs(own_entries) or _refs(open_entries))
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise WorkflowError(f"priorFinding {prior!r} matches multiple open findings; specify evidenceId and id")
+    raise WorkflowError(f"priorFinding {prior!r} does not match any open finding")
+
+
+def execute_verdict(identity: RepoIdentity, state: JsonObject, verdict: JsonObject, candidate: str, *, decision_verdict: str | None = None) -> JsonObject:
+    stage = "code-review" if verdict.get("stage") == "review" else str(verdict.get("stage") or "")
+    producer = str(verdict.get("producer") or ("code-review" if stage == "code-review" else ""))
+    if decision_verdict is None and isinstance(verdict.get("verdict"), str):
+        decision_verdict = str(verdict["verdict"])
+    resolved_findings = [
+        {**raw_item, "priorFinding": _resolve_prior_finding(state, stage, producer, raw_item["priorFinding"], withdrawn=bool(raw_item.get("rejected")))}
+        if "priorFinding" in raw_item else raw_item
+        for raw_item in verdict["findings"]
+    ]
+    findings, causes, failures, lines = {item["id"]: item for item in resolved_findings}, verdict.get("causes", []), [], []
     def report(item, reason):
         lines.append({"id": item["id"], "claim": f"{item.get('claim') or item.get('cause') or item['id']} (report line: {reason})",
                       "kind": "behavioral", "execution": {"kind": "claim"}, "material": False})
     request, covered = " ".join((state.get("intent") or "").split()), {name for cause in causes for name in cause["findings"]}
-    named = {name for item in verdict["findings"] for name in item.get("items", ())}
+    named = {name for item in resolved_findings for name in item.get("items", ())}
     retiring_any = any(cause.get("retires") for cause in causes)
     items, current = current_map(identity, state) if named or retiring_any else (None, None)
     current = current or {}
     proved = behavior_map.item_keys(items or [], current.get("runs", []), named) if named else {}
-    for item in verdict["findings"]:
-        if item.get("rejected"):
-            lines.append({**item, "execution": {"kind": "claim"}, "material": False})
-        elif item.get("quote") and " ".join(item["quote"].split()) not in request:
-            report(item, "its quote is not in the request")
-        elif missing := [name for name in item.get("items", ()) if name not in proved]:
-            report(item, "it names no recorded map item: " + ", ".join(missing))
-        elif "items" in item:
-            lines.append({**item, "execution": {"kind": "claim"}, "material": True, "proof": {name: proved[name] for name in item["items"]}})
-        elif item["id"] not in covered and item.get("decides") and not item.get("decision"):
-            report(item, "a finding its input decides needs a cause and the repair, or the user's decision")
-        elif item["id"] not in covered:
-            lines.append({**item, "execution": {"kind": "claim"}})
+    open_own = {
+        entry["findingId"]
+        for entry in state.get("findingStates", ())
+        if _finding_unresolved(entry) and entry.get("stage") == stage and entry.get("producer") == producer
+    }
     repair = verdict.get("repair")
     if repair is not None:
         if (path := Path(repair).resolve()).is_file() and not path.is_relative_to(identity.root):
@@ -284,7 +320,7 @@ def execute_verdict(identity: RepoIdentity, state: JsonObject, verdict: JsonObje
         executable.append({"id": cause["id"], "claim": "\n".join([str(cause.get("cause") or cause["id"]), *(f"{name}: {findings[name]['claim']} (decided by {findings[name]['decides']})" for name in named)]),
                            "findings": named, **{key: cause[key] for key in ("rule", "lines", "functions") if key in cause}, "probe": {"command": probe["command"]}, **({"change": repair} if repair is not None else {}),
                            **({"retires": retires} if retires else {}), **({"priorFinding": prior} if prior else {})})
-    rejected_items = [item for item in verdict["findings"] if item.get("rejected")]
+    rejected_items = [item for item in resolved_findings if item.get("rejected")]
     execution = execute_findings(identity, {**state, "retiring": retiring}, [*executable, *rejected_items], captured=captured, candidate=candidate, current=current if items is not None else None)
     execution["findings"] = execution["findings"][:len(executable)]
     for finding in execution["findings"]:
@@ -297,6 +333,22 @@ def execute_verdict(identity: RepoIdentity, state: JsonObject, verdict: JsonObje
                                  for finding in execution["findings"]]
     elif not failures and repair is not None and execution["findings"]:
         execution["repairTree"] = execution["findings"][0]["execution"]["tree"]
+    binding_causes = {name for finding in execution["findings"] if finding.get("material") for name in finding.get("findings", ())}
+    for item in resolved_findings:
+        if item.get("rejected"):
+            lines.append({**item, "execution": {"kind": "claim"}, "material": False})
+        elif decision_verdict == "complete" and item["id"] in open_own and item["id"] not in binding_causes and not item.get("decision"):
+            lines.append({**{k: v for k, v in item.items() if k != "items"}, "execution": {"kind": "claim"}, "material": False})
+        elif item.get("quote") and " ".join(item["quote"].split()) not in request:
+            report(item, "its quote is not in the request")
+        elif missing := [name for name in item.get("items", ()) if name not in proved]:
+            report(item, "it names no recorded map item: " + ", ".join(missing))
+        elif "items" in item:
+            lines.append({**item, "execution": {"kind": "claim"}, "material": True, "proof": {name: proved[name] for name in item["items"]}})
+        elif item["id"] not in covered and item.get("decides") and not item.get("decision"):
+            report(item, "a finding its input decides needs a cause and the repair, or the user's decision")
+        elif item["id"] not in covered:
+            lines.append({**item, "execution": {"kind": "claim"}})
     return {**execution, "findings": [*execution["findings"], *lines], "failures": failures}
 
 
@@ -553,7 +605,7 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
                 "stage": "final", "findings": [], "repair": args.change, "causes": [
                     {"id": "FINDING-" + hashlib.sha256(json.dumps([args.report, test], sort_keys=True).encode()).hexdigest()[:12],
                      "cause": "\n".join(args.report), "findings": [], "test": test, "retires": args.retire} for _, test in args.case]}
-            execution = execute_verdict(identity, state, verdict, candidate)
+            execution = execute_verdict(identity, state, verdict, candidate, decision_verdict=args.verdict)
         else:
             execution = execute_findings(identity, state, findings, candidate=candidate)
         document = {"schemaVersion": 1, "kind": "intake", "workflowId": workflow_id, "slug": slug,
@@ -1006,7 +1058,10 @@ def release(identity: RepoIdentity, state: JsonObject, draft: JsonObject, intake
                                 unproved=proof["arms"][0]["key"])
             proof["credited"] = credited
     document = {**document, "behaviorMap": [entry for entry in items if entry["id"] not in released], "updatedAt": utc_timestamp(),
-                "evaluation": {name: entry for name, entry in document.get("evaluation", {}).items() if entry["id"] not in released}}
+                "evaluation": {
+                    name: {**entry, **edits.get(entry["id"], {})}
+                    for name, entry in document.get("evaluation", {}).items() if entry["id"] not in released
+                }}
     state = commit_tdd(identity, state["slug"], state["workflowId"], document, expected_evidence_id=intake["tddEvidence"],
                        release={"released": released, "decided": accepted | costs | set(edits), "accepted": accepted, "intake": intake})[0]
     if costs:
