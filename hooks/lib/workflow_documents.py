@@ -60,7 +60,10 @@ def finalised_draft(draft: JsonObject, changes: object, *, collect: bool = False
         raise ValueError(err)
     contract = changes.get("authoritativeContract", draft["authoritativeContract"])
     merge_errors, candidate_items = merge(draft["behaviorMap"], changes, collect=True)
-    errors = ([] if _text(contract) else ["preflight authoritativeContract must be non-empty text"]) + merge_errors
+    map_validation = list(dict.fromkeys([*merge_errors, *map_errors(candidate_items, allow_runtime=False)]))
+    errors = ([] if _text(contract) else ["preflight authoritativeContract must be non-empty text"]) + map_validation
+    if not errors:
+        candidate_items = validate_items(candidate_items, allow_runtime=False)
     merged = {"authoritativeContract": contract.strip() if _text(contract) else draft["authoritativeContract"],
               "behaviorMap": candidate_items}
     if collect:

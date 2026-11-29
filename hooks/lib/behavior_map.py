@@ -115,11 +115,8 @@ def merge(
         errors.append("removed must contain existing probe ids")
         removed = []
     parts = [value[key] for key in ("items", "added") if key in value]
-    delta_errors: list[str] = []
     if any(not isinstance(part, list) for part in parts):
         merged = next(part for part in parts if not isinstance(part, list))
-        delta_errors = map_errors(merged, allow_runtime=False)
-        updates: list[JsonObject] = []
     else:
         fields, folded = REQUIRED_FIELDS | JUDGEMENT_FIELDS, {}
         for part in parts:
@@ -134,19 +131,12 @@ def merge(
                         and not ("interpretations" in entry and key in ("interpretation", "authority"))}
                 # An item's executable case is its seam unless it names another.
                 entry = {key: field for key, field in {"seam": (entry.get("cases") or [None])[0], **kept, **entry}.items() if field is not None}
-            else:
-                delta_errors.append("probe must be an object")
             merged.append(_normalize_raw(entry))
-        updates = [entry for entry in merged if isinstance(entry, dict)]
-    full = [entry for key, entry in {**recorded, **{str(e.get("id") or id(e)).strip(): e for e in updates}}.items() if key not in removed or key in keep]
-    errors.extend(delta_errors + map_errors(full, allow_runtime=False))
+    errors.extend(map_errors(merged, allow_runtime=False))
     if errors and not collect:
         raise ValueError("; ".join(errors))
-    if not errors:
-        full = validate_items(full, allow_runtime=False)
-        if not collect:
-            changed_ids = {str(e.get("id")).strip() for e in updates}
-            updates = [entry for entry in full if entry["id"] in changed_ids]
+    updates = [e for e in merged if isinstance(e, dict)] if errors and isinstance(merged, list) else [] if errors else validate_items(merged, allow_runtime=False)
+    full = [entry for key, entry in {**recorded, **{str(e.get("id") or id(e)).strip(): e for e in updates}}.items() if key not in removed or key in keep]
     return (errors, full) if collect else (updates, full)
 
 
