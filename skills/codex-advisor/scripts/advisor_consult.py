@@ -242,7 +242,7 @@ _PREFLIGHT_R2 = (
     "Use request-grounded properties only when no owner exists; establish the requested effect, not just a round-trip. Required outcomes are authoritative.\n"
     "Before sealing a measured cost, trace it through every data collection and caller in the operation. Name the separate sites in the outcome; the script counts each or one event that covers all. "
     "Set remaining to the justified final count. Reuse literal case commands and existing workloads. The workflow performs every comparison.\n"
-    "Finalise the draft with required outcomes in your answer's draft: the contract text when it changes, each changed item by id with only its changed fields (null removes an optional one), each new item with all required fields (id, kind, basis, behavior, seam, expected; plus measured, remaining and cases for a cost), and the ids you remove. "
+    "Finalise the draft with required outcomes in your answer's draft: the contract text when it changes, each changed item by id with only its changed fields (null removes an optional one), each new item, and the ids you remove. "
     "Bind each cost item to the case you measured it with, in its cases, without new probes; add each material finding, behavior or cost, as an item, and state your model, chosen design and deciding evidence in your findings: "
     "the lead builds that design, required behavior and performance improvements included, in its first implementation.\n"
     "Return approved: you own every remaining change, so this consultation has no changes-required verdict."
@@ -465,16 +465,15 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as exc:
         return int(exc.code or 0)
 
-    logs: list[str] = []
-    log = logs.append if args.quiet else (lambda s: (sys.stderr.write(s), sys.stderr.flush()))
+    log = (lambda _: None) if args.quiet else (lambda s: (sys.stderr.write(s), sys.stderr.flush()))
     try:
         slug, phase, provider, design_absent, reconsult = args.slug, args.phase, args.provider, args.design_absent, args.reconsult
         question_str = str(sys.stdin.read() if question is None else question)
         identity = try_resolve_repo_identity(args.cwd)
         if identity is None:
             raise _ConsultError(f"--cwd is not inside a Git worktree: {args.cwd}")
+        st = read_workflow(identity)
         if not slug or (not phase and not question_str.strip()):
-            st = read_workflow(identity)
             if st and st.get("phase") not in {"complete", "abandoned"}:
                 slug = slug or str(st["slug"])
                 if not phase and not question_str.strip():
@@ -490,8 +489,11 @@ def main(argv: list[str] | None = None) -> int:
                 raise _ConsultError("supply exactly one of --design-file or --design-absent")
             if phase == "final-review":
                 reconsult = False
-            elif not args.design_file and not design_absent and not reconsult:
-                design_absent = "single-PR pass; no separate governing design"
+            else:
+                if st and st.get("heldDraft"):  # a held draft resumes the round that held it
+                    reconsult = bool(st.get("preflightRounds"))
+                if not args.design_file and not design_absent and not reconsult:
+                    design_absent = "single-PR pass; no separate governing design"
             if args.fresh:
                 raise _ConsultError("phased consults do not accept --fresh; checkpoint stage owns create or resume mode")
             if design_absent and len(design_absent.encode("utf-8")) > 2000:
@@ -543,6 +545,8 @@ def main(argv: list[str] | None = None) -> int:
                 pf_snap = tdir / "preflight.json"
                 _snapshot(args.preflight_file, pf_snap, "preflight draft")
                 submitted_draft = preflight_document(str(pf_snap))
+            elif phase == "preflight-advice" and st and st.get("heldDraft"):
+                submitted_draft = st["heldDraft"]
 
             with _flock(sessions_dir / f"{identity.key}-{norm_slug}.lock"):
                 def load_cp(is_reconsult: bool, rnum: int) -> dict:
@@ -626,14 +630,14 @@ def main(argv: list[str] | None = None) -> int:
                                 input_path=str(out_file), design=decl,
                                 expected_candidate_tree=str(cur_cp.get("activeCandidateTree", "")),
                                 tdd_evidence=str(cur_cp.get("tddEvidence") or ""), submitted_draft=submitted_draft)
-                    try:
-                        return commit_answer()
-                    except (WorkflowError, LedgerError, RepoIdentityError, ValueError, OSError) as exc:
-                        runner.ask(f"The workflow could not use your answer:\nerror: {exc}\nReturn the corrected answer in the same response form.\n", out_file)
+                    for attempt in range(3):
                         try:
                             return commit_answer()
-                        except (WorkflowError, LedgerError, RepoIdentityError, ValueError, OSError) as exc2:
-                            raise _ConsultError(str(exc2), 2, final_answerless=phase == "final-review") from exc2
+                        except (WorkflowError, LedgerError, RepoIdentityError, ValueError, OSError) as exc:
+                            if attempt == 2:
+                                raise _ConsultError(str(exc), 2, final_answerless=phase == "final-review") from exc
+                            runner.ask(f"The workflow could not use your answer:\nerror: {exc}\nReturn the corrected answer in the same response form.\n", out_file)
+                    raise AssertionError("unreachable")
 
                 cur_cp, cur_reconsult = cp, reconsult
                 receipt = turn(cur_cp, "create" if creating else "resume", cur_reconsult)
@@ -649,12 +653,8 @@ def main(argv: list[str] | None = None) -> int:
                     with comparison_scope():
                         exit_code = record_preflight(identity, producer_slug, active_wid)
         log(f"codex_advisor_complete status={exit_code} provider={provider}\n")
-        if exit_code and args.quiet:
-            sys.stderr.write("".join(logs))
         return exit_code
     except (_ConsultError, WorkflowError, LedgerError, RepoIdentityError, ValueError, OSError) as exc:
-        if args.quiet:
-            sys.stderr.write("".join(logs))
         if str(exc):
             print(f"error: {exc}", file=sys.stderr)
         if isinstance(exc, _ConsultError):

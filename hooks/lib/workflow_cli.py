@@ -384,18 +384,32 @@ def record_advisor(identity: RepoIdentity, *, slug: str | None, workflow_id: str
         state = tdd.release(identity, state, changes or {}, intake)
         return _receipt(state, identity, obligations=False, intake=next(record["advice"] for record in reversed(state["rejections"]) if record.get("advice")))
     base_draft = (state.get("heldDraft") or submitted_draft) if submitted_draft is not None else None
-    draft = wd.finalised_draft(base_draft, changes) if base_draft and changes is not None else base_draft
-    if draft:  # the submitted file itself can first be declared with this answer
+    draft = base_draft
+    if base_draft is not None:  # collect schema, startability and measurement errors across all items in one pass
+        errors, draft, candidate_items = (
+            wd.finalised_draft(base_draft, changes, collect=True)
+            if changes is not None else ([], base_draft, list(base_draft["behaviorMap"]))
+        )
         scratch = ws.scratch_path(identity, state)
-        unstartable(identity, draft["behaviorMap"], scratch=scratch)
-        for entry in draft["behaviorMap"]:
-            if entry.get("cases"):
-                entry["cases"] = [parse_case_command(identity, c, scratch)[3] for c in entry["cases"]]
-            if verdict == "approved" and entry.get("measured"):
-                for case in entry.get("cases") or ["-"]:
-                    if why := tdd.measured(identity, case, entry["id"], strict=True, scratch=scratch)[1]:
-                        ws.hold_draft(identity, draft)
-                        raise ValueError(f"{entry['id']}: its case {case}: {why}; this draft is held: its advisor answers with only what it corrects")
+        for entry in candidate_items:
+            if not isinstance(entry, dict):
+                continue
+            identifier = str(entry.get("id") or "").strip()
+            raw_cases = [c for c in (entry.get("cases") if isinstance(entry.get("cases"), list) else ()) if isinstance(c, str) and c.strip()]
+            ok_cases = [parse_case_command(identity, c, scratch)[3] for c in raw_cases
+                        if not ((err := unstartable(identity, [{"id": identifier, "cases": [c]}], refuse=False, scratch=scratch)) and errors.extend(err) is None)]
+            if raw_cases and len(ok_cases) == len(raw_cases):
+                entry["cases"] = ok_cases
+            if verdict == "approved" and entry.get("measured") is True:
+                for case in ok_cases or ([] if raw_cases else ["-"]):
+                    if why := tdd.measured(identity, case, identifier or None, strict=True, scratch=scratch)[1]:
+                        errors.append(f"{identifier}: its case {case}: {why}")
+        if errors:
+            held_msg = ""
+            if draft is not None:
+                ws.hold_draft(identity, draft, slug, workflow_id)
+                held_msg = "; this draft is held: its advisor answers with only what it corrects"
+            raise ValueError("; ".join(errors) + held_msg)
     state = ws.record_advisor_result(
         identity, slug, workflow_id, stage, source, verdict, reason=reason, design=design,
         intake=intake, expected_candidate_tree=expected_candidate_tree or candidate, execution=execution,
@@ -411,25 +425,28 @@ def record_advisor(identity: RepoIdentity, *, slug: str | None, workflow_id: str
 
 def _record(args: argparse.Namespace, identity: RepoIdentity) -> int:
     """One ingest seam; --check runs the whole recording and rolls it back."""
-    CHECK_ONLY.set(args.check)
-    if args.kind == "preflight":
-        return record_preflight(identity, args.slug, args.workflow_id, args.input, check=args.check)
-    if args.kind == "tdd-map":
-        receipt = tdd.map_update(identity, bound_state(identity, args.slug, args.workflow_id), _document(args, "TDD map update"))
-    else:
-        if args.input == "-" and args.design_declaration == "-":
-            raise ValueError("only one of --input and --design-declaration can read stdin")
-        receipt = record_advisor(
-            identity, slug=args.slug, workflow_id=args.workflow_id, stage=args.stage, source=args.source,
-            input_path=args.input, verdict=args.verdict, reason=args.reason,
-            design=wd.design_declaration(args.design_declaration) if args.design_declaration else None,
-            expected_candidate_tree=args.expected_candidate_tree, tdd_evidence=args.tdd_evidence,
-            submitted_draft=preflight_document(args.preflight_file) if args.preflight_file else None,
-            check=args.check)
-    if args.check:
-        receipt = {k: v for k, v in receipt.items() if k != "evidenceId"} | {"checked": True}
-    _emit_json(receipt)
-    return 0
+    token = CHECK_ONLY.set(args.check)
+    try:
+        if args.kind == "preflight":
+            return record_preflight(identity, args.slug, args.workflow_id, args.input, check=args.check)
+        if args.kind == "tdd-map":
+            receipt = tdd.map_update(identity, bound_state(identity, args.slug, args.workflow_id), _document(args, "TDD map update"))
+        else:
+            if args.input == "-" and args.design_declaration == "-":
+                raise ValueError("only one of --input and --design-declaration can read stdin")
+            receipt = record_advisor(
+                identity, slug=args.slug, workflow_id=args.workflow_id, stage=args.stage, source=args.source,
+                input_path=args.input, verdict=args.verdict, reason=args.reason,
+                design=wd.design_declaration(args.design_declaration) if args.design_declaration else None,
+                expected_candidate_tree=args.expected_candidate_tree, tdd_evidence=args.tdd_evidence,
+                submitted_draft=preflight_document(args.preflight_file) if args.preflight_file else None,
+                check=args.check)
+        if args.check:
+            receipt = {k: v for k, v in receipt.items() if k != "evidenceId"} | {"checked": True}
+        _emit_json(receipt)
+        return 0
+    finally:
+        CHECK_ONLY.reset(token)
 
 
 def _dispatch(args: argparse.Namespace, *, evidence_file: bool = False) -> int:

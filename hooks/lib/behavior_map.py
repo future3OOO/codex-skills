@@ -45,11 +45,21 @@ def _recorded_fields(raw: JsonObject) -> JsonObject:
     return fields
 
 
+def _normalize_raw(raw: object) -> object:
+    """Infer measured=True from a nonnegative int remaining (when omitted) and expected from behavior + remaining."""
+    if not isinstance(raw, dict) or type(remaining := raw.get("remaining")) is not int or remaining < 0:
+        return raw
+    extra: JsonObject = {"measured": True} if "measured" not in raw else {}
+    if not _text(raw.get("expected")) and (behavior := _text(raw.get("behavior"))):
+        extra["expected"] = f"{behavior} (remaining <= {remaining})"
+    return {**raw, **extra} if extra else raw
+
+
 def map_errors(value: object, *, allow_runtime: bool) -> list[str]:
     if not isinstance(value, list):
         return ["behaviorMap must be an array"]
     errors, seen = [], set()
-    for raw in value:
+    for raw in map(_normalize_raw, value):
         if not isinstance(raw, dict):
             errors.append("probe must be an object")
             continue
@@ -76,7 +86,7 @@ def validate_items(value: object, *, allow_runtime: bool) -> list[JsonObject]:
     if errors := map_errors(value, allow_runtime=allow_runtime):
         raise ValueError("; ".join(errors))
     items = []
-    for raw in value:
+    for raw in map(_normalize_raw, value):
         item = {**{key: _text(raw[key]) for key in REQUIRED_FIELDS}, **_recorded_fields(raw)}
         if allow_runtime and "comparison" in raw:
             item["comparison"] = copy.deepcopy(raw["comparison"])
@@ -84,13 +94,17 @@ def validate_items(value: object, *, allow_runtime: bool) -> list[JsonObject]:
     return items
 
 
-def merge(previous: list[JsonObject], value: JsonObject, keep: list[str] | tuple[str, ...] = ()) -> tuple[list[JsonObject], list[JsonObject]]:
+def merge(
+    previous: list[JsonObject], value: JsonObject, keep: list[str] | tuple[str, ...] = (), *, collect: bool = False,
+):
     """`value`'s `items` and `added` over `previous`, without its `removed` ids apart from those in `keep`: an item names
-    only what changes (a given field replaces, null removes, an omitted field stays). Returns the updated items, then the map."""
-    recorded = {entry["id"]: entry for entry in previous}
+    only what changes (a given field replaces, null removes, an omitted field stays). Returns the updated items, then the map;
+    with `collect=True`, returns `(errors, merged_entries, removed)` without raising."""
+    recorded, errors = {entry["id"]: entry for entry in previous}, []
     removed = value.get("removed", [])
     if not isinstance(removed, list) or any(not isinstance(name, str) or name not in recorded for name in removed):
-        raise ValueError("removed must contain existing probe ids")
+        errors.append("removed must contain existing probe ids")
+        removed = []
     parts = [value[key] for key in ("items", "added") if key in value]
     if any(not isinstance(part, list) for part in parts):
         merged = next(part for part in parts if not isinstance(part, list))
@@ -108,9 +122,13 @@ def merge(previous: list[JsonObject], value: JsonObject, keep: list[str] | tuple
                         and not ("interpretations" in entry and key in ("interpretation", "authority"))}
                 # An item's executable case is its seam unless it names another.
                 entry = {key: field for key, field in {"seam": (entry.get("cases") or [None])[0], **kept, **entry}.items() if field is not None}
-            merged.append(entry)
-    updates = validate_items(merged, allow_runtime=False)
-    return updates, [entry for entry in {entry["id"]: entry for entry in [*previous, *updates]}.values() if entry["id"] not in removed or entry["id"] in keep]
+            merged.append(_normalize_raw(entry))
+    errors.extend(map_errors(merged, allow_runtime=False))
+    if errors and not collect:
+        raise ValueError("; ".join(errors))
+    updates = [e for e in merged if isinstance(e, dict)] if errors and isinstance(merged, list) else [] if errors else validate_items(merged, allow_runtime=False)
+    full = [entry for key, entry in {**recorded, **{str(e.get("id") or id(e)).strip(): e for e in updates}}.items() if key not in removed or key in keep]
+    return (errors, full) if collect else (updates, full)
 
 
 def item(items: list[JsonObject], identifier: str) -> JsonObject:
@@ -181,8 +199,15 @@ RERUN = "; tdd reruns it"  # the fix of a reason the next bare tdd settles
 CORRECT = "tdd --correct ID[,ID] 'CASE' 'NEW' replaces the case for each item named, tdd --retire 'CASE' drops it"
 
 
+def has_saving(entry: JsonObject) -> bool:
+    """The single predicate deciding a protected earned saving: a saving record on a measured entry."""
+    return entry.get("measured") is True and isinstance(entry.get("saving"), dict) and entry["saving"].get("best") is not None
+
+
 def _case_question(entry: JsonObject, *, measured: bool | None = None) -> list[str]:
     """Why a case does not yet hold, each reason with its one fix; a reason that names the case ends with its command."""
+    is_measured = (entry.get("measured") is True) if measured is None else measured
+    protected = has_saving(entry)
     if entry.get("kind") not in KINDS:
         return [f"no kind: record tdd-map --input '{{\"items\":[{{\"id\":\"{entry['id']}\",\"kind\":\"contract\"}}]}}' declares conformance, contract or preservation"]
     if readings_unsettled(entry):
@@ -193,12 +218,14 @@ def _case_question(entry: JsonObject, *, measured: bool | None = None) -> list[s
         if (own := counts.get(name)) is None:
             return [f"{name} remaining work unmeasured: its case reports {', '.join(counts) or 'no counts'}, none keyed {name}; print "
                     f"WORKFLOW_METRICS={{\"{name}\": COUNT}}" + RERUN]
-        held, count = credited.get("held"), max(own[1], credited.get("best", own[1]))
+        held = str(credited["held"]).replace(" 'MEASUREMENT'", "") if credited.get("held") else None
+        count = max(own[1], credited.get("best", own[1]))
         if held or count > entry["remaining"]:
             return [f"{name} remaining work is {count} (original {own[0]}, approved maximum {entry['remaining']})" + (
-                f": reduce it in production code, or run tdd --reject {name} 'MEASUREMENT' to ask its advisor to keep it"
+                f": reduce in code, or tdd --reject {name} --report 'REASON'"
                 if own[1] > entry["remaining"] or not held else f"; candidate reading {own[1]} not credited: {held}")]
-    if (saving := entry.get("saving")) and run.get("fresh", True) and original_outcome(run) == "passed":
+    if protected and run.get("fresh", True) and original_outcome(run) == "passed":
+        saving = entry["saving"]
         if not _comparable(saving, run, entry["id"]):
             return [f"the earned {entry['id']} saving on {saving['tree']} needs a comparable measurement: its own meter as it was, or one that covers its workload"]
         if (best := run["counts"][entry["id"]][1]) > saving["best"]:
@@ -211,8 +238,9 @@ def _case_question(entry: JsonObject, *, measured: bool | None = None) -> list[s
             return [run.get("freshnessReason", "comparison inputs changed") + RERUN]
         if run.get("valid") is False and run.get("arms") and run.get("obligation", obligation(entry))[1:4] == obligation(entry)[1:4]:
             outcomes = [arm["outcome"] for arm in run["arms"]]
-            fix = ("it fails on the original: fix the case; " + CORRECT
-                   if (entry.get("kind") == "preservation" or entry.get("measured")) and outcomes[0] != "passed" else
+            fix = ("restore the protected saving in production code" if protected else
+                   "it fails on the original: fix the case; " + CORRECT
+                   if (entry.get("kind") == "preservation" or is_measured) and outcomes[0] != "passed" else
                    "change the code so the case passes" if outcomes[0] == "passed" and outcomes[-1] == "failed" else
                    "narrow it to finish within 30 s; " + CORRECT if "incomplete" in outcomes else CORRECT)
             return [f"comparison not valid ({', '.join(outcomes)}); {fix}: " + run["command"]]
@@ -222,8 +250,9 @@ def _case_question(entry: JsonObject, *, measured: bool | None = None) -> list[s
         return [f"candidate command {current}; change the code so the case passes: " + run["command"]]
     expected = "passed" if entry["kind"] == "preservation" else "failed"
     # two passing runs prove a saving, or an approved allowance, by the item's own count
-    if original != expected and not (measured is not False and original == "passed" and _own_count(entry["id"], run, entry.get("remaining"))):
-        return [f"{entry['kind']} needs original {expected}, candidate passed" + ("" if entry["kind"] == "preservation" or measured is False else f", or both passed with the count {entry['id']} lower on the candidate") + f"; original {original}; {CORRECT}: " + run["command"]]
+    if original != expected and not (is_measured and original == "passed" and _own_count(entry["id"], run, entry.get("remaining"))):
+        fix = "restore the protected saving in production code" if protected else CORRECT
+        return [f"{entry['kind']} needs original {expected}, candidate passed" + ("" if entry["kind"] == "preservation" or not is_measured else f", or both passed with the count {entry['id']} lower on the candidate") + f"; original {original}; {fix}: " + run["command"]]
     return []
 
 
@@ -237,12 +266,12 @@ def credit(prior: JsonObject | None, identifier: str, counts: JsonObject, mapped
     after = {name: pair[1] for name, pair in counts.items() if name not in mapped}
     prior = prior or {"original": original, "best": original, "costs": {}}
     previous = {**{name: counts[name][0] for name in after}, **prior["costs"]}
-    held = (f"measured {original} on the original tree (approved baseline saw {prior['original']}): measure the full original workload (>= {prior['original']}), or run tdd --reject {identifier} 'MEASUREMENT' to dispute the baseline"
+    held = (f"measured {original} on the original tree (baseline saw {prior['original']}): measure >= {prior['original']}, or tdd --reject {identifier} --report 'REASON'"
             if original < prior["original"] else
-            next((f"omits collateral cost {name} (baseline {value}): print {name} in WORKFLOW_METRICS, or run tdd --reject {identifier} 'MEASUREMENT'" if name not in after
-                  else f"collateral cost {name} rose {value} -> {after[name]}: remove that rise in production code, or run tdd --reject {identifier} 'MEASUREMENT'"
+            next((f"omits collateral cost {name} (baseline {value}): print {name} in WORKFLOW_METRICS, or tdd --reject {identifier} --report 'REASON'" if name not in after
+                  else f"collateral cost {name} rose {value} -> {after[name]}: fix in code, or tdd --reject {identifier} --report 'REASON'"
                   for name, value in previous.items() if name not in mapped and after.get(name, value + 1) > value), None)
-            or (f"reports no collateral cost besides map counts: report the operation's other costs in WORKFLOW_METRICS, or run tdd --reject {identifier} 'MEASUREMENT'" if not after and count < prior["best"] < prior["original"] else None))
+            or (f"reports no collateral cost besides map counts: print other costs in WORKFLOW_METRICS, or tdd --reject {identifier} --report 'REASON'" if not after and count < prior["best"] < prior["original"] else None))
     if not accept and (held or count >= prior["best"]):
         return {"original": prior["original"], "best": prior["best"], "held": held, "costs": previous}
     return {"original": original, "best": count, "costs": after}
@@ -299,7 +328,7 @@ def evaluation_map(state: JsonObject, current: JsonObject | None, binding: bool 
     """Retained proof; storage keeps retired cases so withdrawal restores them, while `binding` readers skip them."""
     retired = retired_keys(state) if binding else ()
     return {key: dict(entry) for key, entry in (current or {}).get("evaluation", {}).items()
-            if entry.get("saving") or not retired or case_key(entry["id"], current["runs"][entry["runIndex"]]) not in retired}
+            if has_saving(entry) or not retired or case_key(entry["id"], current["runs"][entry["runIndex"]]) not in retired}
 
 
 def current_cases(items: list[JsonObject], runs: list[JsonObject], retired: set[str] = frozenset()) -> list[JsonObject]:
@@ -372,7 +401,7 @@ def retain_evaluation(items: list[JsonObject], required: list[JsonObject], retai
         related = {name: case_key(old["id"], prior) for name, old in retained.items()
                    if (prior := runs[old["runIndex"]])["command"] == command and
                    (old["id"] == entry["id"] or old["id"] in present and old["id"] not in binders.get(command, ()))}
-        earlier = [name for name, capture in related.items() if capture not in retired and not retained[name].get("saving")]
+        earlier = [name for name, capture in related.items() if capture not in retired and not has_saving(retained[name])]
         if key in retired or key in related.values() or earlier and run.get("support"):
             continue
         for name in earlier:
@@ -382,43 +411,104 @@ def retain_evaluation(items: list[JsonObject], required: list[JsonObject], retai
                          "runIndex": run["runIndex"]}
 
 
-def retain_savings(retained: JsonObject, items: list[JsonObject], runs: list[JsonObject], candidate: str, result, source) -> None:
+def retain_savings(
+    retained: JsonObject, items: list[JsonObject], runs: list[JsonObject], candidate: str, result, source, passes_tree=None, accepted=(),
+) -> None:
     """Each retained measurement earns its own best on a functionally correct candidate. A newer saving of an item retires
     an archived older one it covers: the older's measuring logic unchanged over inputs extended to at least its original
     count (the meters' `source`, preserving the prior loop inputs), an original `result` holding the older's, and a best no higher than
     the older's yet no lower than the older's own reading of this candidate, or equal to its best where the older cannot
     read the candidate. Unknown coverage, a narrower, disjoint or rise-hiding one retires nothing, and an archive that
     rose holds its item open. A saving records its meter's logic when earned; each result and meter loads once."""
+    for entry in retained.values():
+        if not has_saving(entry):
+            entry.pop("saving", None)
     if not any(e["id"] in runs[e["runIndex"]].get("counts", ()) for e in retained.values()):
         return
-    cases, loaded = current_cases(items, runs), {}
+    cases, live_by_id, loaded = current_cases(items, runs), {entry["id"]: entry for entry in items}, {}
     def once(key, load):
         return loaded[key] if key in loaded else loaded.setdefault(key, load())
+    def run_logic(run: JsonObject):
+        return once(("logic", run["command"], json.dumps(run.get("measuring", {}), sort_keys=True)), lambda: meter_logic(source(run)))
     def logic(entry):  # its saving's meter logic, recorded once: one read per meter command and archived bytes
         saving, run = entry["saving"], runs[entry["runIndex"]]
         if "logic" not in saving:
-            saving["logic"] = once((run["command"], json.dumps(run.get("measuring", {}), sort_keys=True)), lambda: meter_logic(source(run)))
+            saving["logic"] = run_logic(run)
         return saving["logic"]
+    def green(case: JsonObject) -> bool:
+        return producer_proved(case) and (run := case["comparison"])["candidateTree"] == candidate and run["arms"][-1]["outcome"] == "passed"
+    def valid_measured_run(entry: JsonObject, run: JsonObject) -> bool:
+        live = live_by_id.get(entry["id"], entry)
+        proof = live.get("comparison") or {}
+        return all((entry.get("measured") is True, live.get("measured") is True, entry.get("kind") in KINDS,
+                    not readings_unsettled(entry), not run.get("differs"), green({**entry, "comparison": run}),
+                    original_outcome(run) == "passed", not (proof.get("runIndex") == run["runIndex"] and (proof.get("credited") or {}).get("held"))))
+    def earn(entry: JsonObject, run: JsonObject) -> None:
+        original, best = run["counts"][entry["id"]]
+        entry["saving"] = dict(original=original, best=best, tree=candidate, originalRef=run["arms"][0].get("resultRef"))
+        logic(entry)
     # Missing another optimization budget cannot erase savings on a functionally correct candidate.
-    if all(producer_proved(case) and (run := case["comparison"])["candidateTree"] == candidate and run["arms"][-1]["outcome"] == "passed"
-           and (case.get("measured") or not _case_question(case)) for case in cases):
+    functional_ok = all(green(case) and not _case_question(case) for case in cases if not case.get("measured"))
+    if functional_ok and all(green(case) for case in cases if case.get("measured")):
         for entry in retained.values():
             run, prior = runs[entry["runIndex"]], entry.get("saving")
-            if run["candidateTree"] == candidate and run["valid"] and _own_count(entry["id"], run):
-                original, best = run["counts"][entry["id"]]
-                if not (prior and (not _comparable(prior, run, entry["id"]) or best >= prior["best"])):
-                    entry["saving"] = dict(original=original, best=best, tree=candidate, originalRef=run["arms"][0].get("resultRef"))
-                    logic(entry)
+            if valid_measured_run(entry, run) and _own_count(entry["id"], run) == "saving":
+                if not (has_saving(entry) and (not _comparable(prior, run, entry["id"]) or run["counts"][entry["id"]][1] >= prior["best"])):
+                    earn(entry, run)
     bound = {case_key(case["id"], case["comparison"]) for case in cases}
-    savings = [(name, entry) for name, entry in retained.items() if entry.get("saving")]
-    def holds(newer, older):  # its original results hold the older's: a dict, results by input, its entries; an unknown one holds nothing
-        if None in (refs := (newer["originalRef"], older["originalRef"])) or refs[0] == refs[1]:
+    def holds_refs(newer_ref, older_ref):  # its original results hold the older's: a dict, results by input, its entries; an unknown one holds nothing
+        if None in (refs := (newer_ref, older_ref)) or refs[0] == refs[1]:
             return None not in refs
         wider, narrower = (once(ref, lambda ref=ref: result(ref)) for ref in refs)
         return narrower.items() <= wider.items() if isinstance(wider, dict) and isinstance(narrower, dict) else wider is not None and wider == narrower
     loops = lambda logic: Counter((key.partition(":")[0], value) for key, value in logic.items() if key != "code")
     def covers(wider, narrower):  # the same code, each literal loop's inputs including the other's, each as often, in any order
         return bool(wider and narrower) and wider["code"] == narrower["code"] and not loops(narrower) - loops(wider)
+    if functional_ok and (passes_tree is not None or accepted):
+        by_item: dict[str, dict[int, JsonObject]] = {}
+        for entry, run in (*((c, c["comparison"]) for c in cases), *((e, runs[e["runIndex"]]) for e in retained.values())):
+            if valid_measured_run(entry, run) and entry["id"] in run.get("counts", ()):
+                by_item.setdefault(entry["id"], {})[run["runIndex"]] = run
+        def meter_sig(run: JsonObject, ml=None):
+            ml = run_logic(run) if ml is None else ml
+            return (ml, run["command"]) if ml is not None else (None, run["command"], run["arms"][0].get("inputs"))
+        for name, older in list(retained.items()):
+            if not has_saving(older) or (earned := older["saving"])["tree"] == candidate:
+                continue
+            oid, older_run, replacement = older["id"], runs[older["runIndex"]], None
+            older_sig = meter_sig(older_run, logic(older))
+            for new_run in by_item.get(oid, {}).values():
+                if new_run is older_run or (new_sig := meter_sig(new_run)) == older_sig:
+                    continue
+                if new_run["counts"][oid][0] < earned["original"] or earned.get("originalRef") is not None and not holds_refs(new_run["arms"][0].get("resultRef"), earned["originalRef"]):
+                    continue
+                if oid in accepted:
+                    replacement = new_run
+                    break
+                if passes_tree is None:
+                    continue
+                check_key = hashlib.sha256(json.dumps(new_sig, sort_keys=True).encode()).hexdigest()[:16]
+                if check_key in (checked := earned.get("checked") or ()):
+                    continue
+                verdict = once(("tree", earned["tree"], check_key), lambda new_run=new_run, tree=earned["tree"]: passes_tree(new_run, tree))
+                if verdict is False:
+                    replacement = new_run
+                    break
+                if verdict is True:
+                    earned["checked"] = sorted({*checked, check_key})
+            if replacement is None:
+                continue
+            if replacement["command"] != older_run["command"] and (live_proof := (live_by_id.get(oid) or {}).get("comparison")):
+                case_runs = live_proof.get("caseRuns", {})
+                if {older_run["command"], replacement["command"]} <= set(case_runs):
+                    kept = {cmd: idx for cmd, idx in case_runs.items() if cmd != older_run["command"]}
+                    live_by_id[oid]["comparison"] = binding(live_proof, runs[max(kept.values())], kept)
+            if any(other is not older and other["id"] == oid and other["runIndex"] == replacement["runIndex"] for other in retained.values()):
+                del retained[name]
+            else:
+                older["runIndex"] = replacement["runIndex"]
+                earn(older, replacement) if _own_count(oid, replacement) == "saving" else older.pop("saving", None)
+    savings = [(name, entry) for name, entry in retained.items() if has_saving(entry)]
     for position, (name, older) in enumerate(savings):
         latest, earned = runs[older["runIndex"]], older["saving"]
         now = latest.get("counts", {}).get(older["id"], (0, None))[1] if latest["candidateTree"] == candidate and latest["valid"] else None
@@ -426,7 +516,7 @@ def retain_savings(retained: JsonObject, items: list[JsonObject], runs: list[Jso
                 newer["id"] == older["id"] and newer["saving"]["original"] >= earned["original"]
                 and (newer["saving"]["best"] == earned["best"] if now is None else now <= newer["saving"]["best"] <= earned["best"])
                 and (runs[newer["runIndex"]]["arms"] == latest["arms"]
-                     or covers(logic(newer), logic(older))) and holds(newer["saving"], earned) for _, newer in savings[position + 1:]):
+                     or covers(logic(newer), logic(older))) and holds_refs(newer["saving"]["originalRef"], earned["originalRef"]) for _, newer in savings[position + 1:]):
             del retained[name]
 
 
@@ -488,6 +578,20 @@ def rejection_view(record: JsonObject) -> JsonObject:
     """The ledger retains the full command output."""
     return {**{key: value for key, value in record.items() if key != "output"},
             **({"output": " ".join(record["output"].split()).encode("utf-8", "replace")[:300].decode("utf-8", "ignore")} if record.get("output") else {})}
+
+
+def group_rejections(rows: list[JsonObject]) -> list[JsonObject]:
+    """Group rejection/refusal receipt rows sharing identical non-target payload once under `targets`."""
+    grouped: dict[str, tuple[JsonObject, list[object], object]] = {}
+    for row in rows:
+        target = row.get("target")
+        body = {key: value for key, value in row.items() if key not in ("target", "claim")}
+        signature = json.dumps(body, sort_keys=True)
+        grouped.setdefault(signature, (body, [], row.get("claim")))[1].append(target)
+    return [
+        {**body, **({"targets": targets} if len(targets) > 1 else {"target": targets[0], **({"claim": claim} if claim is not None else {})})}
+        for body, targets, claim in grouped.values()
+    ]
 
 
 def comparison_view(run: JsonObject, *, detail: bool = False, show_output: bool = True) -> JsonObject:

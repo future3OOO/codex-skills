@@ -44,9 +44,9 @@ def base_environment() -> dict[str, str]:
             "SHLVL": "0", "PYTHONDONTWRITEBYTECODE": ""}
 
 
-def _join_shell_command(assignments: dict[str, str], exec_words: tuple[str, ...] | list[str]) -> str:
+def _join_shell_command(assignments: dict[str, str], exec_words: tuple[str, ...] | list[str], quote=shlex.quote) -> str:
     """Format leading `NAME=VALUE` assignments with value-only quoting so bash interprets them as assignments."""
-    return " ".join([*(f"{k}={shlex.quote(v)}" for k, v in assignments.items()), *map(shlex.quote, exec_words)])
+    return " ".join([*(f"{k}={quote(v)}" for k, v in assignments.items()), *map(quote, exec_words)])
 
 
 def _expand_pass_vars(text: str, pass_vars: dict[str, str]) -> str:
@@ -99,6 +99,39 @@ def parse_case_command(
     if require and env_pos == len(words):
         raise ValueError("probe command must name an executable")
     return words, words[leading:], dict(assignments), bound
+
+
+def case_command_identity(
+    identity: RepoIdentity, text: str, scratch: str | None = None,
+) -> tuple[tuple[tuple[str, str], ...], tuple[str, ...]]:
+    """Canonical command identity normalizing only workflow-injected checkout PYTHONPATH while preserving all user env."""
+    _, exec_words, assignments, _ = parse_case_command(identity, text, scratch)
+    if "PYTHONPATH" in assignments:
+        def _norm(value: str) -> list[str]:
+            return [os.path.normpath(os.path.join(identity.root, entry)) for entry in value.split(os.pathsep) if entry]
+        entries = _norm(assignments.pop("PYTHONPATH"))
+        if entries[:1] == [os.path.normpath(identity.root)]:
+            entries = entries[1:]
+        if entries and entries != _norm(base_environment().get("PYTHONPATH", "")):
+            assignments["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(entries))
+    return tuple(sorted(assignments.items())), exec_words
+
+
+def compact_case_command(
+    identity: RepoIdentity, text: str, scratch: str | None = None,
+) -> tuple[str, dict[str, str]]:
+    """Bound command omitting default PYTHONPATH and substituting expandable $REPO_ROOT/$SCRATCH prefixes."""
+    _, exec_words, assignments, _ = parse_case_command(identity, text, scratch)
+    used: dict[str, str] = {}
+    roots = sorted(((n, r) for n, r in (("SCRATCH", scratch), ("REPO_ROOT", identity.root)) if r), key=lambda x: -len(x[1]))
+    def _fmt(value: str) -> str:
+        for name, root in roots:
+            if value == root or value.startswith(root + os.sep):
+                used[name] = root
+                tail = value[len(root):]
+                return f"${name}{tail}" if shlex.quote(value) == value else f'"${name}' + re.sub(r'([\\"$])', r'\\\1', tail) + '"'
+        return shlex.quote(value)
+    return _join_shell_command(assignments, exec_words, _fmt), used
 
 
 def case_environment(identity: RepoIdentity, text: str, scratch: str | None = None) -> tuple[list[str], dict[str, str], dict[str, str]]:

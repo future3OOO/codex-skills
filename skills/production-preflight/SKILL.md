@@ -80,7 +80,7 @@ Describe concrete inputs and outcomes. Name each item's test, existing or to be 
 
 Record materially different readings as the owning item's `interpretations` with concrete discriminating `boundaryInputs`; settle them from authority before dependent code, or leave them visibly unsettled, which keeps TDD incomplete. The existing advisor challenges the expectation itself against the request. No authored proof status exists; the runner derives it.
 
-Update changed items by id with `record tdd-map` when obligations change. The runner supplies change or preservation results, freshness and completion. An empty list is appropriate only when there is no behavior claim.
+After preflight is recorded, update changed items by id through the workflow tool's `["record", "tdd-map", "--input", ...]` call. The runner derives change or preservation results, freshness and completion. An empty list is appropriate only when there is no behavior claim.
 
 ## Recording
 

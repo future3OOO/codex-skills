@@ -33,7 +33,7 @@ from ._workflow_db import (
     read_evidence,
     read_manifest,
 )
-from .case_runner import archive_savings, refresh_proof, scratch_path as scratch_path
+from .case_runner import archive_savings, refresh_proof, scratch_path as scratch_path, tree_passes_meter
 from .command_runner import display_case_command, parse_case_command
 from .repo_identity import RepoIdentity
 from .workflow_documents import ADVISOR_SHAPES, CASE, ITEM_SHAPE, RECORD_SHAPES, validate_advisor_projection, validate_design_declaration, quality_candidates
@@ -407,7 +407,9 @@ def commit_tdd(identity: RepoIdentity, slug: str, workflow_id: str | None, summa
             ref = run.get("measuring", {}).get(path)
             return transaction.evidence(ref)["octets"].encode("latin1") if ref else Path(path).read_bytes() if os.path.isfile(path) else None
         behavior_map.retain_savings(summary_doc["evaluation"], items, summary_doc["runs"], candidate, lambda reference: (
-            (staged[reference].document if reference in staged else transaction.evidence(reference)) or {}).get("values", [None])[0], meter)
+            (staged[reference].document if reference in staged else transaction.evidence(reference)) or {}).get("values", [None])[0], meter,
+            passes_tree=lambda run, tree: tree_passes_meter(identity, run, tree, summary_doc["runs"]),
+            accepted=release.get("accepted", ()) if release else ())
         readiness = None if selected_only else _readiness_lines(identity, state, items,
                     documents=(summary_doc, None), candidate=candidate, keys=True)
         archived = archive_savings(identity, state["workflowId"], summary_doc)
@@ -580,10 +582,11 @@ def commit_retained_checks(identity: RepoIdentity, slug: str, workflow_id: str, 
         return _commit(transaction, state, "retained-checks", evidence=[write])
 
 
-def hold_draft(identity: RepoIdentity, draft: JsonObject) -> None:
+def hold_draft(identity: RepoIdentity, draft: JsonObject, slug: str | None = None, workflow_id: str | None = None) -> None:
     with mutation(identity) as transaction:
-        transaction.state["heldDraft"] = draft
-        _commit(transaction, transaction.state, "advisor-held-draft")
+        state = _bound_instance_state(transaction.state, slug, workflow_id, require_id=False) if slug or workflow_id else _require_state(transaction.state)
+        state["heldDraft"] = draft
+        _commit(transaction, state, "advisor-held-draft")
 
 
 def commit_rejections(identity: RepoIdentity, slug: str, workflow_id: str, records: list[JsonObject]) -> JsonObject:
@@ -1270,6 +1273,8 @@ def checkpoint(identity: RepoIdentity, phase: str, *, reconsult: bool = False,
     state = _require_state(read_workflow(identity))
     workflow_id = instance_id(state)
     candidate = active_candidate_tree(identity)
+    if held := phase == "preflight-advice" and state.get("heldDraft") is not None:  # it resumes the consultation that held it
+        reconsult, preflight_draft = bool(state.get("preflightRounds")), state["heldDraft"]
     revalidation = bool(state.get("revalidation"))
     reviewing = phase == "code-review"
     phase_steps = ("repo-context-forge",) if phase == "preflight-advice" else (("tdd", "preflight", "verification") if reviewing else ("tdd", "preflight", "verification", "code-review"))
@@ -1328,7 +1333,7 @@ def checkpoint(identity: RepoIdentity, phase: str, *, reconsult: bool = False,
         "slug": state.get("slug"),
         "workflowId": state.get("workflowId"),
         "nextAction": state.get("nextAction"),
-        "sessionMode": "resume" if reconsult or phase == "final-review" and state.get("finalStarted") else "create",  # its own session, from its first consult on
+        "sessionMode": "resume" if reconsult or held or phase == "final-review" and state.get("finalStarted") else "create",  # its own session, from its first consult on
         "passStartOid": state.get("passStartOid"),
         "activeCandidateTree": candidate,
         "scratchPath": scratch_path(identity, state),
@@ -1354,8 +1359,8 @@ def checkpoint(identity: RepoIdentity, phase: str, *, reconsult: bool = False,
     entries = _review_entries(items, rejections(state, "item"))
     earned = {}
     for key, case in (document or {}).get("evaluation", {}).items():
-        if saving := case.get("saving"):
-            earned.setdefault(case["id"], {})[key] = {field: saving[field] for field in ("original", "best", "tree")}
+        if behavior_map.has_saving(case):
+            earned.setdefault(case["id"], {})[key] = {field: case["saving"][field] for field in ("original", "best", "tree")}
     owners, shared = {}, []
     # Identical displayed proof renders once; each later owner names the first.
     for entry in entries:
@@ -1604,10 +1609,11 @@ def _readiness_lines(identity: RepoIdentity, state: JsonObject, items: list[Json
     items, judged, current = held[key]
     evaluation, observations = ([{**entry, "comparison": dict(entry["comparison"])} for entry in group] for group in judged)
     scratch = scratch_path(identity, state)
+    measured_ids = tuple(state.get("measuredItems", []))
     for entry in (*observations, *evaluation):
-        if any(reason.endswith(entry["comparison"].get("command") or "\0") for reason in behavior_map._case_question(entry)):
+        if any(reason.endswith(entry["comparison"].get("command") or "\0") for reason in behavior_map._case_question(entry, measured=entry["id"] in measured_ids)):
             entry["comparison"]["command"] = (entry.get("caseKey") or behavior_map.case_key(entry["id"], entry["comparison"])) if keys else display_case_command(identity, entry["comparison"]["command"], scratch)
-    cases = behavior_map.open_obligations(items, evaluation, observations, keys, tuple(state.get("measuredItems", [])))
+    cases = behavior_map.open_obligations(items, evaluation, observations, keys, measured_ids)
     return {"open": cases, "reviewCurrent": current}  # an item never run has its open line
 
 
@@ -1662,6 +1668,8 @@ def next_operation(identity: RepoIdentity, state: JsonObject, receipt: JsonObjec
             consult += ["--design-file", str(design)]
         elif declaration.get("status") == "absent":
             consult += ["--design-absent", declaration["reason"]]
+        if state.get("heldDraft") is not None:  # the consult resumes the round that held it
+            return {"command": shlex.join(consult)}
         if draft:
             consult += ["--reconsult"]
         reply = {"command": shlex.join(consult), "args": ["--preflight-file", preflight_file or "<current-draft.json>"]}

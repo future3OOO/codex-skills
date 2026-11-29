@@ -50,13 +50,22 @@ def preflight_document(path: str) -> JsonObject:
 PREFLIGHT_SECTIONS = frozenset({"authoritativeContract", "behaviorMap"})
 
 
-def finalised_draft(draft: JsonObject, changes: object) -> JsonObject:
+def finalised_draft(draft: JsonObject, changes: object, *, collect: bool = False):
+    """Apply `changes` to `draft`. With `collect=True`, return `(errors, draft_or_none, candidate_items)` without raising."""
     if not isinstance(changes, dict) or set(changes) - {"authoritativeContract", "items", "removed"}:
-        raise ValueError("an answer's draft takes authoritativeContract, items and removed")
+        err = "an answer's draft takes authoritativeContract, items and removed"
+        if collect:
+            return [err], None, []
+        raise ValueError(err)
     contract = changes.get("authoritativeContract", draft["authoritativeContract"])
-    if not _text(contract):
-        raise ValueError("preflight authoritativeContract must be non-empty text")
-    return {"authoritativeContract": contract.strip(), "behaviorMap": merge(draft["behaviorMap"], changes)[1]}
+    merge_errors, candidate_items = merge(draft["behaviorMap"], changes, collect=True)
+    errors = ([] if _text(contract) else ["preflight authoritativeContract must be non-empty text"]) + merge_errors
+    result = None if errors else {"authoritativeContract": contract.strip(), "behaviorMap": candidate_items}
+    if collect:
+        return errors, result, candidate_items
+    if errors:
+        raise ValueError("; ".join(errors))
+    return result
 
 
 def advisor_envelope(

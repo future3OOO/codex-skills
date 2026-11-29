@@ -1010,7 +1010,7 @@ def archive_savings(identity: RepoIdentity, workflow_id: str, document: JsonObje
     """Bind each newly earned saving to external files its run read, stored once by content."""
     stored = {}
     for entry in document["evaluation"].values():
-        if not entry.get("saving") or "measuring" in (run := document["runs"][entry["runIndex"]]):
+        if not behavior_map.has_saving(entry) or "measuring" in (run := document["runs"][entry["runIndex"]]):
             continue
         reads = {name for arm in run["arms"] for name in arm.get("reads", ()) if not name.startswith(identity.root + os.sep) and os.path.isfile(name)}
         for path in reads - stored.keys():
@@ -1018,6 +1018,19 @@ def archive_savings(identity: RepoIdentity, workflow_id: str, document: JsonObje
         entry["runIndex"] = len(document["runs"])
         document["runs"].append({**run, "runIndex": entry["runIndex"], "measuring": {path: stored[path].evidence_id for path in reads}})
     return list({write.evidence_id: write for write in stored.values()}.values())
+
+
+def tree_passes_meter(identity: RepoIdentity, run: JsonObject, tree: str, runs: list[JsonObject]) -> bool | None:
+    """Run `run`'s meter against an earlier earning `tree`; False proves that tree fails the updated meter, None cannot verify."""
+    try:
+        if _git(identity, "cat-file", "-t", tree).strip() != b"tree":
+            return None
+        probe = {key: run[key] for key in ("command", "support", "timeout", "behaviorId", "probeFiles", "probeTree", "captureKey", "measuring") if key in run}
+        checked = _compare(identity, str(run["originalTree"]), tree, {**probe, "candidateTree": tree}, list(runs), passing_original=True)
+    except (WorkflowError, RuntimeError, OSError, ValueError):
+        return None
+    return None if any(arm["outcome"] == "incomplete" for arm in checked["arms"]) else bool(
+        checked["valid"] and checked["arms"][-1]["outcome"] == "passed" and not checked.get("differs"))
 
 
 def _bound(identity: RepoIdentity, probe: JsonObject, workflow_id: str) -> dict[str, str]:

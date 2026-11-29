@@ -28,18 +28,7 @@ telemetry needs no action.
 
 ## Lowest-Cost Implementation Decision
 
-Maximum justified performance at fixed required behavior is an acceptance criterion
-of every production task: demonstrated avoidable work in the requested production
-path is a release blocker. The lead drives it from the first draft. The advisor's findings are a floor; the lead is
-free to find a cheaper correct design. When avoidable work is identified the lead owns
-the investigation, and its default is to implement the cheapest correct removal, verify
-behavior and measure the result.
-
-The burden of proof sits with keeping a cost. Before code review, show the saving in
-the candidate or give evidence specific to that cost showing why keeping it is required
-or cheaper. "Unverified" means investigate. A scope assertion, a passing behavior test,
-the size of the change or a constraint the lead wrote into its own draft closes nothing;
-the reviewer blocks a demonstrated omission.
+Enforce `AGENTS.md`'s Minimal Whole-System Cost and `code-quality` from the first draft: the advisor's findings are a floor, and the burden of proof sits with keeping a cost. Before code review, remove each identified avoidable cost or provide concrete evidence that keeping it is required or cheaper; scope assertions, patch size, or self-imposed draft limits never close a cost.
 
 Establish contract authority before adopting a corrective assertion or edit. Trace
 supported inputs, callers, callees, lifecycle paths and shared-state interactions
@@ -102,7 +91,7 @@ The decision is complete only when one outcome is recorded:
 ## Data, Types, and Boundaries
 
 - Validate untrusted inputs at the boundary.
-- Treat network, HTTP, env, Firestore, Pub/Sub, Chat, Gmail, Cloud Tasks, and third-party payloads as `unknown` until validated.
+- Treat external, network, HTTP, env, and third-party payloads as `unknown` until validated.
 - Validate once at the boundary with one consistent schema path, then convert to typed internal DTOs.
 - Re-check invariants at state-mutation boundaries.
 - Do not pass raw provider payloads deeper into the system.
