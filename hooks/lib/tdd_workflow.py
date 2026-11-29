@@ -1051,7 +1051,7 @@ def release(identity: RepoIdentity, state: JsonObject, draft: JsonObject, intake
         entry.update(edits.get(entry["id"], {}))
         proof = entry.get("comparison", {})
         if entry["id"] in accepted | costs and entry["id"] in (counts := proof.get("counts", {})):
-            credited = behavior_map.credit(None, entry["id"], counts, set(mapped), accept=True)
+            credited = behavior_map.credit(proof.get("credited"), entry["id"], counts, set(mapped), accept=True)
             if entry["id"] not in accepted:
                 credited.update(best=(proof.get("credited") or credited)["best"],
                                 held="kept open by its advisor until its case counts the work its findings name",

@@ -266,7 +266,8 @@ def credit(prior: JsonObject | None, identifier: str, counts: JsonObject, mapped
     The original run is the first best. A reading below the best is credited only when it sees at least the original
     work the best saw, every other cost its case reported is reported and did not rise, and, below a best that already
     gained on the original, the case reports such a cost; a rise never resets the best.
-    `accept`: its advisor decided this reading, credited as it stands."""
+    `accept`: its advisor decided this reading, preserving any higher prior collateral guardrail per key; an elevated
+    advisor-accepted ceiling (`previous[name] > original`) also remains an upper bound across later credited improvements."""
     original, count = counts[identifier]
     after = {name: pair[1] for name, pair in counts.items() if name not in mapped}
     prior = prior or {"original": original, "best": original, "costs": {}}
@@ -279,7 +280,11 @@ def credit(prior: JsonObject | None, identifier: str, counts: JsonObject, mapped
             or (f"reports no collateral cost besides map counts: print other costs in WORKFLOW_METRICS, or tdd --reject {identifier} --report 'REASON'" if not after and count < prior["best"] < prior["original"] else None))
     if not accept and (held or count >= prior["best"]):
         return {"original": prior["original"], "best": prior["best"], "held": held, "costs": previous}
-    return {"original": original, "best": count, "costs": after}
+    costs = {
+        name: max(previous[name], value) if accept or previous[name] > counts[name][0] else value
+        for name, value in after.items()
+    }
+    return {"original": original, "best": count, "costs": costs}
 
 
 def _own_count(identifier: str, run: JsonObject, remaining: int | None = None) -> str | None:

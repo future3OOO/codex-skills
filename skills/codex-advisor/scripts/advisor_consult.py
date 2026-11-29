@@ -221,6 +221,7 @@ _PREFLIGHT_R1 = (
     "printing WORKFLOW_RESULT=<JSON of the results the request keeps: the workflow requires it identical on both trees and every run, so no result the request changes, no timing, path or version> "
     "and WORKFLOW_METRICS=<one flat JSON object of counts, each under the id its item will have>, on the real workload of the callers, and run it here: "
     "its counts on this tree are the baseline of the problem, and the candidate proves the removal and its tradeoffs, so a removal not yet built never drops a measured cost. "
+    "Any unmapped key in WORKFLOW_METRICS is enforced as a strict no-rise guardrail (candidate <= original): make an expected tradeoff of your own design (such as index storage or necessary replacement work) a mapped item with its justified remaining ceiling, or print it outside WORKFLOW_METRICS—never leave an expected 0->N or storage rise as an unmapped WORKFLOW_METRICS trap. "
     "Reuse a valid case or measurement the draft or project already holds instead. Give each command in its finding: the lead implements against it and the workflow runs it on both trees, including the previous best when needed, through repair and final review.\n"
     "Approve one item per cost family the operation pays, its workloads as inputs, with an inclusive remaining count. "
     "Trace the measured operation to every caller and data collection, including sibling loops in the same function. List the sites in the approved case. "
@@ -241,7 +242,7 @@ _PREFLIGHT_R2 = (
     "Ground expectations in the request, an executed original operation, or the existing owner or engine on the same input. "
     "Use request-grounded properties only when no owner exists; establish the requested effect, not just a round-trip. Required outcomes are authoritative.\n"
     "Before sealing a measured cost, trace it through every data collection and caller in the operation. Name the separate sites in the outcome; the script counts each or one event that covers all. "
-    "Set remaining to the justified final count. Reuse literal case commands and existing workloads. The workflow performs every comparison.\n"
+    "Set remaining to the justified final count. Keep unmapped WORKFLOW_METRICS keys strictly for no-rise guardrails (candidate <= original); put expected design tradeoffs (like index storage or necessary replacement work) in a mapped item with its justified remaining ceiling or outside WORKFLOW_METRICS. Reuse literal case commands and existing workloads. The workflow performs every comparison.\n"
     "Finalise the draft with required outcomes in your answer's draft: the contract text when it changes, each changed item by id with only its changed fields (null removes an optional one), each new item, and the ids you remove. "
     "Bind each cost item to the case you measured it with, in its cases, without new probes; add each material finding, behavior or cost, as an item, and state your model, chosen design and deciding evidence in your findings: "
     "the lead builds that design, required behavior and performance improvements included, in its first implementation.\n"
@@ -253,7 +254,7 @@ _PREFLIGHT_DECLINE = (
     "Release an item only when that measurement shows keeping its cost is cheaper in real use than removing it; list each released id in your draft's removed and keep the others. "
     "A kept item whose ceiling you correct goes in your draft's items by id with its corrected remaining; list in your draft's accepted each kept item whose recorded reading, every cost it reports included, you accept as it stands: "
     "the workflow judges its later readings against that one. List in costs instead a kept item whose reported costs (a storage or other tradeoff) you accept while its count or coverage stays unproved: "
-    "the case is yours, so correct it in scratch to count that work before you answer; the workflow remeasures it on both trees with your answer and judges that reading against those costs. Return approved, with your reasons in findings."
+    "the case is yours, so correct it in scratch to count that work before you answer—do not add expected replacement-work counters as unmapped WORKFLOW_METRICS keys (unmapped keys enforce candidate <= original; fold replacement work into the mapped item's count or print diagnostics outside WORKFLOW_METRICS); the workflow remeasures it on both trees with your answer and judges that reading against those costs. Return approved, with your reasons in findings."
 )
 _FINAL_BASE = (
     "Checkpoint Interface: final-review\n"
