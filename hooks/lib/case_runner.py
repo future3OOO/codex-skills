@@ -1103,7 +1103,7 @@ def _compare_many(identity: RepoIdentity, original: str, candidate: str, probes:
     """Compare each probe against `original` and `candidate`, reusing cached arm executions."""
     probes = [{**probe, "timeout": min(MAX_CASE_SECONDS, probe["timeout"])} for probe in probes]
     scope = _EXECUTION.get()
-    cache = {}
+    cache = scope.setdefault("arms", {})
     for run in [*runs, *probes]:
         for arm in run.get("arms", []):
             if arm.get("contextKey") and arm.get("outcome") in {"passed", "failed"}:

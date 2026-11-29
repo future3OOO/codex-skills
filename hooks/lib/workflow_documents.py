@@ -51,7 +51,8 @@ PREFLIGHT_SECTIONS = frozenset({"authoritativeContract", "behaviorMap"})
 
 
 def finalised_draft(draft: JsonObject, changes: object, *, collect: bool = False):
-    """Apply `changes` to `draft`. With `collect=True`, return `(errors, draft_or_none, candidate_items)` without raising."""
+    """Apply `changes` to `draft`. With `collect=True`, return `(errors, merged_draft_or_none, candidate_items)` without raising;
+    a merged draft is always returned when `changes` is a valid draft object so valid edits can be held across retries."""
     if not isinstance(changes, dict) or set(changes) - {"authoritativeContract", "items", "removed"}:
         err = "an answer's draft takes authoritativeContract, items and removed"
         if collect:
@@ -60,12 +61,13 @@ def finalised_draft(draft: JsonObject, changes: object, *, collect: bool = False
     contract = changes.get("authoritativeContract", draft["authoritativeContract"])
     merge_errors, candidate_items = merge(draft["behaviorMap"], changes, collect=True)
     errors = ([] if _text(contract) else ["preflight authoritativeContract must be non-empty text"]) + merge_errors
-    result = None if errors else {"authoritativeContract": contract.strip(), "behaviorMap": candidate_items}
+    merged = {"authoritativeContract": contract.strip() if _text(contract) else draft["authoritativeContract"],
+              "behaviorMap": candidate_items}
     if collect:
-        return errors, result, candidate_items
+        return errors, merged, candidate_items
     if errors:
         raise ValueError("; ".join(errors))
-    return result
+    return merged
 
 
 def advisor_envelope(

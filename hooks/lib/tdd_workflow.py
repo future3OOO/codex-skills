@@ -711,7 +711,8 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
     specs = [(None if item == "-" else item, value) for item, value in args.case] + ([(args.behavior_id[0] if args.behavior_id else None, shlex.join(command))] if command else [])
     drafted = [] if args.behavior_id and update is None else list(dict.fromkeys(
         (entry["id"], value) for entry in target_items for value in entry.get("cases", [])
-        if correct_filter is None or (entry["id"] in correct_filter[0] and value == correct_filter[1])))
+        if not behavior_map.readings_unsettled(entry)
+        and (correct_filter is None or (entry["id"] in correct_filter[0] and value == correct_filter[1]))))
     selected, support_overrides = [], {}
     if not specs and not args.correct:
         if set(args.behavior_id) - target_ids:
@@ -961,6 +962,81 @@ def approved_items(identity: RepoIdentity, state: JsonObject) -> dict[str, JsonO
     ref = state.get("preflightEvidence")
     return cr._sample_input(("approved-items", identity.root, ref), lambda: {
         item["id"]: item for item in behavior_map.recorded_map(None, evidence_document(identity, ref)) or []})
+
+
+def qualify_cases(
+    identity: RepoIdentity, state: JsonObject, items: list[JsonObject], prior_items: list[JsonObject],
+    *, scratch: str | None = None,
+) -> tuple[list[str], list[JsonObject]]:
+    """Qualify preflight cases on frozen `passStartOid^{tree}` through TDD's own runner, returning `(errors, runs)`.
+    Measured items report invalid/unmeasured cases; unmeasured items keep qualifying prior cases or stay unbound."""
+    _execution_cache(identity, state)
+    original = _git(identity, "rev-parse", f"{state['passStartOid']}^{{tree}}").decode().strip()
+    prior_cases = {entry["id"]: list(entry.get("cases") or ()) for entry in prior_items if isinstance(entry, dict) and entry.get("id")}
+    inventory, runs, compared_by_key, errors = _probe_files([], identity, []), [], {}, []
+
+    def run_batch(pairs: list[tuple[JsonObject, str]]) -> None:
+        keys, probes = [], []
+        for entry, cmd in pairs:
+            kept = original if entry.get("kind") == "preservation" else None
+            key = (cmd, kept)
+            if key in compared_by_key or key in keys:
+                continue
+            try:
+                probe = _probe_capture(identity, {"command": cmd}, original, MAX_CASE_SECONDS, None, inventory, kept, scratch=scratch)
+                if "WORKFLOW_GROWTH" in cr._comparison_input(identity, probe, scratch)[1]["assignments"]:
+                    compared_by_key[key] = None
+                    continue
+            except (ValueError, RuntimeError, OSError) as exc:
+                compared_by_key[key] = str(exc)
+                continue
+            probe["failing"] = () if kept else (original,)
+            keys.append(key)
+            probes.append(probe)
+        if probes:
+            compared_by_key.update(zip(keys, _compare_many(identity, original, original, probes, runs)))
+
+    def issue(entry: JsonObject, cmd: str) -> str | None:
+        result = compared_by_key.get((cmd, original if entry.get("kind") == "preservation" else None))
+        if result is None:
+            return None  # WORKFLOW_GROWTH case skipped
+        if isinstance(result, str):
+            return result
+        arm = result["arms"][0]
+        if arm["outcome"] == "incomplete":
+            return arm.get("error") or behavior_map.failure_line(arm)
+        if entry.get("measured") is True:
+            if arm["outcome"] != "passed":
+                return f"the command exited {arm['exitCode']}: " + behavior_map.failure_line(arm)
+            if entry.get("id") not in (result.get("counts") or {}):
+                return f'its measurement reports no count for {entry["id"]}: print WORKFLOW_METRICS={{"{entry["id"]}": COUNT, ...}}, a flat object of non-negative numbers, on the workload its case measures'
+            return None
+        return "; ".join(_unexpected(entry, result, baseline=True)[0]) or None
+
+    active = [e for e in items if isinstance(e, dict) and not behavior_map.readings_unsettled(e)]
+    run_batch([(e, c) for e in active for c in e.get("cases") or () if isinstance(c, str) and c.strip()])
+    fallbacks: list[tuple[JsonObject, list[str]]] = []
+    for entry in active:
+        declared = [c for c in entry.get("cases") or () if isinstance(c, str) and c.strip()]
+        if entry.get("measured") is True:
+            for cmd in declared or ["-"]:
+                if why := (issue(entry, cmd) if declared else "a measured item requires a runnable case command"):
+                    errors.append(f"{entry.get('id')}: its case {cmd}: {why}")
+        elif declared:
+            if kept_cmds := [cmd for cmd in declared if issue(entry, cmd) is None]:
+                entry["cases"] = kept_cmds
+            elif prior := [c for c in prior_cases.get(entry.get("id"), ()) if c not in declared]:
+                fallbacks.append((entry, prior))
+            else:
+                entry.pop("cases", None)
+    if fallbacks:
+        run_batch([(e, c) for e, cmds in fallbacks for c in cmds])
+        for entry, cmds in fallbacks:
+            if kept_cmds := [c for c in cmds if issue(entry, c) is None]:
+                entry["cases"] = kept_cmds
+            else:
+                entry.pop("cases", None)
+    return errors, runs
 
 
 def map_update(identity: RepoIdentity, state: JsonObject, value: JsonObject) -> JsonObject:

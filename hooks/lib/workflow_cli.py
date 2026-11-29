@@ -341,11 +341,11 @@ def record_preflight(identity: RepoIdentity, slug: str | None, workflow_id: str 
             preflight_file=str(Path(input_path).resolve()) if input_path and input_path != "-" else None)})
         return 2
     edits = {"draftEdits": intake["draftEdits"]} if intake.get("draftEdits") else {}
-    written = all(item.get("cases") and not behavior_map.readings_unsettled(item) for item in document["behaviorMap"])
-    if written and document["behaviorMap"] and not check:  # approval starts TDD on its written cases
+    ready_any = any(item.get("cases") and not behavior_map.readings_unsettled(item) for item in document["behaviorMap"])
+    if ready_any and not check:  # approval starts TDD on all ready cases; unbound/unsettled items stay open
         return _run_tdd(["--repo", identity.root, "--slug", slug, "--workflow-id", workflow_id],
                         emit=lambda receipt: _emit_json({**receipt, **edits})) & 2
-    receipt = _receipt(state, identity, evidenceId=evidence_id, status="passed", obligations=not written, **edits)
+    receipt = _receipt(state, identity, evidenceId=evidence_id, status="passed", obligations=not ready_any, **edits)
     if check:
         receipt = {k: v for k, v in receipt.items() if k != "evidenceId"} | {"checked": True}
     _emit_json(receipt)
@@ -400,20 +400,23 @@ def record_advisor(identity: RepoIdentity, *, slug: str | None, workflow_id: str
                         if not ((err := unstartable(identity, [{"id": identifier, "cases": [c]}], refuse=False, scratch=scratch)) and errors.extend(err) is None)]
             if raw_cases and len(ok_cases) == len(raw_cases):
                 entry["cases"] = ok_cases
-            if verdict == "approved" and entry.get("measured") is True:
-                for case in ok_cases or ([] if raw_cases else ["-"]):
-                    if why := tdd.measured(identity, case, identifier or None, strict=True, scratch=scratch)[1]:
-                        errors.append(f"{identifier}: its case {case}: {why}")
+        preflight_runs: list[dict[str, object]] = []
+        if verdict == "approved" and draft is not None:
+            to_qualify = draft["behaviorMap"] if not errors else [e for e in candidate_items if isinstance(e, dict) and e.get("measured") is True]
+            q_errors, preflight_runs = tdd.qualify_cases(identity, state, to_qualify, submitted_draft["behaviorMap"], scratch=scratch)
+            errors.extend(q_errors)
         if errors:
             held_msg = ""
             if draft is not None:
                 ws.hold_draft(identity, draft, slug, workflow_id)
                 held_msg = "; this draft is held: its advisor answers with only what it corrects"
             raise ValueError("; ".join(errors) + held_msg)
+        if preflight_runs and intake is not None:
+            intake["runs"] = preflight_runs
     state = ws.record_advisor_result(
         identity, slug, workflow_id, stage, source, verdict, reason=reason, design=design,
         intake=intake, expected_candidate_tree=expected_candidate_tree or candidate, execution=execution,
-        preflight_draft=draft, submitted_draft=submitted_draft if changes is not None else None)
+        preflight_draft=draft, submitted_draft=submitted_draft if (changes is not None or state.get("heldDraft") is not None) else None)
     recorded = state.get("finalReviewContextMismatchEvidence") or state.get("advisorPreflight" if stage == "preflight" else "finalReview", {}).get("intakeEvidence")
     details = {"intake": recorded} if recorded else {}
     if stage == "final" and not state.get("finalReviewContextMismatchEvidence") and (why := state.get("finalReview", {}).get("reason")):
