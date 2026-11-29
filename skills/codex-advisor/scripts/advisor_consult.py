@@ -27,6 +27,7 @@ from hooks.lib._workflow_db import LedgerError, WorkflowError  # noqa: E402
 from hooks.lib.repo_identity import RepoIdentityError, try_resolve_repo_identity  # noqa: E402
 from hooks.lib.state_store import _flock, _git, atomic_write_bytes, comparison_scope, read_json as _read_json_opt, secure_dir, state_root  # noqa: E402
 from hooks.lib.workflow_cli import prepare_checkpoint, record_advisor, record_preflight  # noqa: E402
+from hooks.lib import behavior_map  # noqa: E402
 from hooks.lib.workflow_documents import preflight_document, validate_design_declaration  # noqa: E402
 from hooks.lib.workflow_state import WORKFLOW, bound_state, evidence_document, open_findings, read_workflow, safe_slug  # noqa: E402
 
@@ -207,69 +208,41 @@ def estate_main(argv: list[str] | None = None) -> int:
     os.execvpe(argv_cmd[0], argv_cmd, environment)
 _PREFLIGHT_R1 = (
     "Checkpoint Interface: preflight-advice\n"
-    "Choose among designs that keep every result the request keeps; the rubric never licenses deleting a check or branch a kept behavior depends on. "
-    "Each preservation item takes the original's result on the behaviour the change touches, including every other decision a removed or rewritten condition controls. "
-    "A result the original returns that the request's words do not change is kept exactly as you observed it, even one that looks like a defect: report that as a finding and bind the observed result, never its change. "
-    "Verify deletion-scope claims with bounded read-only inspection of the original deciding source. "
-    "Derive the information and work each result needs, then find where existing owners already provide it. "
-    "Name the smallest owning edit that removes each material avoidable term before dismissing it. "
-    "Patch size, \u201cbroader rewrite\u201d, a stored field, a schema version and an earlier design choice are not cost evidence. "
-    "Use small scratch probes only for a deciding assumption; do not build competing production implementations.\n"
-    "Derive the cost model: repeated calls and scans, copies, retained resources and the inputs that multiply their work, including how often each operation runs in real use and any work it repeats on inputs that haven't changed. "
-    "Attribute the dominant work to its term; removing a smaller or unrelated term does not reduce the remaining dominant work. "
-    "Name the cheaper design. Your measurement is the case of the pass: write it in your scratch as one single-tree command per cost family, related costs sharing it, "
-    "printing WORKFLOW_RESULT=<JSON of the results the request keeps: the workflow requires it identical on both trees and every run, so no result the request changes, no timing, path or version> "
-    "and WORKFLOW_METRICS=<one flat JSON object of counts, each under the id its item will have>, on the real workload of the callers, and run it here: "
-    "its counts on this tree are the baseline of the problem, and the candidate proves the removal and its tradeoffs, so a removal not yet built never drops a measured cost. "
-    "Any unmapped key in WORKFLOW_METRICS is enforced as a strict no-rise guardrail (candidate <= original): make an expected tradeoff of your own design (such as index storage or necessary replacement work) a mapped item with its justified remaining ceiling, or print it outside WORKFLOW_METRICS—never leave an expected 0->N or storage rise as an unmapped WORKFLOW_METRICS trap. "
-    "Reuse a valid case or measurement the draft or project already holds instead. Give each command in its finding: the lead implements against it and the workflow runs it on both trees, including the previous best when needed, through repair and final review.\n"
-    "Approve one item per cost family the operation pays, its workloads as inputs, with an inclusive remaining count. "
-    "Trace the measured operation to every caller and data collection, including sibling loops in the same function. List the sites in the approved case. "
-    "Require a count for each site a partial edit could leave behind, or one nonnegative total instrumented across all of them. Count equivalent replacement work. "
-    "Use a zero ceiling for an avoidable scan. For a positive ceiling, cite what necessary work remains and measure it. A combined case may print separate item counts. "
-    "Bind the workload and build/read frequency to actual callers. Check growth and storage separately when they affect the choice. Keep the functional assertions too.\n"
-    "Keep an item, case or planned line only if deletion breaks required behavior, destroys distinct necessary proof or raises whole-system cost. "
-    "An approved draft cannot authorize changing behavior the request keeps. Return only the checkpoint JSON; approve only when no material gap remains. Findings carry the investigation and deciding evidence.\n"
-    "This consult owns architecture and core efficiency. Use the draft's owner paths and reuse proposals, verify them against source, and replace costly design choices. "
-    "Measure before designing: profile construction and repeated use at the frequencies established by actual callers on production-size inputs that reach each costly path in the requested operation; "
-    "report the largest costs of each part by calls, and design the removal of every material one in each part, doing work that depends only on stored data once where the data is stored, not on each read; "
-    "where a cost stays, give the measurement that shows it must. Derive the least required work and settle the deciding assumption through existing owners. "
-    "Return every material finding, functional and performance, in this consult: the cost model, cheaper design, case commands and deciding evidence."
+    "Verify deletion-scope and reuse claims against original deciding source. "
+    "Bind preservation items to exact original results—even apparent defects (report as findings, never alter); approved drafts never authorize changing kept behavior. "
+    "Use scratch probes only for deciding assumptions; never write competing production code.\n"
+    "Profile construction and repeated reads on real caller workloads first. "
+    "Trace every material cost across callers and sibling loops, name the cheapest justified design, and bind one shared single-tree scratch command per cost family: "
+    "print WORKFLOW_RESULT=<JSON of request-kept results only—deterministic across trees, no timings/paths/changed outputs> "
+    "and WORKFLOW_METRICS=<flat JSON counts keyed by item id>. "
+    "Bound enforced costs (including storage/replacement work) as mapped items with inclusive ceilings (0 for avoidable scans; for positive ceilings, cite and measure necessary remaining work); unmapped keys are diagnostics only. "
+    "Run it here for baselines, reuse valid cases, and cite commands in findings. "
+    "Patch size, stored fields, or schema changes are not cost evidence. "
+    "Approve only with no material gaps; return only checkpoint JSON with findings, cost model, design, commands, and deciding evidence."
 )
 _PREFLIGHT_R2 = (
     "Checkpoint Interface: preflight-advice\n"
-    "Start with your investigation. Reconcile the draft with the whole-operation profile before approval; add any material remaining work the first proposal missed. "
-    "Ground expectations in the request, an executed original operation, or the existing owner or engine on the same input. "
-    "Use request-grounded properties only when no owner exists; establish the requested effect, not just a round-trip. Required outcomes are authoritative.\n"
-    "Before sealing a measured cost, trace it through every data collection and caller in the operation. Name the separate sites in the outcome; the script counts each or one event that covers all. "
-    "Set remaining to the justified final count. Keep unmapped WORKFLOW_METRICS keys strictly for no-rise guardrails (candidate <= original); put expected design tradeoffs (like index storage or necessary replacement work) in a mapped item with its justified remaining ceiling or outside WORKFLOW_METRICS. Reuse literal case commands and existing workloads. The workflow performs every comparison.\n"
-    "Finalise the draft with required outcomes in your answer's draft: the contract text when it changes, each changed item by id with only its changed fields (null removes an optional one), each new item, and the ids you remove. "
-    "Bind each cost item to the case you measured it with, in its cases, without new probes; add each material finding, behavior or cost, as an item, and state your model, chosen design and deciding evidence in your findings: "
-    "the lead builds that design, required behavior and performance improvements included, in its first implementation.\n"
-    "Return approved: you own every remaining change, so this consultation has no changes-required verdict."
+    "Finalize draft (changed authoritativeContract, changed items by id with changed fields only or null to drop optional fields, new items, removed ids). "
+    "Reconcile all material functional and cost findings, binding each cost item's cases to the exact command run (no new probes) with remaining set to the justified final count across all traced sites. "
+    "Ground expectations in the request, executed original behavior, or existing owning code/engine (establishing requested effects, not just round-trips). "
+    "Return approved with cost model, chosen design, and deciding evidence in findings."
 )
 _PREFLIGHT_DECLINE = (
     "Checkpoint Interface: preflight-advice, the lead's declines\n"
-    "The behavior map shows each measured item you bound that the lead declines, with its measurement's output and reason. "
-    "Release an item only when that measurement shows keeping its cost is cheaper in real use than removing it; list each released id in your draft's removed and keep the others. "
-    "A kept item whose ceiling you correct goes in your draft's items by id with its corrected remaining; list in your draft's accepted each kept item whose recorded reading, every cost it reports included, you accept as it stands: "
-    "the workflow judges its later readings against that one. List in costs instead a kept item whose reported costs (a storage or other tradeoff) you accept while its count or coverage stays unproved: "
-    "the case is yours, so correct it in scratch to count that work before you answer—do not add expected replacement-work counters as unmapped WORKFLOW_METRICS keys (unmapped keys enforce candidate <= original; fold replacement work into the mapped item's count or print diagnostics outside WORKFLOW_METRICS); the workflow remeasures it on both trees with your answer and judges that reading against those costs. Return approved, with your reasons in findings."
+    "The behavior map lists declined measured items with measurement output and reason. "
+    "Release an item in draft.removed only when its measurement proves keeping that cost is cheaper in real use than removing it; otherwise keep it. "
+    "List revised ceilings in draft.items (id, remaining) and accepted readings in draft.accepted. "
+    "Return approved with reasons in findings."
 )
 _FINAL_BASE = (
     "Checkpoint Interface: final-review\n"
-    "Read each approved cost, its ceiling, workload, current count and earned best first. Reuse those comparisons. Investigate an uncovered path, dominant original work no item covers, or a new regression once. "
-    "At fixed required behaviour find every regression and the cheapest correct design across the edited code and the whole requested path, existing machinery included, deriving remaining material work inside the repair and collaborators, not wrapper counts; prefer net reduction. "
-    "Check surviving outcomes at original decision sites beyond the green cases and judge remaining obligations of shared logic; reuse project runners, fixtures and supported matrix. "
-    "A demonstrated cheaper design that preserves required behaviour on the affected path blocks commit-ready even if the candidate beats the original. "
-    "The original decides what a preservation sentence keeps; for new behaviour the existing owner or engine decides, the request only where none exists. Use the original overlay for what the workflow's runs do not answer.\n"
-    "Before proposing code, establish which failures share a cause, where it starts and what else it breaks. Repair each cause in the design that produces it: deepen the code that already owns the behaviour (codebase-design), never rebuild beside it what it already decides, never add code per finding; growth needs a cause test it makes pass or measured less work.\n"
-    "Record each cause while you work, with the recording call below: its statement, its test and the one diff, kept outside the checkout, that repairs it; add --retire for a frozen case it disproves. "
-    "The test is one command naming what decides each input: it fails on the reviewed tree and passes with the repair or, where the repair changes no result, passes on both and prints WORKFLOW_METRICS=<JSON object of counts of the work done>, which the workflow compares: set no threshold. "
-    "The workflow runs the test on the reviewed tree and with the repair, and every recorded case with the repair, records the cause when it holds and returns every result: it owns execution and measurement, so run no comparison yourself and build none in scratch. "
-    "Correct a cause from what comes back and record it again: the last diff recorded is the one applied, so it carries every repair. Tests together run within a minute; say what a cut bound leaves out. "
-    "Your answer is the verdict and report lines only, never a recorded cause: a finding nothing independent decides is a report line, and one that blocks with no cause to record, a test that proves nothing or a choice only the user can make, gives in decision the evidence and exactly what settles it. "
-    "commit-ready only once every material obligation is settled; context-mismatch only for mismatched supplied identities."
+    "Start with each approved cost, ceiling, current count, and earned best; reuse recorded comparisons and inspect the original overlay only where they do not answer. "
+    "Check regressions, surviving outcomes at original decision sites, and whether a demonstrated cheaper correct design across the requested path beats the candidate—blocking commit-ready even if candidate beat original.\n"
+    "Group failures by root cause and repair each in its owning module (codebase-design); never add code per finding. "
+    "Record each cause via the call below: its statement, one test naming what decides each input (fails on reviewed tree, passes with repair, or passes on both printing WORKFLOW_METRICS=<JSON counts> with no threshold), and one cumulative diff outside the checkout; add --retire for disproved frozen cases. "
+    "The workflow runs tests and recorded cases on the diff—do not run comparisons yourself; keep total tests under 1 minute and note cut bounds. "
+    "Return only verdict and report lines (never recorded causes; findings nothing independent decides are report lines); for blockers without a recordable cause, state evidence and exact resolution in decision. "
+    "commit-ready only when every material obligation is settled; context-mismatch only for mismatched identities."
 )
 
 
@@ -443,8 +416,7 @@ def _digest(identity, stage: str, receipt: dict, scratch_dir: str, suppress_tail
     tail = ""
     if not suppress_tail:
         nxt = receipt["next"]
-        needed_raw = str(nxt.get("input") or "").partition("\n")[0].encode()
-        needed = (needed_raw if len(needed_raw) <= 200 else needed_raw[:97] + b" ... " + needed_raw[-98:]).decode("utf-8", "ignore")
+        needed = behavior_map.bounded_excerpt(str(nxt.get("input") or "").partition("\n")[0], limit=200)
         unfinished = "final review ends at commit-ready: " if stage == "final" and receipt["nextAction"] != "complete-workflow" else ""
         args_text = f" args: {json.dumps(nxt['args'])}" if "args" in nxt else ""
         tail = f"{unfinished}nextAction={receipt['nextAction']} next: {nxt.get('tool')}{args_text}\n" + (f"input: {needed}\n" if needed else "")

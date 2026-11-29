@@ -118,20 +118,23 @@ def case_command_identity(
 
 
 def compact_case_command(
-    identity: RepoIdentity, text: str, scratch: str | None = None,
-) -> tuple[str, dict[str, str]]:
+    identity: RepoIdentity, text: str, scratch: str | None = None, paths: dict[str, str] | None = None,
+) -> str:
     """Bound command omitting default PYTHONPATH and substituting expandable $REPO_ROOT/$SCRATCH prefixes."""
-    _, exec_words, assignments, _ = parse_case_command(identity, text, scratch)
-    used: dict[str, str] = {}
+    try:
+        _, exec_words, assignments, _ = parse_case_command(identity, text, scratch)
+    except ValueError:
+        return text
     roots = sorted(((n, r) for n, r in (("SCRATCH", scratch), ("REPO_ROOT", identity.root)) if r), key=lambda x: -len(x[1]))
     def _fmt(value: str) -> str:
         for name, root in roots:
             if value == root or value.startswith(root + os.sep):
-                used[name] = root
+                if paths is not None:
+                    paths[name] = root
                 tail = value[len(root):]
                 return f"${name}{tail}" if shlex.quote(value) == value else f'"${name}' + re.sub(r'([\\"$])', r'\\\1', tail) + '"'
         return shlex.quote(value)
-    return _join_shell_command(assignments, exec_words, _fmt), used
+    return _join_shell_command(assignments, exec_words, _fmt)
 
 
 def case_environment(identity: RepoIdentity, text: str, scratch: str | None = None) -> tuple[list[str], dict[str, str], dict[str, str]]:

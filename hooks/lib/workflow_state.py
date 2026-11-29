@@ -34,7 +34,7 @@ from ._workflow_db import (
     read_manifest,
 )
 from .case_runner import archive_savings, refresh_proof, scratch_path as scratch_path, tree_passes_meter
-from .command_runner import display_case_command, parse_case_command
+from .command_runner import compact_case_command, display_case_command, parse_case_command
 from .repo_identity import RepoIdentity
 from .workflow_documents import ADVISOR_SHAPES, CASE, ITEM_SHAPE, RECORD_SHAPES, validate_advisor_projection, validate_design_declaration, quality_candidates
 from .state_store import (
@@ -616,12 +616,26 @@ def hold_draft(identity: RepoIdentity, draft: JsonObject, slug: str | None = Non
         _commit(transaction, state, "advisor-held-draft")
 
 
+_REJ_SHARED = frozenset({"reason", "command", "exitCode", "output", "outputEvidenceId"})
+
+
 def commit_rejections(identity: RepoIdentity, slug: str, workflow_id: str, records: list[JsonObject]) -> JsonObject:
-    """The lead's rejections, each holding what the workflow ran for it or its reason: a rejected finding returns to its
-    advisor, and a declined map item waits for the advisor that bound it. Every reader of the pass still lists the target."""
+    """Store rejections once per shared payload, spilling >400 B outputs once into evidence."""
     with mutation(identity) as transaction:
         state = _bound_instance_state(transaction.state, slug, workflow_id)
-        state["rejections"] = [*state.get("rejections", []), *records]
+        spilled, owners, stored = {}, {}, []
+        for record in records:
+            row = dict(record)
+            if len((out := str(row.get("output", ""))).encode("utf-8", "replace")) > 400:
+                if out not in spilled:
+                    spilled[out] = evidence_write(workflow_id, "rejection-output", {"output": out})
+                row["outputEvidenceId"] = spilled[out].evidence_id
+                row["output"] = behavior_map.bounded_excerpt(out)
+            shared = {k: row[k] for k in _REJ_SHARED & row.keys()}
+            if shared and (owner := owners.setdefault(_canonical(shared), row["target"])) != row["target"]:
+                row = {k: row[k] for k in row.keys() - _REJ_SHARED} | {"sameRejectionAs": owner}
+            stored.append(row)
+        state["rejections"] = [*state.get("rejections", []), *stored]
         findings = {record["target"] for record in records if record["kind"] == "finding"}
         for entry in state.get("findingStates", []):
             if (entry["stage"] == "final" or entry.get("decision")) and entry["findingId"] in findings:
@@ -630,12 +644,24 @@ def commit_rejections(identity: RepoIdentity, slug: str, workflow_id: str, recor
         if final.get("status") in {"commit-ready", "fix-before-commit"} and not _stage_unresolved(state, "final", final["source"]):
             final.update(status="fix-before-commit", findings="addressed")  # the verdict did not judge this evidence: its advisor's return review does
         state["nextAction"] = _derive_next_action(state)
-        return _commit(transaction, state, "lead-rejection")
+        return _commit(transaction, state, "lead-rejection", evidence=list(spilled.values()))
+
+
+def rejection_rows(state: JsonObject) -> list[JsonObject]:
+    """Resolve per-batch `sameRejectionAs` rows in order into full rejection records."""
+    owners, resolved = {}, []
+    for record in state.get("rejections", []):
+        base = owners.get(record.get("sameRejectionAs"), {})
+        row = {**{k: base[k] for k in _REJ_SHARED & base.keys()}, **record}
+        if not row.pop("sameRejectionAs", None):
+            owners[row["target"]] = row
+        resolved.append(row)
+    return resolved
 
 
 def rejections(state: JsonObject, kind: str) -> dict[str, JsonObject]:
     """The lead's latest rejection of each final finding ("finding") or decline of each measured map item ("item"), by target."""
-    return {record["target"]: record for record in state.get("rejections", []) if record["kind"] == kind}
+    return {record["target"]: record for record in rejection_rows(state) if record["kind"] == kind}
 
 
 _NO_CAS = object()
@@ -888,10 +914,8 @@ def _register_finding_intake(
             prior = item["priorFinding"]
             document = transaction.evidence(prior["evidenceId"], restore_runs=False)
             observed = next((finding for finding in (document or {}).get("findings", []) if finding["id"] == prior["id"]), None)
-            if (not document or document.get("workflowId") != state["workflowId"]
-                    or author(document) != producer
-                    or not observed or not ("probe" in observed or "change" in observed or observed.get("retires"))):
-                raise WorkflowError("withdrawal must name this author's recorded executable observation and its reason")
+            if not document or document.get("workflowId") != state["workflowId"] or author(document) != producer or not observed:
+                raise WorkflowError("withdrawal must name this author's recorded observation and its reason")
             intakes[prior["evidenceId"]] = document
             for entry in finding_states:  # a withdrawn observation's retirements end with it
                 if "retires" in entry:
@@ -1260,20 +1284,48 @@ CHANNELS = (
 )
 
 
-def _review_entries(items: list[JsonObject], rejected: dict[str, JsonObject]) -> list[JsonObject]:
-    """Each map item as a reviewer or advisor reads it: its obligation and its comparison's results, command and failure
-    output. Tree, run and probe-tree labels change with every candidate and stay in the evidence read; `proof` changes
-    when a recorded assertion, test input or execution input does: the original arms' execution keys and every arm's
-    input digest."""
-    entries = []
+def _review_entries(
+    identity: RepoIdentity, scratch: str | None, items: list[JsonObject],
+    rejected: dict[str, JsonObject], earned: dict[str, float],
+) -> list[JsonObject]:
+    """Each map item as a reviewer or advisor reads it: its obligation, its comparison's results, command and failure
+    output, and its decline, a settled one without its output, command and reason. Tree, run and probe-tree labels
+    change with every candidate and stay in the evidence read; `proof` changes when a recorded assertion, test input or
+    execution input does: the original arms' execution keys and every arm's input digest. Identical displayed proof or
+    decline renders once; each later owner names the first."""
+    proofs, declines, entries = {}, {}, []
     for item in items:
-        entry = {**{key: value for key, value in item.items() if key != "comparison"}, **({"rejection": rejected[item["id"]]} if item["id"] in rejected else {})}
+        eid, entry = item["id"], {k: v for k, v in item.items() if k != "comparison"}
+        if "remaining" in entry:
+            entry.pop("measured", None)
+        if entry.get("expected") == behavior_map.default_expected(entry):
+            entry.pop("expected", None)
+        if entry.get("boundaryInputs") == [entry.get("behavior")]:
+            entry.pop("boundaryInputs", None)
+        if (rejection := rejected.get(eid)) is not None:
+            pending = rejection.get("status") == "pending"
+            shown = {key: value for key, value in behavior_map.rejection_view(rejection).items() if (key, value) != ("exitCode", 0)
+                     and key not in ("target", "kind", "claim", *(() if pending else ("output", "command", "reason")))}
+            if shown.get("command"):
+                shown["command"] = compact_case_command(identity, str(shown["command"]), scratch)
+            owner = declines.setdefault(_canonical(shown), eid)
+            entry["rejection"] = shown if owner == eid else {"sameRejectionAs": owner}
         if run := item.get("comparison"):
-            view, arms = behavior_map.comparison_view(run, detail=True), run.get("arms", ())
+            own = (run.get("counts") or {}).get(eid)
+            if own is not None and earned.get(eid, float("inf")) < own[1]:
+                entry["earnedBest"] = earned[eid]
+            expected = run.get("comparison") == "changed" and item.get("kind") != "preservation"  # its original failure is the expected one
+            view, arms = behavior_map.comparison_view(run, detail=True, show_output=not expected), run.get("arms", ())
             recorded = [*(arm.get("key", "") for arm in arms[:(len(arms) + 1) // 2]), *(arm.get("inputs", "") for arm in arms)]
-            entry["comparison"] = {**{key: value for key, value in view.items() if key not in {"runIndex", "probeTree", "arms", "behaviorId"} and value is not None},
-                                   "proof": hashlib.sha256("".join(recorded).encode()).hexdigest()[:12],
-                                   "arms": [{key: value for key, value in arm.items() if key != "tree" and value is not False} for arm in view["arms"]]}
+            shown = {**{key: value for key, value in view.items() if key not in {"runIndex", "probeTree", "behaviorId"} and value is not None
+                        and (key, value) not in (("valid", True), ("sensitive", False))},
+                     "command": compact_case_command(identity, str(view["command"]), scratch) if view.get("command") else None,
+                     "proof": hashlib.sha256("".join(recorded).encode()).hexdigest()[:12],
+                     "arms": "passed" if view["comparison"] == "preserved" else [f"{arm['outcome']}:{arm['exitCode']}" for arm in view["arms"]] if expected
+                     else [{key: value for key, value in arm.items() if key != "tree" and value is not False and (key != "resultRef" or "differs" in view)}
+                           for arm in view["arms"]]}
+            owner = proofs.setdefault(_canonical(shown), eid)
+            entry["comparison"] = shown if owner == eid else {"sameProofAs": owner}
         entries.append(entry)
     return entries
 
@@ -1373,7 +1425,7 @@ def checkpoint(identity: RepoIdentity, phase: str, *, reconsult: bool = False,
         result.update(review_commands(identity, state, candidate))
     elif reconsult:  # the second consultation completes the draft in its answer; one on the lead's declines decides each
         shape.update(findings=[{key: value for key, value in shape["findings"][0].items() if key != "material"}], verdict="approved", draft=json.loads(
-            '{"items":[{"id":"BM_X","remaining":0}],"removed":["BM_Y"],"accepted":["BM_Z"],"costs":["BM_W"]}') if declining else {
+            '{"items":[{"id":"BM_X","remaining":0}],"removed":["BM_Y"],"accepted":["BM_Z"]}') if declining else {
             "authoritativeContract": "text", "items": [json.loads(ITEM_SHAPE)], "removed": ["BM_Y"]})
     result["responseFormat"] = json.dumps(shape)
     if state.get("tddEvidence"):
@@ -1381,29 +1433,7 @@ def checkpoint(identity: RepoIdentity, phase: str, *, reconsult: bool = False,
     if channel_dir is None:
         return result
     # The map shows each recorded result; freshness is judged once, by the readiness read_workflow derived in this scope.
-    items, document = current_map(identity, state)
-    items = items or []
     ledger = _finding_ledger(identity, state)
-    contract = ((evidence_document(identity, state.get("preflightEvidence")) or {}).get("document") or {}).get("authoritativeContract")
-    entries = _review_entries(items, rejections(state, "item"))
-    earned = {}
-    for key, case in (document or {}).get("evaluation", {}).items():
-        if behavior_map.has_saving(case):
-            earned.setdefault(case["id"], {})[key] = {field: case["saving"][field] for field in ("original", "best", "tree")}
-    owners, shared = {}, []
-    # Identical displayed proof renders once; each later owner names the first.
-    for entry in entries:
-        if entry["id"] in earned:
-            entry["earned"] = earned[entry["id"]]
-        if (view := entry.get("comparison")) and (owner := owners.setdefault(_canonical(view), entry["id"])) != entry["id"]:
-            entry = {**entry, "comparison": {"sameProofAs": owner}}
-        shared.append(entry)
-    document = document or evidence_document(identity, state.get("tddEvidence")) or {}
-    context = ({**(readiness or _readiness_lines(identity, state)), **({"retired": document["retired"]} if document.get("retired") else {})}
-               if contract or items else {})
-    map_content = None
-    if context:
-        map_content = _canonical({"preflightInterpretation": contract, **context})[:-1] + ',"items":[\n' + ",\n".join(map(_canonical, shared)) + "\n]}"
     if phase == "preflight-advice" and preflight_draft is not None:
         previous = evidence_document(identity, state.get("advisorPreflight", {}).get("intakeEvidence")) or {}
         prior = previous.get("preflightDraft") if reconsult else None
@@ -1414,6 +1444,19 @@ def checkpoint(identity: RepoIdentity, phase: str, *, reconsult: bool = False,
             map_content = {"digest": draft_id,
                            "baseDigest": evidence_write(str(workflow_id), "preflight-draft", prior).evidence_id,
                            "delta": "".join(difflib.unified_diff(lines(prior), lines(preflight_draft), fromfile="last-recorded-draft", tofile="current-draft"))}
+    else:
+        items, document = current_map(identity, state)
+        items = items or []
+        contract = ((evidence_document(identity, state.get("preflightEvidence")) or {}).get("document") or {}).get("authoritativeContract")
+        earned: dict[str, float] = {}
+        for case in (document or {}).get("evaluation", {}).values():
+            if behavior_map.has_saving(case):
+                cid, best = case["id"], case["saving"]["best"]
+                earned[cid] = min(earned.get(cid, best), best)
+        map_items = [item for item in items if item["id"] in declining] if declining else items
+        shared = _review_entries(identity, result["scratchPath"], map_items, rejections(state, "item"), earned)
+        map_content = (_canonical({"preflightInterpretation": contract, **(readiness or _readiness_lines(identity, state))})[:-1]
+                       + ',"items":[\n' + ",\n".join(map(_canonical, shared)) + "\n]}") if contract or items else None
     since = (state.get("repairTree") or state.get("judgedTree")) if phase == "final-review" else (
         (evidence_document(identity, state["codeReviewEvidence"], restore_runs=False) or {}).get("candidateTree") if reviewing and state.get("codeReviewEvidence") else None)
     gate_doc = evidence_document(identity, state.get("qualityGateEvidence")) or {}
@@ -1592,7 +1635,7 @@ def public_status(state: JsonObject, identity: RepoIdentity, *,
         "gitnexus": "passed" if ready else "pending",
     }
     if "rejections" in result and (fields is None or "rejections" in fields):
-        result["rejections"] = [behavior_map.rejection_view(record) for record in result["rejections"]]
+        result["rejections"] = behavior_map.group_rejections(rejection_rows(state))
     if recovery:
         drift = _binding_drift(identity, state, "quality-gate") if state.get("qualityGateEvidence") else None
         if drift:  # a stale projection is refreshed by the consumer that needs it, not routed to the lead

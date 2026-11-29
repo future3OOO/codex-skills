@@ -45,19 +45,22 @@ def _recorded_fields(raw: JsonObject) -> JsonObject:
     return fields
 
 
+def default_expected(entry: JsonObject) -> str | None:
+    """Synthesized ceiling expectation when an item omits `expected`."""
+    remaining = entry.get("remaining")
+    return f"{text} (remaining <= {remaining})" if type(remaining) is int and remaining >= 0 and (text := _text(entry.get("behavior"))) else None
+
+
 def _normalize_raw(raw: object) -> object:
     """Normalize cost ceilings and drop redundant measured=True on unceilinged preservation items."""
     if not isinstance(raw, dict):
         return raw
     if raw.get("kind") == "preservation" and raw.get("measured") is True and "remaining" not in raw:
         return {key: value for key, value in raw.items() if key != "measured"}
-    remaining = raw.get("remaining")
-    if type(remaining) is not int or remaining < 0:
+    if type(raw.get("remaining")) is not int or raw["remaining"] < 0:
         return raw
-    extra: JsonObject = {"measured": True} if "measured" not in raw else {}
-    if not _text(raw.get("expected")) and (behavior := _text(raw.get("behavior"))):
-        extra["expected"] = f"{behavior} (remaining <= {remaining})"
-    return {**raw, **extra} if extra else raw
+    synthesized = default_expected(raw)
+    return {**raw, **({"measured": True} if "measured" not in raw else {}), **({"expected": synthesized} if synthesized and not _text(raw.get("expected")) else {})}
 
 
 def map_errors(value: object, *, allow_runtime: bool) -> list[str]:
@@ -223,7 +226,7 @@ def _case_question(entry: JsonObject, *, measured: bool | None = None) -> list[s
         if (own := counts.get(name)) is None:
             return [f"{name} remaining work unmeasured: its case reports {', '.join(counts) or 'no counts'}, none keyed {name}; print "
                     f"WORKFLOW_METRICS={{\"{name}\": COUNT}}" + RERUN]
-        held = str(credited["held"]).replace(" 'MEASUREMENT'", "") if credited.get("held") else None
+        held = credited.get("held")
         count = max(own[1], credited.get("best", own[1]))
         if held or count > entry["remaining"]:
             return [f"{name} remaining work is {count} (original {own[0]}, approved maximum {entry['remaining']})" + (
@@ -261,30 +264,19 @@ def _case_question(entry: JsonObject, *, measured: bool | None = None) -> list[s
     return []
 
 
-def credit(prior: JsonObject | None, identifier: str, counts: JsonObject, mapped: set[str], accept: bool = False) -> JsonObject:
-    """An item's best credited reading: its original count, its best count and the other costs its case reported with it.
+def credit(prior: JsonObject | None, identifier: str, counts: JsonObject, mapped: set[str] | None = None, *, accept: bool = False) -> JsonObject:
+    """An item's best credited reading: its original count and its best count.
     The original run is the first best. A reading below the best is credited only when it sees at least the original
-    work the best saw, every other cost its case reported is reported and did not rise, and, below a best that already
-    gained on the original, the case reports such a cost; a rise never resets the best.
-    `accept`: its advisor decided this reading, preserving any higher prior collateral guardrail per key; an elevated
-    advisor-accepted ceiling (`previous[name] > original`) also remains an upper bound across later credited improvements."""
+    work the best saw; a rise never resets the best. Unmapped metrics stay diagnostic in run counts and never hold.
+    `accept`: its advisor decided this reading."""
+    _ = mapped
     original, count = counts[identifier]
-    after = {name: pair[1] for name, pair in counts.items() if name not in mapped}
-    prior = prior or {"original": original, "best": original, "costs": {}}
-    previous = {**{name: counts[name][0] for name in after}, **prior["costs"]}
+    prior = prior or {"original": original, "best": original}
     held = (f"measured {original} on the original tree (baseline saw {prior['original']}): measure >= {prior['original']}, or tdd --reject {identifier} --report 'REASON'"
-            if original < prior["original"] else
-            next((f"omits collateral cost {name} (baseline {value}): print {name} in WORKFLOW_METRICS, or tdd --reject {identifier} --report 'REASON'" if name not in after
-                  else f"collateral cost {name} rose {value} -> {after[name]}: fix in code, or tdd --reject {identifier} --report 'REASON'"
-                  for name, value in previous.items() if name not in mapped and after.get(name, value + 1) > value), None)
-            or (f"reports no collateral cost besides map counts: print other costs in WORKFLOW_METRICS, or tdd --reject {identifier} --report 'REASON'" if not after and count < prior["best"] < prior["original"] else None))
+            if original < prior["original"] else None)
     if not accept and (held or count >= prior["best"]):
-        return {"original": prior["original"], "best": prior["best"], "held": held, "costs": previous}
-    costs = {
-        name: max(previous[name], value) if accept or previous[name] > counts[name][0] else value
-        for name, value in after.items()
-    }
-    return {"original": original, "best": count, "costs": costs}
+        return {"original": prior["original"], "best": prior["best"], **({"held": held} if held else {})}
+    return {"original": original, "best": count}
 
 
 def _own_count(identifier: str, run: JsonObject, remaining: int | None = None) -> str | None:
@@ -575,29 +567,38 @@ def producer_proved(entry: JsonObject) -> bool:
             and recorded[1:4] == obligation(entry)[1:4])
 
 
+def bounded_excerpt(text: str, *, limit: int = 400) -> str:
+    """Head+tail excerpt bounded to `limit` UTF-8 bytes, keeping any final WORKFLOW_METRICS= line whole."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    metrics = next((line for line in reversed(lines) if line.startswith("WORKFLOW_METRICS=")), "")
+    body = " | ".join(lines if len(lines) <= 4 else (*lines[:2], "…", *lines[-2:]))
+    encoded = (f"{body} | {metrics}" if metrics and metrics not in body else body).encode("utf-8", "replace")
+    if len(encoded) <= limit:
+        return encoded.decode("utf-8", "ignore")
+    tail = b" ... " + (metrics.encode("utf-8", "replace") if metrics else encoded[-max(1, (limit - 5) // 2):])
+    return (encoded[:limit - len(tail)] + tail if limit > len(tail) else tail[5:]).decode("utf-8", "ignore")
+
+
 def failure_line(arm: JsonObject) -> str:
     """A language-neutral bounded excerpt of a failed arm (first 2 and last 2 lines), with full output path when saved."""
-    lines = [line.strip() for line in str(arm.get("output") or arm.get("bindingError") or arm.get("outcome", "")).splitlines() if line.strip()]
-    excerpt = " | ".join(lines if len(lines) <= 4 else [*lines[:2], "…", *lines[-2:]])
-    encoded = excerpt.encode("utf-8", "replace")
-    text = ((encoded[:196] + b" ... " + encoded[-199:]) if len(encoded) > 400 else encoded).decode("utf-8", "ignore")
+    text = bounded_excerpt(str(arm.get("output") or arm.get("bindingError") or arm.get("outcome", "")))
     return f"{text} (full output: {arm['outputFile']})" if arm.get("outputFile") else text
 
 
 def rejection_view(record: JsonObject) -> JsonObject:
-    """The ledger retains the full command output."""
+    """A rejection with its output bounded; a spilled output stays whole in the evidence it names."""
     return {**{key: value for key, value in record.items() if key != "output"},
-            **({"output": " ".join(record["output"].split()).encode("utf-8", "replace")[:300].decode("utf-8", "ignore")} if record.get("output") else {})}
+            **({"output": bounded_excerpt(str(record["output"]))} if record.get("output") else {})}
 
 
 def group_rejections(rows: list[JsonObject]) -> list[JsonObject]:
-    """Group rejection/refusal receipt rows sharing identical non-target payload once under `targets`."""
+    """Group bounded rejection/refusal receipt rows sharing identical full non-target payload once under `targets`."""
     grouped: dict[str, tuple[JsonObject, list[object], object]] = {}
     for row in rows:
-        target = row.get("target")
-        body = {key: value for key, value in row.items() if key not in ("target", "claim")}
-        signature = json.dumps(body, sort_keys=True)
-        grouped.setdefault(signature, (body, [], row.get("claim")))[1].append(target)
+        # Key on pre-truncation payload so distinct outputs sharing head+tail never merge.
+        key_body = {key: value for key, value in row.items() if key not in ("target", "claim")}
+        body = {key: value for key, value in rejection_view(row).items() if key not in ("target", "claim")}
+        grouped.setdefault(json.dumps(key_body, sort_keys=True), (body, [], row.get("claim")))[1].append(row.get("target"))
     return [
         {**body, **({"targets": targets} if len(targets) > 1 else {"target": targets[0], **({"claim": claim} if claim is not None else {})})}
         for body, targets, claim in grouped.values()

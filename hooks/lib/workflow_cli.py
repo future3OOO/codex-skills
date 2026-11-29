@@ -510,8 +510,9 @@ def _dispatch(args: argparse.Namespace, *, evidence_file: bool = False) -> int:
         state = ws.complete(identity, slug=args.slug, workflow_id=args.workflow_id,
                          expected_candidate_tree=active_candidate_tree(identity),
                          recheck=lambda: check_retained(identity, args.slug, args.workflow_id))
-        rejections = {"finalReportBeginsWith": state["rejections"]} if state.get("rejections") else {}
-        _emit_json({**rejections, **_receipt(state, identity)}, sort_keys=not rejections)
+        reported = behavior_map.group_rejections([{key: value for key, value in row.items() if key != "output"}
+                                                  for row in ws.rejection_rows(state) if row.get("status") != "kept"])
+        _emit_json({**({"finalReportBeginsWith": reported} if reported else {}), **_receipt(state, identity)}, sort_keys=not reported)
     elif args.command == "verify":
         return _verify(args, identity)
     elif args.command == "record":
