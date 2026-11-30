@@ -424,8 +424,13 @@ def _digest(identity, stage: str, receipt: dict, scratch_dir: str, suppress_tail
             tail += f"This consult left in {scratch_dir}: " + ", ".join(e.name + ("/" if e.is_dir(follow_symlinks=False) else "") for e in left) + "\n"
     room = max(0, (1900 - len((head_text + tail).encode())) // max(1, len(shown)) - 1)
     run_str = lambda item: " ".join(f"{k}={v}" for k, v in (item.get("execution") or {"kind": "none"}).items())
-    lines = [f"{i['id']} material={str(i['material']).lower()} execution=[{run_str(i)}]: {i['claim']}" for i in shown]
-    return head_text + "".join((ln if i["material"] else ln.encode()[:room].decode("utf-8", "ignore")) + "\n" for i, ln in zip(shown, lines)) + tail
+    def fmt(item: dict) -> str:
+        prefix = f"{item['id']} material={str(item['material']).lower()} execution=[{run_str(item)}]: "
+        claim = str(item["claim"])
+        if not item["material"]:
+            claim = claim.encode("utf-8", "replace")[:max(0, room - len(prefix.encode("utf-8", "replace")))].decode("utf-8", "ignore")
+        return prefix + claim + "\n"
+    return head_text + "".join(map(fmt, shown)) + tail
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -438,10 +443,11 @@ def main(argv: list[str] | None = None) -> int:
     except SystemExit as exc:
         return int(exc.code or 0)
 
-    log = (lambda _: None) if args.quiet else (lambda s: (sys.stderr.write(s), sys.stderr.flush()))
+    quiet_log: list[str] = []
+    log = quiet_log.append if args.quiet else (lambda s: (sys.stderr.write(s), sys.stderr.flush()))
     try:
         slug, phase, provider, design_absent, reconsult = args.slug, args.phase, args.provider, args.design_absent, args.reconsult
-        question_str = str(sys.stdin.read() if question is None else question)
+        question_str = "" if question is None and sys.stdin.isatty() else str(sys.stdin.read() if question is None else question)
         identity = try_resolve_repo_identity(args.cwd)
         if identity is None:
             raise _ConsultError(f"--cwd is not inside a Git worktree: {args.cwd}")
@@ -634,6 +640,9 @@ def main(argv: list[str] | None = None) -> int:
         log(f"codex_advisor_complete status={exit_code} provider={provider}\n")
         return exit_code
     except (_ConsultError, WorkflowError, LedgerError, RepoIdentityError, ValueError, OSError) as exc:
+        if quiet_log:
+            sys.stderr.write("".join(quiet_log))
+            sys.stderr.flush()
         if str(exc):
             print(f"error: {exc}", file=sys.stderr)
         if isinstance(exc, _ConsultError):

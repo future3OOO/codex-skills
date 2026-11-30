@@ -80,7 +80,7 @@ requires hook trust: approve the hooks once via `/hooks` in an interactive
 session, or run automation with `--dangerously-bypass-hook-trust`.
 
 The quality gate's size counter needs lizard 1.26.1 with Pygments installed:
-`python3 -m pip install --user --break-system-packages --no-deps lizard==1.26.1`.
+`python3 -m pip install --user --break-system-packages --no-deps lizard==1.26.1 pygments==2.17.2`.
 Without either, the gate estimates every file's size and lists them as estimated.
 
 ### Scoped updates

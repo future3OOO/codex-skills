@@ -128,9 +128,11 @@ def merge(
             if isinstance(entry, dict):
                 prior = recorded.get(str(entry.get("id")).strip(), {})
                 kept = {key: prior[key] for key in fields if prior.get(key) not in (None, [])
-                        and not ("interpretations" in entry and key in ("interpretation", "authority"))}
+                        and not ("interpretations" in entry and key in ("interpretation", "authority"))
+                        and not (key == "expected" and prior.get("expected") == default_expected(prior))}
                 # An item's executable case is its seam unless it names another.
-                entry = {key: field for key, field in {"seam": (entry.get("cases") or [None])[0], **kept, **entry}.items() if field is not None}
+                cases = entry.get("cases")
+                entry = {key: field for key, field in {"seam": cases[0] if isinstance(cases, list) and cases else None, **kept, **entry}.items() if field is not None}
             merged.append(_normalize_raw(entry))
     errors.extend(map_errors(merged, allow_runtime=False))
     if errors and not collect:

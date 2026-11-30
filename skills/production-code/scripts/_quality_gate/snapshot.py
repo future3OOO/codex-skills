@@ -210,6 +210,7 @@ class EvaluationSnapshot:
         # Entry text keeps Git's text-mode reading: universal newlines.
         text = {oid: texts[oid].replace("\r\n", "\n").replace("\r", "\n")
                 for oid in wanted if texts.get(oid) is not None}
+        missing = wanted - text.keys()
         sizes, estimated = _measure(blobs, renamed, classes, text, counts)
         def render(side, name, oid):
             # A gitlink or a directory replacing a file has a Git display, not blob contents.
@@ -226,7 +227,10 @@ class EvaluationSnapshot:
             hunks=hunks.get(path, ()),
             # Git reports "-" counts for a file it treats as binary; a number
             # here would let an unmeasured file report as measured.
-            gaps=(f"{path}: Git reported no line counts (binary)",) if path in binary else (),
+            gaps=(*((f"{path}: Git reported no line counts (binary)",) if path in binary else ()),
+                  *((f"{path}: blob could not be read",) if (new in missing and (1, path) not in special)
+                    or (old in missing and (0, renamed.get(path, path)) not in special
+                        and (classes[path].source or classes[renamed.get(path, path)].source)) else ())),
         ) for path, (old, new) in sorted(blobs.items()))
         paths = sorted({entry.path for entry in entries if entry.current_text is not None} |
                        {file.path for file in baseline if file.text is not None})

@@ -148,11 +148,12 @@ def _opening_message() -> str | None:
                     words = item.get("arguments", {}).get("args") or [None]
                     if words[0] == "begin" and not {"--help", "-h"} & set(words) and not item.get("result", {}).get("isError", True):
                         return None
-                elif kind == "CommandExecution" and item.get("exit_code") == 0:
-                    command = " ".join(map(str, item.get("command", ())))
-                    relocation = re.search(r"codex-relocate\S*\s+\"?(/\S+?)\"?(?:\s|$)", command)
+                elif kind == "CommandExecution":
+                    ok = item.get("exit_code") == 0
+                    command = " ".join(map(str, item.get("command", ()))) if ok else ""
+                    relocation = re.search(r"codex-relocate\S*\s+\"?(/\S+?)\"?(?:\s|$)", command) if ok else None
                     relocated = f"continue from {relocation.group(1)}" if relocation else None
-                    if re.search(r"workflow\.py\S*\s+begin\b", command) and not re.search(r"\s(?:--help|-h)\b", command):
+                    if ok and re.search(r"workflow\.py\S*\s+begin\b", command) and not re.search(r"\s(?:--help|-h)\b", command):
                         return None
     except (OSError, UnicodeError, ValueError, AttributeError):
         return None

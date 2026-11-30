@@ -374,10 +374,11 @@ def _observed_inputs(identity: RepoIdentity, root: Path, temporary: Path, trace:
     joined = os.pathsep.join(search)
     lookups = dict.fromkeys(("bwrap", "strace", "realpath"), joined)
     directories, observed, owners = {}, set(), set()
-    folders, reads = tuple(os.path.dirname(path) + os.sep for path in named), set(named)
     work_root = str(work_root or (records[0][0] if records else ""))
     groups, work = set(), {"processes": 0}
     shared = bool(os.environ.get("CODEX_WORKFLOW_EXEC_TRACE"))
+    folders = tuple(os.path.join(os.path.realpath(os.path.dirname(path)), "") for path in named)
+    reads, written = set(named) if shared else set(), set()
     for pid, _, call in records:
         operation = call.split("(", 1)[0]
         directory = directories.setdefault(pid, [identity.root])
@@ -400,10 +401,13 @@ def _observed_inputs(identity: RepoIdentity, root: Path, temporary: Path, trace:
             groups.add(pid)
             work["processes"] += 1
         if operation == "openat":
-            if "O_RDONLY" in call and (opened := re.search(r"= \d+<(/.*)>$", call)) and opened[1].startswith(folders) and os.path.isfile(opened[1]):
+            if (opened := re.search(r"= \d+<(/.*)>$", call)) and opened[1].startswith(folders):
                 path = opened[1]
-                if not path.startswith(identity.root + os.sep) or is_test_path(os.path.relpath(path, identity.root)):
-                    reads.add(path)
+                if any(flag in call for flag in ("O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC")):
+                    written.add(path)
+                elif "O_RDONLY" in call and path not in written and os.path.isfile(path):
+                    if not path.startswith(identity.root + os.sep) or is_test_path(os.path.relpath(path, identity.root)):
+                        reads.add(path)
             continue
         match = re.match(r'execve\(("(?:[^"\\]|\\.)*"),.*\)\s+=\s+(.+)', call) if operation == "execve" else None
         if not match:

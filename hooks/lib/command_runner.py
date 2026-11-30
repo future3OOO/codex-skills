@@ -132,7 +132,7 @@ def compact_case_command(
                 if paths is not None:
                     paths[name] = root
                 tail = value[len(root):]
-                return f"${name}{tail}" if shlex.quote(value) == value else f'"${name}' + re.sub(r'([\\"$])', r'\\\1', tail) + '"'
+                return f"${name}{tail}" if shlex.quote(value) == value else f'"${name}' + re.sub(r'([\\"$`])', r'\\\1', tail) + '"'
         return shlex.quote(value)
     return _join_shell_command(assignments, exec_words, _fmt)
 

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """PreToolUse: once verification passed on the current candidate and code review is next, block premature mutations/reruns until delegation while allowing the reviewer checkpoint and identified read-only tools."""
-import re
 import sys
 from pathlib import Path
 
@@ -15,8 +14,6 @@ from hooks.lib.state_store import active_candidate_tree, atomic_write_json, read
 READ_ONLY_WORKFLOW = frozenset({"set-phase", "status", "summary", "evidence", "checkpoint", "history", "paths"})
 READ_ONLY_TOOLS = frozenset({"read_file", "view_image", "list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"})
 WORKFLOW_TOOLS = frozenset({"mcp__workflow__run", "workflow.run"})
-# Only the reviewer's documented checkpoint needs a shell transport. The read verbs use the workflow tool.
-_CHECKPOINT = re.compile(r'python3 "[$]HOME/\.codex/skills/repo-production-workflow/scripts/workflow\.py" checkpoint --repo "[$]PWD" --phase code-review --channel-dir (?:"[$]\(mktemp -d\)"|/tmp/[\w.-]+)')
 READ_ONLY_TOOLS |= {"mcp__fff__find_files", "mcp__fff__grep", "mcp__fff__multi_grep",
                     *("mcp__gitnexus__" + name for name in ("api_impact", "context", "detect_changes", "group_contracts", "group_list",
                       "group_query", "group_status", "impact", "list_repos", "query", "route_map", "shape_check", "tool_map"))}
@@ -27,8 +24,6 @@ if tool in READ_ONLY_TOOLS:
     sys.exit()
 if isinstance(call, dict):
     if tool in WORKFLOW_TOOLS and (call.get("args") or [None])[0] in READ_ONLY_WORKFLOW:
-        sys.exit()
-    if tool in {"Bash", "exec_command", "functions.exec_command"} and _CHECKPOINT.fullmatch(str(call.get("cmd") or call.get("command") or "")):
         sys.exit()
 try:
     identity = try_resolve_repo_identity(working_directory(payload))

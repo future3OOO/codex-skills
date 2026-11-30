@@ -146,11 +146,13 @@ def _scan(snapshot: EvaluationSnapshot) -> tuple[list[dict[str, object]], list[s
     """One canonicalized read per changed hunk, and the scopes it could not read."""
     scans, gaps = [], []
     for entry in snapshot.role_entries(*BASELINE_ROLES):
+        if entry.current_text is None:
+            continue
         if entry.path not in snapshot.graph_files:
             gaps.append(f"{entry.path}: no snapshot-bound graph ranges")
             continue
         language, role = entry.classification.language, entry.classification.role
-        canonical = snapshot.lines(entry.current_text or "")
+        canonical = snapshot.lines(entry.current_text)
         # Each symbol's extent once, by its opening line. Every edge, opening
         # and closing: a block running out of one symbol into the next would
         # span a boundary the contract forbids.
@@ -164,6 +166,9 @@ def _scan(snapshot: EvaluationSnapshot) -> tuple[list[dict[str, object]], list[s
             edges |= {extent.start, extent.stop}
         for hunk in entry.hunks:
             added = sorted({number for number, _ in hunk.added})
+            if added and (added[0] < 1 or added[-1] > len(canonical)):
+                gaps.append(f"{entry.path}: diff hunk line exceeds candidate text")
+                continue
             scans.append({
                 "path": entry.path, "role": role, "language": language, "added": added,
                 "canonical": canonical, "starts": edges,
