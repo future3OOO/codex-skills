@@ -53,9 +53,6 @@ def comparison_scope():
                 _EXECUTION.reset(token)
 
 
-_comparison_scope = comparison_scope
-
-
 def repo_state_dir(identity: RepoIdentity) -> Path:
     return secure_dir(state_root() / identity.key)
 

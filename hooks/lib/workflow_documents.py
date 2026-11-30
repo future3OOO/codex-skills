@@ -161,11 +161,6 @@ def advisor_envelope(
 FINAL_ENVELOPE_VERDICTS = {"commit-ready", "fix-before-commit", "context-mismatch"}
 
 
-DESIGN_FILE_SHAPE = (
-    'a readable non-empty UTF-8 design narrative; the declaration is '
-    '{"schemaVersion":1,"status":"present","sha256":"<64 hex>"} or '
-    '{"schemaVersion":1,"status":"absent","reason":"..."}'
-)
 ITEM_SHAPE = ('{"id":"BM_X","measured":true,"remaining":0,"kind":"conformance|contract|preservation","basis":"request words or preservation, deciding each input",'
               '"behavior":"the property","seam":"...","expected":"...",'
               '"boundaryInputs":["the bounds, and what a cut leaves out"],"cases":["COMMAND"],'
