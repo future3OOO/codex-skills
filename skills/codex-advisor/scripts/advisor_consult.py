@@ -222,10 +222,10 @@ _PREFLIGHT_R1 = (
 )
 _PREFLIGHT_R2 = (
     "Checkpoint Interface: preflight-advice\n"
-    "You own every remaining draft edit, so this round has no changes-required verdict: return verdict=approved to finalize the preflight spec/ceilings in draft for the lead to implement against (changed authoritativeContract, changed items by id with changed fields only or null to drop optional fields, new items, removed ids)—approving the spec does not claim candidate proof is complete. "
-    "Reconcile all material findings, binding each cost item's cases to the exact command run (no new probes) with remaining set to its justified final ceiling across all traced sites. "
-    "Ground expectations in the request, executed original behavior, or existing owning code/engine (establishing requested effects, not round-trips). "
-    "State cost model, chosen design, and deciding evidence in findings."
+    "This round owns all remaining draft edits; return verdict=approved to finalize spec/ceilings for the lead (changed authoritativeContract, items by id with changed fields or null to drop optionals, added, removed)—spec approval does not claim candidate proof is complete. "
+    "Reconcile material findings with justified final remaining ceilings across all traced sites: reuse the command already run when it measures every bound cost; when a finding identified a measurement gap or implementation-coupled counter, edit and rerun that same single-tree script on original before approving so every enforced cost has a real measured baseline. "
+    "Ground expectations in request, original behavior, or owning code/engine (requested effects, not round-trips). "
+    "State cost model, design, and deciding evidence in findings."
 )
 _PREFLIGHT_DECLINE = (
     "Checkpoint Interface: preflight-advice, the lead's declines\n"
