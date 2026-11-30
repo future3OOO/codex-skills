@@ -37,29 +37,11 @@ SUPPORT_MARKERS = ("/__fixtures__/", "/__mocks__/", "/__snapshots__/", "/fixture
 
 
 # Standalone workflow loading does not register this module for dataclass annotation resolution.
-PathClass = namedtuple("PathClass", "role language human_authored source exclusion_reason")
+PathClass = namedtuple("PathClass", "role language human_authored source exclusion_reason binary temp_artifact")
 
 
 def normalize_path(value: str) -> str:
     return value.strip().replace(os.sep, "/")
-
-
-def is_binary_path(path: str) -> bool:
-    return Path(path).name.lower() in {"pnpm-lock.yaml", "package-lock.json", "go.sum", "bun.lockb"} or Path(path).suffix.lower() in {
-        ".avif", ".bin", ".bmp", ".gif", ".ico", ".jpeg", ".jpg", ".lock",
-        ".map", ".pdf", ".png", ".snap", ".svg", ".webp", ".zip",
-    }
-
-
-def is_excluded_path(path: str) -> bool:
-    parts = [part.lower() for part in normalize_path(path).split("/") if part]
-    if any(part in EXCLUDE_DIRS for part in parts):
-        return True
-    lowered = f"/{normalize_path(path).lower()}"
-    return any(
-        marker in lowered
-        for marker in ("/.codex/quality/logs/", "/.codex/quality/logs/", "/logs/")
-    )
 
 
 def is_test_like_path(path: str) -> bool:
@@ -71,7 +53,10 @@ def is_test_like_path(path: str) -> bool:
 
 
 def is_test_path(path: str) -> bool:
-    normalized = normalize_path(path)
+    return _is_test(normalize_path(path))
+
+
+def _is_test(normalized: str) -> bool:
     entry = Path(normalized)
     name = entry.name.casefold()
     words = {word.casefold() for word in re.split(
@@ -83,36 +68,40 @@ def is_test_path(path: str) -> bool:
             or any(marker in "/" + normalized.casefold() for marker in SUPPORT_MARKERS))
 
 
-def is_source_path(path: str) -> bool:
-    return bool(path) and not is_excluded_path(path) and not is_binary_path(path) and (Path(path).suffix.lower() not in DOC_EXTENSIONS or is_dependency_manifest(path))
-
-
 def classify_path(path: str) -> PathClass:
-    """The single classification stored on the quality-gate snapshot."""
-    test_like = is_test_path(path)
-    lowered = f"/{normalize_path(path).lower()}"
-    if is_source_path(path):
+    """The single classification stored on the quality-gate snapshot, from the
+    path's literal and normalized forms, each derived once."""
+    normalized, literal = normalize_path(path), Path(path)
+    lowered, suffix = f"/{normalized.lower()}", literal.suffix.lower()
+    binary = literal.name.lower() in {"pnpm-lock.yaml", "package-lock.json", "go.sum", "bun.lockb"} or suffix in {
+        ".avif", ".bin", ".bmp", ".gif", ".ico", ".jpeg", ".jpg", ".lock",
+        ".map", ".pdf", ".png", ".snap", ".svg", ".webp", ".zip",
+    }
+    doc = suffix in DOC_EXTENSIONS
+    parts = lowered.split("/")
+    excluded = "/logs/" in lowered or not EXCLUDE_DIRS.isdisjoint(parts)
+    if path and not excluded and not binary and (not doc or is_dependency_manifest(path)):
         # The stored language enum reserves real parser names for source
         # entries; every non-source classification is "other".
-        language = language_for_path(path)
+        language = language_for_path(suffix)
         if any(marker in lowered for marker in GENERATED_MARKERS):
-            return PathClass(ROLE_GENERATED, language, False, True, "generated path")
-        if not test_like:
-            return PathClass(ROLE_PRODUCTION, language, True, True, None)
-        support = any(marker in lowered for marker in SUPPORT_MARKERS)
-        return PathClass(ROLE_TEST_SUPPORT if support else ROLE_TEST, language, True, True, None)
-    if not path:
-        return PathClass(ROLE_UNKNOWN, "other", False, False, "empty path")
-    if is_excluded_path(path):
-        parts = {part for part in lowered.split("/") if part}
-        role = ROLE_VENDORED if parts & VENDORED_DIRS else ROLE_UNKNOWN
-        return PathClass(role, "other", False, False, "excluded directory")
-    if is_binary_path(path):
-        return PathClass(ROLE_UNKNOWN, "other", False, False, "binary extension")
-    if is_dependency_manifest(path):
-        return PathClass(ROLE_PRODUCTION, "other", True, False, None)
-    role = ROLE_DOCS if Path(path).suffix.lower() in DOC_EXTENSIONS else ROLE_UNKNOWN
-    return PathClass(role, "other", False, False, "non-source extension")
+            fields = ROLE_GENERATED, language, False, True, "generated path"
+        elif not _is_test(normalized):
+            fields = ROLE_PRODUCTION, language, True, True, None
+        else:
+            support = any(marker in lowered for marker in SUPPORT_MARKERS)
+            fields = ROLE_TEST_SUPPORT if support else ROLE_TEST, language, True, True, None
+    elif not path:
+        fields = ROLE_UNKNOWN, "other", False, False, "empty path"
+    elif excluded:
+        role = ROLE_UNKNOWN if VENDORED_DIRS.isdisjoint(parts) else ROLE_VENDORED
+        fields = role, "other", False, False, "excluded directory"
+    elif binary:
+        fields = ROLE_UNKNOWN, "other", False, False, "binary extension"
+    else:
+        fields = ROLE_DOCS if doc else ROLE_UNKNOWN, "other", False, False, "non-source extension"
+    temp = not {".tmp", "tmp", "temp"}.isdisjoint(parts) or lowered.endswith((".bak", ".orig", ".rej", ".tmp"))
+    return PathClass(*fields, binary, temp)
 
 
 def is_dependency_manifest(path: str) -> bool:
@@ -130,8 +119,8 @@ def is_dependency_manifest(path: str) -> bool:
     )
 
 
-def language_for_path(path: str) -> str:
-    suffix = Path(path).suffix.lower()
+def language_for_path(suffix: str) -> str:
+    """The language of a lowercase file suffix."""
     if suffix == ".py":
         return "python"
     if suffix in {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"}:
@@ -143,12 +132,3 @@ def language_for_path(path: str) -> str:
         ".php": "php",
         ".rb": "ruby",
     }.get(suffix, suffix.lstrip(".") or "source")
-
-
-def is_temp_artifact(path: str) -> bool:
-    lowered = normalize_path(path).lower()
-    if not lowered:
-        return False
-    return bool(re.search(r"(^|/)(?:\.tmp|tmp|temp)(/|$)", lowered)) or lowered.endswith(
-        (".bak", ".orig", ".rej", ".tmp")
-    )

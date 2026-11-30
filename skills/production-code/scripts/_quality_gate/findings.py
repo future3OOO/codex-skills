@@ -63,15 +63,6 @@ def pass_condition(kind: str, requires: tuple[str, ...], statement: str) -> dict
 
 
 @dataclass(frozen=True)
-class Numstat:
-    """Counts for one path; `None` when Git reported the file as binary."""
-
-    added: int | None
-    deleted: int | None
-    path: str
-
-
-@dataclass(frozen=True)
 class Hunk:
     """One diff hunk, kept whole: separate hunks are never joined."""
 
@@ -94,29 +85,17 @@ class BaselineFile:
 
 @dataclass(frozen=True)
 class SnapshotEntry:
-    """One changed path with its stored classification, text, hunks, and growth."""
+    """One changed path with its stored classification, text, hunks, and measurement gaps."""
 
     path: str
     classification: PathClass
     base_text: str | None
     current_text: str | None
-    added: int
-    deleted: int
     hunks: tuple[Hunk, ...]
     gaps: tuple[str, ...]
 
     def added_lines(self) -> list[tuple[int, str]]:
         return [line for hunk in self.hunks for line in hunk.added]
-
-
-@dataclass(frozen=True)
-class SymbolDef:
-    name: str
-    path: str
-    line: int
-    kind: str
-    language: str
-    content: str = ""
 
 
 @dataclass(frozen=True)

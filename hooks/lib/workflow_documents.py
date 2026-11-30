@@ -7,17 +7,17 @@ import re
 import sys
 import uuid
 from pathlib import Path
-from .behavior_map import _strings, initial_items, map_errors, merge
+from .behavior_map import _strings, map_errors, merge, validate_items
 from .state_store import utc_timestamp
 
 JsonObject = dict[str, object]
 
 
-def load_json(path: str, *, label: str) -> JsonObject:
+def load_json(path: str, *, label: str, unique: bool = False) -> JsonObject:
     try:
         raw = sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8")
-        value = json.loads(raw)
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        value = json.loads(raw, object_pairs_hook=_unique if unique else None)
+    except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
         raise ValueError(f"cannot read {label} JSON: {exc}") from exc
     if not isinstance(value, dict):
         raise ValueError(f"{label} input must be a JSON object")
@@ -34,34 +34,43 @@ def _unique(pairs: list[tuple[str, object]]) -> JsonObject:
 
 
 def preflight_document(path: str) -> JsonObject:
-    try:
-        raw = sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8")
-        value = json.loads(raw, object_pairs_hook=_unique)
-    except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
-        raise ValueError(f"cannot read preflight JSON: {exc}") from exc
-    if not isinstance(value, dict):
-        raise ValueError("preflight document must be a JSON object")
-    errors = [message for message, bad in (
-        (f"preflight document has unknown sections: {', '.join(sorted(set(value) - PREFLIGHT_SECTIONS))}",
-         set(value) - PREFLIGHT_SECTIONS),
-        ("preflight authoritativeContract must be non-empty text", not _text(value.get("authoritativeContract"))),
-    ) if bad] + map_errors(value.get("behaviorMap"), allow_runtime=False)
+    value = load_json(path, label="preflight", unique=True)
+    errors = []
+    if unknown := set(value) - PREFLIGHT_SECTIONS:
+        errors.append(f"preflight document has unknown sections: {', '.join(sorted(unknown))}")
+    if not _text(value.get("authoritativeContract")):
+        errors.append("preflight authoritativeContract must be non-empty text")
+    errors.extend(map_errors(value.get("behaviorMap"), allow_runtime=False))
     if errors:
         raise ValueError("; ".join(errors))
     return {"authoritativeContract": str(value["authoritativeContract"]).strip(),
-            "behaviorMap": initial_items(value["behaviorMap"])}
+            "behaviorMap": validate_items(value["behaviorMap"], allow_runtime=False)}
 
 
 PREFLIGHT_SECTIONS = frozenset({"authoritativeContract", "behaviorMap"})
 
 
-def finalised_draft(draft: JsonObject, changes: object) -> JsonObject:
+def finalised_draft(draft: JsonObject, changes: object, *, collect: bool = False):
+    """Apply `changes` to `draft`. With `collect=True`, return `(errors, merged_draft_or_none, candidate_items)` without raising;
+    a merged draft is always returned when `changes` is a valid draft object so valid edits can be held across retries."""
     if not isinstance(changes, dict) or set(changes) - {"authoritativeContract", "items", "removed"}:
-        raise ValueError("an answer's draft takes authoritativeContract, items and removed")
+        err = "an answer's draft takes authoritativeContract, items and removed"
+        if collect:
+            return [err], None, []
+        raise ValueError(err)
     contract = changes.get("authoritativeContract", draft["authoritativeContract"])
-    if not _text(contract):
-        raise ValueError("preflight authoritativeContract must be non-empty text")
-    return {"authoritativeContract": contract.strip(), "behaviorMap": merge(draft["behaviorMap"], changes)[1]}
+    merge_errors, candidate_items = merge(draft["behaviorMap"], changes, collect=True)
+    map_validation = list(dict.fromkeys([*merge_errors, *map_errors(candidate_items, allow_runtime=False)]))
+    errors = ([] if _text(contract) else ["preflight authoritativeContract must be non-empty text"]) + map_validation
+    if not errors:
+        candidate_items = validate_items(candidate_items, allow_runtime=False)
+    merged = {"authoritativeContract": contract.strip() if _text(contract) else draft["authoritativeContract"],
+              "behaviorMap": candidate_items}
+    if collect:
+        return errors, merged, candidate_items
+    if errors:
+        raise ValueError("; ".join(errors))
+    return merged
 
 
 def advisor_envelope(
@@ -69,19 +78,22 @@ def advisor_envelope(
 ) -> tuple[JsonObject, str]:
     try:
         raw = sys.stdin.buffer.read() if path == "-" else Path(path).read_bytes()
-        text = raw.decode("utf-8")
-        value = json.loads(text, object_pairs_hook=_unique)
+        body = re.sub(r"\A```[^\n]*\n(.*)\n```\Z", r"\1", raw.decode("utf-8").strip(), flags=re.DOTALL)
+        value = json.loads(body, object_pairs_hook=_unique)
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"cannot read advisor envelope JSON: {exc}") from exc
     # a reviewer's verdict file carries no verdict, its command does; the recorder binds workflow, tree and evidence, an echoed id is ignored
-    fields = {"schemaVersion", "findings", *(("verdict",) if stage != "review" else ())}
-    extra = {"draft"} if stage == "preflight" else {"workflowId", "candidateTree", "tddEvidence"} if stage == "final" else {"causes", "repair"}  # the final advisor records its causes while it consults
+    stage_spec = {
+        "preflight": ({"schemaVersion", "findings", "verdict"}, {"draft"}, {"approved", "changes-required"}),
+        "final": ({"schemaVersion", "findings", "verdict"}, {"workflowId", "candidateTree", "tddEvidence"}, FINAL_ENVELOPE_VERDICTS),
+        "review": ({"schemaVersion", "findings"}, {"causes", "repair"}, {None}),
+    }
+    fields, extra, allowed = stage_spec[stage]
     if not isinstance(value, dict) or not fields <= set(value) <= fields | extra:
         raise ValueError("advisor envelope fields do not match its stage: " + ", ".join(sorted(fields)))
     findings, verdict = value.get("findings"), value.get("verdict")
     if type(value.get("schemaVersion")) is not int or value.get("schemaVersion") != 1 or not isinstance(findings, list):
         raise ValueError("advisor envelope requires schemaVersion 1 and a findings array")
-    allowed = {"approved", "changes-required"} if stage == "preflight" else FINAL_ENVELOPE_VERDICTS if stage == "final" else {None}
     if verdict not in allowed:
         raise ValueError(f"advisor envelope verdict {verdict!r} is incompatible with stage {stage}")
     typed = []
@@ -100,14 +112,24 @@ def advisor_envelope(
         if stage != "preflight" and any(key in item and not _text(item[key]) for key in ("decides", "quote", "decision")) or "items" in item and (stage != "review" or (_strings(item["items"]) or ()) != item["items"]):  # exact map ids
             raise ValueError(f"advisor finding {identifier}: decides, quote and decision are text when given; a review finding's items, map ids")
         prior, withdrawn = item.get("priorFinding"), stage == "review" and item.get("rejected") is True  # its author's withdrawal
-        if (prior is not None or withdrawn) and (not isinstance(prior, dict) or set(prior) != {"evidenceId", "id"}
-                                                 or not all(map(_text, prior.values()))):
-            raise ValueError("priorFinding requires evidenceId and id")
+        valid_prior = (
+            isinstance(prior, dict) and set(prior) == {"evidenceId", "id"} and all(map(_text, prior.values()))
+            or isinstance(prior, str) and bool(_text(prior))
+        )
+        if (prior is not None or withdrawn) and not valid_prior:
+            raise ValueError("priorFinding requires {evidenceId, id} or an open finding id")
+        prior = prior.strip() if isinstance(prior, str) else prior
         # a verdict's finding binds through its cause, or stays open with the user's decision; a preflight finding says itself
-        finding = {"id": identifier, "claim": item["claim"], "material": _text(item.get("decision")) if stage != "preflight" else item.get("material") is True,
-                   "kind": kind, **({"priorFinding": prior} if prior is not None else {}),
-                   **({"rejected": True} if withdrawn else {}),
-                   **{key: item[key] for key in ("decides", "quote", "decision", "items") if stage != "preflight" and key in item}}
+        finding = {"id": identifier, "claim": item["claim"], "kind": kind,
+                   "material": item.get("material") is True if stage == "preflight" else _text(item.get("decision"))}
+        if prior is not None:
+            finding["priorFinding"] = prior
+        if withdrawn:
+            finding["rejected"] = True
+        if stage != "preflight":
+            for key in ("decides", "quote", "decision", "items"):
+                if key in item:
+                    finding[key] = item[key]
         typed.append(finding)
     if verdict in {"approved", "changes-required"} and ((verdict == "approved") == any(item["material"] for item in typed)):
         raise ValueError("advisor envelope verdict is incompatible with finding materiality")
@@ -139,11 +161,6 @@ def advisor_envelope(
 FINAL_ENVELOPE_VERDICTS = {"commit-ready", "fix-before-commit", "context-mismatch"}
 
 
-DESIGN_FILE_SHAPE = (
-    'a readable non-empty UTF-8 design narrative; the declaration is '
-    '{"schemaVersion":1,"status":"present","sha256":"<64 hex>"} or '
-    '{"schemaVersion":1,"status":"absent","reason":"..."}'
-)
 ITEM_SHAPE = ('{"id":"BM_X","measured":true,"remaining":0,"kind":"conformance|contract|preservation","basis":"request words or preservation, deciding each input",'
               '"behavior":"the property","seam":"...","expected":"...",'
               '"boundaryInputs":["the bounds, and what a cut leaves out"],"cases":["COMMAND"],'
@@ -190,31 +207,9 @@ def design_declaration(path: str) -> JsonObject:
     return validate_design_declaration(load_json(path, label="governed design declaration"))
 
 
-def design_file_declaration(path: str) -> JsonObject:
-    try:
-        raw = Path(path).read_bytes()
-        raw.decode("utf-8")
-    except (OSError, UnicodeError) as exc:
-        raise ValueError(f"cannot read governed design: {exc}") from exc
-    if not raw.strip():
-        raise ValueError(f"governed design is empty; expected shape: {DESIGN_FILE_SHAPE}")
-    return {
-        "schemaVersion": 1,
-        "status": "present",
-        "sha256": hashlib.sha256(raw).hexdigest(),
-    }
-
-
-def design_absence(reason: str) -> JsonObject:
-    return validate_design_declaration({"schemaVersion": 1, "status": "absent", "reason": reason})
-
-
 def validate_gate_result(value: object) -> JsonObject:
-    if not isinstance(value, dict) or not all((
-        isinstance(value.get("checks"), list),
-        isinstance(value.get("gateVersion"), str),
-        isinstance(value.get("ok"), bool),
-    )):
+    if (not isinstance(value, dict) or not isinstance(value.get("checks"), list)
+            or not isinstance(value.get("gateVersion"), str) or not isinstance(value.get("ok"), bool)):
         raise ValueError("quality-gate output is not the bundled gate's JSON verdict")
     return {"ok": value["ok"], "errors": value.get("errors") or []}
 
@@ -292,28 +287,19 @@ def validate_advisor_projection(
         raise ValueError("advisor projection candidate trees do not match")
     if candidate_tree is not None and value["expectedCandidateTree"] != candidate_tree:
         raise ValueError("advisor projection does not describe the active candidate tree")
-    if not isinstance(value.get("targets"), list) or not all(
-        isinstance(target, dict) for target in value["targets"]
-    ):
-        raise ValueError("advisor projection targets must be an array of objects")
+    for field in ("targets", "coverageGaps"):
+        if not isinstance(value.get(field), list) or not all(isinstance(item, dict) for item in value[field]):
+            raise ValueError(f"advisor projection {field} must be an array of objects")
     graph = value.get("graph")
     if not isinstance(graph, dict) or set(graph) != {
         "status", "references", "requiredOmissions", "optionalOmissionCount",
-    }:
-        raise ValueError("advisor projection graph has an invalid shape")
-    if graph.get("status") != "resolved":
-        raise ValueError("advisor projection graph is not resolved")
+    } or graph.get("status") != "resolved":
+        raise ValueError("advisor projection graph has an invalid or unresolved shape")
     references = graph.get("references")
     if not isinstance(references, list) or not all(_text(item) for item in references):
         raise ValueError("advisor projection graph references must be text")
-    if graph.get("requiredOmissions") != []:
-        raise ValueError("advisor projection has required graph omissions")
-    omissions = graph.get("optionalOmissionCount")
-    if type(omissions) is not int or omissions < 0:
-        raise ValueError("advisor projection optional omission count is invalid")
-    gaps = value.get("coverageGaps")
-    if not isinstance(gaps, list) or not all(isinstance(gap, dict) for gap in gaps):
-        raise ValueError("advisor projection coverage gaps must be an array of objects")
+    if graph.get("requiredOmissions") != [] or type(graph.get("optionalOmissionCount")) is not int or graph["optionalOmissionCount"] < 0:
+        raise ValueError("advisor projection graph omissions are invalid")
     return dict(value)
 
 
@@ -330,26 +316,24 @@ def graph_evidence_document(
     if snapshot is not None and snapshot_gap is not None:
         raise ValueError("a snapshot binding and a snapshot gap are mutually exclusive")
     packet = load_json(path, label="packet")
-    target = packet.get("target_state")
-    reported = target.get("source_repo") if isinstance(target, dict) else None
-    if not _text(reported) or os.path.realpath(str(reported)) != os.path.realpath(source_root):
+    real_root = os.path.realpath(source_root)
+    target = packet.get("target_state") if isinstance(packet.get("target_state"), dict) else {}
+    reported = target.get("source_repo")
+    if not _text(reported) or os.path.realpath(str(reported)) != real_root:
         raise ValueError(f"the packet was produced for {reported!r}, not {source_root}")
-    committed_head = target.get("head_sha") if isinstance(target, dict) else None
-    if not _git_oid(committed_head):
-        raise ValueError("the packet names no canonical Git committed head")
-    git_facts = packet.get("git")
-    source_base = git_facts.get("merge_base") if isinstance(git_facts, dict) else None
-    if not _git_oid(source_base):
-        raise ValueError("the packet names no canonical Git merge base")
+    committed_head = target.get("head_sha")
+    source_base = packet["git"].get("merge_base") if isinstance(packet.get("git"), dict) else None
+    if not _git_oid(committed_head) or not _git_oid(source_base):
+        raise ValueError("the packet requires canonical Git committed head and merge base OIDs")
     gitnexus = packet.get("gitnexus")
     graph = _resolved_graph(gitnexus.get("analysis") if isinstance(gitnexus, dict) else None)
     authority = graph.get("authority")
     graph_source = authority.get("source_repository") if isinstance(authority, dict) else None
-    if not _text(graph_source) or os.path.realpath(str(graph_source)) != os.path.realpath(source_root):
+    if not _text(graph_source) or os.path.realpath(str(graph_source)) != real_root:
         raise ValueError(f"the graph was produced for {graph_source!r}, not {source_root}")
     snapshot_candidate = None
     if snapshot is not None:
-        if not (_text(snapshot.get("base")) and _text(snapshot.get("candidate"))):
+        if not _text(snapshot.get("base")) or not _text(snapshot.get("candidate")):
             raise ValueError("a snapshot binding requires its base commit and candidate tree")
         snapshot_candidate = str(snapshot["candidate"]).strip()
     projection = validate_advisor_projection(
@@ -376,21 +360,13 @@ def graph_evidence_document(
         if canonical_source_repo is not None
         else {"gap": "source_repo_unavailable"}
     )
-    if projection["sourceRepo"] != expected_source_repo:
-        raise ValueError(
-            f"the advisor projection was produced for {projection['sourceRepo']!r}, "
-            f"not {expected_source_repo!r}"
-        )
-    if projection["sourceBaseOid"] != source_base:
-        raise ValueError(
-            f"the advisor projection was produced for source base "
-            f"{projection['sourceBaseOid']!r}, not {source_base!r}"
-        )
-    if projection["committedHeadOid"] != committed_head:
-        raise ValueError(
-            f"the advisor projection was produced for committed head "
-            f"{projection['committedHeadOid']!r}, not {committed_head!r}"
-        )
+    for field, label, expected in (
+        ("sourceRepo", "", expected_source_repo),
+        ("sourceBaseOid", "source base ", source_base),
+        ("committedHeadOid", "committed head ", committed_head),
+    ):
+        if projection[field] != expected:
+            raise ValueError(f"the advisor projection was produced for {label}{projection[field]!r}, not {expected!r}")
     document = {
         "schemaVersion": 1,
         "slug": slug,

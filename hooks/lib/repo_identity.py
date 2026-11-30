@@ -8,8 +8,6 @@ readers import this module; none may derive a repository key locally.
 """
 from __future__ import annotations
 
-import argparse
-import json
 import os
 import subprocess
 from dataclasses import dataclass
@@ -90,27 +88,3 @@ def try_resolve_repo_identity(path: str | os.PathLike[str]) -> RepoIdentity | No
         return resolve_repo_identity(path)
     except RepoIdentityError:
         return None
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--path", "--cwd", dest="path", default=os.getcwd())
-    parser.add_argument("--field", choices=("root", "key"))
-    parser.add_argument("--json", action="store_true")
-    args = parser.parse_args(argv)
-    try:
-        identity = resolve_repo_identity(args.path)
-    except RepoIdentityError as exc:
-        print(f"error: {exc}", file=os.sys.stderr)
-        return 2
-    if args.json:
-        print(json.dumps(identity.as_dict(), sort_keys=True))
-    elif args.field:
-        print(getattr(identity, args.field))
-    else:
-        print(f"{identity.key}\t{identity.root}")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

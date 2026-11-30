@@ -51,9 +51,10 @@ Use this unless there is a strong reason not to:
 
 - Max 5 active dependent PRs.
 - Max 2 branch classes mixed in one PR.
-- The **review budget**: target ~500 net lines of code per PR, measured as additions minus deletions in human-authored source files and excluding generated files, lockfiles, vendored code, and pure docs. This is the canonical definition other skills reference.
+- **Size** is net language tokens and branch points (cyclomatic complexity) of human-authored source files, candidate minus base per file, so moved code counts at both ends. It excludes generated files, lockfiles, vendored code, and pure docs; markdown limits use words. A reduction lowers one count and raises neither; lines are reported, but a drop in lines never counts as a reduction.
+- The **review budget**: target ~5,000 net tokens per PR.
 - Treat a planned slice tracking materially above the target as a preflight warning that requires shrinking or a written justification in the governing artifact.
-- The **split threshold** is 1,000 net lines: in a planned stack, a PR likely to exceed it is split by integration boundary before coding. Any other change over it is bloated: apply AGENTS.md's Minimal Whole-System Cost until it fits; never ask for an exception. Do not rely on review to catch oversize after the branch is built.
+- The **split threshold** is 10,000 net tokens: in a planned stack, a PR likely to exceed it is split by integration boundary before coding. Any other change over it is bloated: apply AGENTS.md's Minimal Whole-System Cost until it fits; never ask for an exception. Do not rely on review to catch oversize after the branch is built.
 - If the same file appears in 4 or more open branches, stop and regroup.
 - If a lower branch needs a second significant rewrite after reviews start, stop stacking upward.
 
@@ -99,7 +100,7 @@ When using this skill, produce:
 
 - a delivery map with branch or PR ownership
 - a commit structure for each branch or PR slice
-- an estimated net-line budget for each PR slice, with any slice above the review-budget target justified and any slice above the split threshold rejected or split
+- an estimated size for each PR slice, with any slice above the review budget justified and any above the split threshold rejected or split
 - the target stack depth and consolidation rule
 - the active-branch order
 - verification gates per branch

@@ -15,10 +15,9 @@ The advisor designs against [Production Preflight's frozen evaluation and archit
 checking preservation against executed original results and challenging change expectations and costs.
 
 The advisor derives required work and outcomes using the proposed owners and reuse
-paths as inputs, and proposes the performance cases with their bounds. The lead checks
-its source claims and updates the draft, listing those cases' commands in it. Resume
-with `--reconsult` for the advisor to
-finalise and approve it. Preflight is exactly these two consultations in one advisor session:
+paths as inputs, and proposes the performance cases with their bounds. A changes-required
+answer resumes the same session at once with `--reconsult`, where the advisor finalises
+and approves the draft; the lead does not revise between them. Preflight is exactly these two consultations:
 the second completes and records the draft, so `approved` is its only verdict and a third is refused.
 The first consult receives the whole draft. Reconsults send its delta with both
 content identities; failed results keep that base. A resumed consult, preflight or
@@ -44,13 +43,11 @@ declaration records as new workflow evidence while the ledger keeps every prior
 version. The wrapper sends the declaration and the complete design body as
 framed evidence, and the advisor never owns dispositions.
 
-The canonical imaginary-risk ban and the premise/occurrence checks in the
-repo's `AGENTS.md` govern architecture-family decisions; this checkpoint adds
-procedure, not new doctrine. A family selection or rejection resting on a
-falsifiable prediction about existing behavior, tests, compatibility, or
-runtime semantics stays unresolved — whoever made the prediction: planning,
-advisor, or lead — until the smallest practical real-Seam measurement
-resolves it. Correct the draft using that measurement before resubmission.
+`AGENTS.md` governs architecture-family decisions (imaginary-risk ban and
+premise/occurrence checks). Any selection or rejection resting on an unmeasured
+falsifiable prediction stays explicitly unresolved until the smallest real-Seam
+measurement settles it; the advisor finalizes the draft in the auto-chained
+second consult.
 
 ### `final-review`
 
@@ -65,8 +62,7 @@ The wrapper supplies and cleans an original snapshot at passStartOid and scratch
 This is trusted access;
 preflight skips the candidate-staleness check, which neither restores nor confines writes.
 
-The final advisor records each cause through the workflow while it consults: the workflow runs the cause's test on the reviewed tree and with its repair, and the recorded cases, and returns the results. The wrapper records the answer, a verdict with report lines. `context-mismatch` is reserved for candidate/projection identity mismatch;
-it advances nothing. State never authorizes Git.
+The final advisor records each cause through the workflow while it consults: the workflow runs the cause's test on the reviewed tree and with its repair, and the recorded cases, and returns the results. The wrapper records the answer, a verdict with report lines. `context-mismatch` is reserved for candidate/projection identity mismatch and advances nothing.
 
 ## Failure and disposition
 

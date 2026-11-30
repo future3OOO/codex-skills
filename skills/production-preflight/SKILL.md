@@ -8,8 +8,8 @@ description: Produce the required before-edit proof for production code changes 
 Use this skill before making tracked edits on preflight-required code turns.
 
 The [repository workflow](../repo-production-workflow/SKILL.md) owns checkout
-alignment, phase order, advisor consultation and recording. Reuse the active pass
-and governing artifact; stay within its owner slice and verification scope.
+alignment, phase order, advisor consultation and recording. Stay within the pass's
+owner slice and verification scope.
 
 Apply [Production Code's Lowest-Cost Implementation Decision](../production-code/SKILL.md#lowest-cost-implementation-decision):
 name the affected Interface, existing Module and reuse path, adjacent consumers,
@@ -24,8 +24,7 @@ invariants and proof surface; an unnamed material part blocks recording.
 
 ## What To Produce
 
-Two fields: `authoritativeContract` (concise prose for the reviewers who read it;
-the recorder checks only that it is non-empty text) and `behaviorMap`. `behaviorMap` is authoritative for the obligations TDD must reconcile, not for
+Two fields: `authoritativeContract` (concise prose for the reviewers who read it) and `behaviorMap`. `behaviorMap` is authoritative for the obligations TDD must reconcile, not for
 choosing the architecture; a plan may reference it but owns no copy. Record required
 outcomes, not provisional implementation choices. Keep design reasoning in the
 existing advisor context. Keep ordinary local work short; transaction-sensitive
@@ -34,10 +33,7 @@ work names the full surrounding surface.
 ### `authoritativeContract`
 
 State required outcomes, preservation obligations, applicable constraints and their sources.
-The preflight advisor
-independently challenges the lead's cost model and architecture; the lead checks the source
-claims before the same advisor finalizes the draft. Keep unresolved predictions
-visible. Preserve required outcomes rather than a proposed mechanism's intermediate
+Keep unresolved predictions visible. Preserve required outcomes rather than a proposed mechanism's intermediate
 state. TDD revisits those responsibilities against the actual diff.
 
 Before choosing an implementation or writing tests, investigate each behavioral
@@ -68,33 +64,24 @@ is explicit. Unambiguous predicates need no additional fields or inventory.
 
 ### Unknowns
 
-Decide every material unknown from the packet, repository, runtime, governing
-artifact or verified source and record the decision in one line; stop only before
-a destructive, irreversible or outside-the-worktree action. A settled choice still needing falsification, or unsettled
+A settled choice still needing falsification, or unsettled
 readings of one behavior, is a pending `behaviorMap` item, not an unknown.
 
 ### `behaviorMap`
 
-Quote each load-bearing promise in TDD's [Behavior Map](../tdd/recorder.md#behavior-map)
+Quote each load-bearing promise in TDD's Behavior Map
 and name its responsible production Interface and real setup. Preservation uses the
 original's result, including other decisions controlled by shared logic the edit
 removes. New terms use the existing owner's result; use request-grounded properties
 only when no owner exists. A round-trip must also establish the requested effect.
 The advisor's deciding work and runtime assertions supplement functional proof.
 
-For a cost, name every site contributing to its count, the real mix of construction and reuse, and the maximum work that should remain. One single-tree case may measure several sites. Describe concrete inputs and outcomes. Name each item's test, existing or to be written; recording preflight runs nothing.
-
-Remove every element whose deletion preserves required behavior and distinct necessary proof without increasing whole-system cost. Use real collaborators and observe results and state effects.
+Describe concrete inputs and outcomes. Name each item's test, existing or to be written.
 
 Record materially different readings as the owning item's `interpretations` with concrete discriminating `boundaryInputs`; settle them from authority before dependent code, or leave them visibly unsettled, which keeps TDD incomplete. The existing advisor challenges the expectation itself against the request. No authored proof status exists; the runner derives it.
 
-Update changed items by id with `record tdd-map` when obligations change. The runner supplies change or preservation results, freshness and completion. An empty list is appropriate only when there is no behavior claim.
+After preflight is recorded, update changed items by id through the workflow tool's `["record", "tdd-map", "--input", ...]` call. The runner derives change or preservation results, freshness and completion. An empty list is appropriate only when there is no behavior claim.
 
 ## Recording
 
-Submit the exact artifact to the pass's two-round preflight consult before tracked edits;
-its approving consult records it once.
-
-Later corrections use the same map and pass. Changed command formatting is
-not a changed contract. Resolve interpretations before dependent implementation;
-response prose is not execution evidence.
+Changed command formatting is not a changed contract; response prose is not execution evidence.

@@ -1,17 +1,21 @@
 from __future__ import annotations
 
+import codecs
+import contextlib
+import functools
 import json
 import re
 import subprocess
 import tempfile
+from collections import Counter, deque
 from dataclasses import dataclass
 from pathlib import Path
 
 from hooks.lib.state_store import read_blobs
 
-from .git_scope import git_read, read_git_file
-from .findings import BaselineFile, Hunk, Numstat, SnapshotEntry
-from .path_policy import classify_path
+from .git_scope import git_read
+from .findings import BaselineFile, Hunk, SnapshotEntry
+from .path_policy import PathClass, classify_path
 
 
 # The fixed disposition carrier: a git-dir path is readable during capture
@@ -19,37 +23,32 @@ from .path_policy import classify_path
 DISPOSITIONS_CARRIER = "qg54-dispositions.json"
 
 
-def _disposition_records(repo: Path) -> tuple[dict[str, object], ...]:
+def _disposition_records(repo: Path, located: str | None, base: str, tree: str) -> tuple[dict[str, object], ...]:
     """Disposition records from the fixed out-of-tree carrier, decoded and
     shape-checked, with their commits resolved during capture. Trust,
-    finding state, and severity stay with the owner rules."""
-    located, failure = git_read(repo, ["rev-parse", "--git-path", DISPOSITIONS_CARRIER])
-    if failure:
-        return ()
-    carrier = Path(located.strip())
-    carrier = carrier if carrier.is_absolute() else repo / carrier
+    finding state, and severity stay with the owner rules. `located` is the
+    carrier path the base's rev-parse resolved, if it ran; a record naming the
+    verified base commit or the captured tree resolves to it without Git."""
+    if located is None:  # no base rev-parse ran, so no base is established either
+        located, failure, base = *git_read(repo, ["rev-parse", "--git-path", DISPOSITIONS_CARRIER]), ""
+        if failure:
+            return ()
+    carrier = repo / located.strip()  # an absolute git path replaces the repo
     try:
-        text = carrier.read_text(encoding="utf-8")
+        payload = json.loads(carrier.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return ()
-    except (OSError, UnicodeDecodeError) as exc:
-        return ({"invalidDocument": f"dispositions carrier ignored: {exc}"},)
-    try:
-        payload = json.loads(text)
-    except json.JSONDecodeError as exc:
+    except (OSError, ValueError) as exc:  # undecodable bytes or JSON
         return ({"invalidDocument": f"dispositions carrier ignored: {exc}"},)
     records = payload.get("records") if isinstance(payload, dict) else None
     if not isinstance(records, list):
         return ({"invalidDocument": "dispositions carrier has no records array"},)
-    resolved = []
-    for record in records:
-        if not isinstance(record, dict):
-            resolved.append({"invalidDocument": "record is not an object"})
-            continue
-        base, _ = git_read(repo, ["rev-parse", "--verify", f"{record.get('base', '')}^{{commit}}"])
-        tree, _ = git_read(repo, ["rev-parse", "--verify", f"{record.get('candidate', '')}^{{tree}}"])
-        resolved.append({**record, "resolvedBase": base.strip(), "resolvedCandidateTree": tree.strip()})
-    return tuple(resolved)
+    def resolve(ref: object, kind: str, known: str) -> str:
+        return known if known and ref == known else git_read(repo, ["rev-parse", "--verify", f"{ref}^{{{kind}}}"])[0].strip()
+
+    return tuple({**record, "resolvedBase": resolve(record.get("base", ""), "commit", base),
+                  "resolvedCandidateTree": resolve(record.get("candidate", ""), "tree", tree)}
+                 if isinstance(record, dict) else {"invalidDocument": "record is not an object"} for record in records)
 
 
 def _graph_facts(payload: object, base: str, tree: str, paths: list[str]) -> tuple[str, tuple[dict, ...]]:
@@ -93,8 +92,6 @@ def _graph_facts(payload: object, base: str, tree: str, paths: list[str]) -> tup
 
 _HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
-_QUOTED_ESCAPES = {"a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v", '"': '"', "\\": "\\"}
-
 # Baseline capture bounds: how many owner files may be read PER ROLE, so one
 # role cannot spend another's budget, and how large one may be. They live with
 # the capture because the cap must prevent the read.
@@ -105,6 +102,9 @@ MAX_INDEX_FILE_BYTES = 500_000
 # captured as owner evidence: an exact copy of an existing helper is the same
 # defect wherever it lives; generated and vendored code is never an owner.
 BASELINE_ROLES = ("production", "test", "test-support")
+# Each growth bucket's role; human-authored is the first three.
+SIZE_ROLES = {"production": "production", "test": "test", "test-support": "testSupport", "generated": "generated"}
+GROWTH_FIELDS = ("added", "deleted", "tokens", "branches")
 
 
 @dataclass(frozen=True)
@@ -129,8 +129,6 @@ class EvaluationSnapshot:
     # scores production owners only, so a test owner it never reads cannot
     # make its verdict unknown.
     baseline_role_gaps: tuple[str, ...]
-    # Same-role, same-language owners the candidate-relevance bound never read.
-    baseline_scope_gaps: tuple[str, ...]
     # Where each renamed base path lives in the candidate. A renamed path has
     # no entry of its own, so without this its content could neither be found
     # nor be proven gone.
@@ -147,14 +145,38 @@ class EvaluationSnapshot:
     graph_gap: str
     graph_files: frozenset[str]
     disposition_records: tuple[dict[str, object], ...]
+    # GROWTH_FIELDS per size role, and the files whose size is an estimate.
+    sizes: dict[str, list[int]]
+    estimated: tuple[str, ...]
+    # Each file's graph symbols that carry a line extent, in graph order.
+    symbols_by_file: dict[str, tuple[dict[str, object], ...]]
     graph_symbols: tuple[dict[str, object], ...] = ()
 
     def symbols(self, path: str) -> tuple[dict[str, object], ...]:
-        return tuple(value for value in self.graph_symbols if value.get("file") == path
-                     and type(value.get("startLine")) is int and type(value.get("endLine")) is int)
+        return self.symbols_by_file.get(path, ())
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "_by_path", {entry.path: entry for entry in self.entries})
+        # Each base file where the candidate holds it (a renamed one under its
+        # new path) and at its base path, for per-path reads.
+        object.__setattr__(self, "_baseline", {
+            "candidate": {self.renamed_to.get(base.path, base.path): base for base in self.baseline},
+            "base": {base.path: base for base in self.baseline}})
+        object.__setattr__(self, "_lines", {})
+        # Each entry's gaps read once, by role: every scope a rule draws on is a
+        # union of roles (the source roles are exactly the size roles).
+        roles = {}
+        for entry in self.entries:
+            roles.setdefault(entry.classification.role, set()).update(entry.gaps)
+        object.__setattr__(self, "_role_gaps", roles)
+        object.__setattr__(self, "_streams", {
+            "capture": self.capture_gaps,
+            "baseline": self.baseline_gaps,
+            "baseline_roles": self.baseline_role_gaps,
+            "attribution": tuple(f"{path}: diff hunks matched no changed file" for path in self.unattributed),
+            "measurement": tuple(self.role_gaps(*SIZE_ROLES)),
+            "measurement_all": tuple(self.role_gaps(*roles)),
+        })
 
     @classmethod
     def from_scope(
@@ -167,31 +189,66 @@ class EvaluationSnapshot:
         base = str(scope["base_commit"])
         tree = str(scope["candidate_tree"])
         hunks = _collect_hunks(str(scope["raw_diff"]))
-        changed = set(scope["changed_files"])
-        renamed = dict(scope["renamed"])
-        counts = _merge_numstats(list(scope["numstats"]))
-        capture_gaps = tuple(str(error) for error in scope["errors"])
+        blobs, renamed, counts, binary, special = (
+            scope[key] for key in ("blobs", "renamed", "counts", "binary", "special"))
+        classes = {path: classify_path(path) for path in {*blobs, *renamed.values()}}
         warnings = []
         try:
             graph_data = json.loads(gitnexus_context_json) if gitnexus_context_json.strip() else {}
         except json.JSONDecodeError as exc:
             graph_data = {}
             warnings.append("gitnexus context JSON ignored: " + str(exc))
-        entries = tuple(
-            _entry(repo, path, renamed.get(path, path), base, tree, hunks, counts)
-            for path in sorted(changed)
-        )
-        baseline, baseline_gaps, baseline_role_gaps, baseline_scope_gaps = _baseline_index(repo, base, entries)
+        # Candidate text is read for every entry: a temp artifact is detected by
+        # its presence, whatever its suffix. Base text serves source-role rules
+        # and the size of a source base path, which for a rename is the old path.
+        wanted = {oid for path, (old, new) in blobs.items()
+                  for side, name, oid in ((1, path, new), (0, renamed.get(path, path), old))
+                  if oid.strip("0") and (side, name) not in special
+                  and (side or classes[path].source or classes[name].source)}
+        roles = {classes[path].role for path in blobs} & set(BASELINE_ROLES)
+        baseline, baseline_gaps, baseline_role_gaps, texts = _baseline_index(repo, base, roles, wanted, classes)
+        # Entry text keeps Git's text-mode reading: universal newlines.
+        text = {oid: texts[oid].replace("\r\n", "\n").replace("\r", "\n")
+                for oid in wanted if texts.get(oid) is not None}
+        missing = wanted - text.keys()
+        sizes, estimated = _measure(blobs, renamed, classes, text, counts)
+        def render(side, name, oid):
+            # A gitlink or a directory replacing a file has a Git display, not blob contents.
+            if (side, name) in special:
+                output, error = git_read(repo, ["show", f"{(base, tree)[side]}:{name}"])
+                return None if error else output
+            return text.get(oid)
+
+        entries = tuple(SnapshotEntry(
+            path=path,
+            classification=classes[path],
+            base_text=render(0, renamed.get(path, path), old) if classes[path].source else None,
+            current_text=render(1, path, new),
+            hunks=hunks.get(path, ()),
+            # Git reports "-" counts for a file it treats as binary; a number
+            # here would let an unmeasured file report as measured.
+            gaps=(*((f"{path}: Git reported no line counts (binary)",) if path in binary else ()),
+                  *((f"{path}: blob could not be read",) if (new in missing and (1, path) not in special)
+                    or (old in missing and (0, renamed.get(path, path)) not in special
+                        and (classes[path].source or classes[renamed.get(path, path)].source)) else ())),
+        ) for path, (old, new) in sorted(blobs.items()))
         paths = sorted({entry.path for entry in entries if entry.current_text is not None} |
                        {file.path for file in baseline if file.text is not None})
         graph_gap, graph_symbols = _graph_facts(graph_data, base, tree, paths)
-        graph_files = frozenset(node["file"] for node in graph_symbols)
+        graph_files, by_file = set(), {}
+        for node in graph_symbols:
+            graph_files.add(node["file"])
+            if type(node.get("startLine")) is int and type(node.get("endLine")) is int:
+                by_file.setdefault(node["file"], []).append(node)
         return cls(
             gitnexus_warnings=tuple(warnings),
             graph_gap=graph_gap,
-            graph_files=graph_files,
+            graph_files=frozenset(graph_files),
+            symbols_by_file={path: tuple(nodes) for path, nodes in by_file.items()},
             graph_symbols=graph_symbols,
-            disposition_records=_disposition_records(repo),
+            disposition_records=_disposition_records(repo, scope["git_paths"].get(DISPOSITIONS_CARRIER), base, tree),
+            sizes=sizes,
+            estimated=estimated,
             base_identity=base,
             base_source=str(scope["base_source"]),
             candidate_source=str(scope["candidate_source"]),
@@ -201,10 +258,9 @@ class EvaluationSnapshot:
             baseline=baseline,
             baseline_gaps=baseline_gaps,
             baseline_role_gaps=baseline_role_gaps,
-            baseline_scope_gaps=baseline_scope_gaps,
             renamed_to={old: new for new, old in renamed.items()},
-            unattributed=tuple(sorted(set(hunks) - changed)),
-            capture_gaps=capture_gaps,
+            unattributed=tuple(sorted(set(hunks) - set(blobs))),
+            capture_gaps=tuple(str(error) for error in scope["errors"]),
         )
 
     @property
@@ -220,112 +276,150 @@ class EvaluationSnapshot:
     def role_entries(self, *roles: str) -> list[SnapshotEntry]:
         return [entry for entry in self.entries if entry.classification.role in roles]
 
-    def growth(self) -> dict[str, dict[str, int]]:
-        buckets = {
-            "production": _totals(self.role_entries("production")),
-            "test": _totals(self.role_entries("test")),
-            "testSupport": _totals(self.role_entries("test-support")),
-            "generated": _totals(self.role_entries("generated")),
-            "humanAuthored": _totals([entry for entry in self.entries if entry.classification.human_authored]),
-        }
-        return buckets
+    def baseline_file(self, path: str, side: str) -> BaselineFile | None:
+        """The base file at a base path, or held at a candidate path."""
+        return self._baseline[side].get(path)
+
+    def lines(self, text: str) -> list[str]:
+        """A text's lines, split once per snapshot whichever rule reads it."""
+        if text not in self._lines:
+            self._lines[text] = text.splitlines()
+        return self._lines[text]
+
+    def role_gaps(self, *roles: str) -> list[str]:
+        return sorted(set().union(*(self._role_gaps.get(role, ()) for role in roles)))
+
+    def growth(self) -> dict[str, object]:
+        """Per bucket, Git's added, deleted and net lines, reported, and the size
+        delivery-governance defines: net language tokens and branch points."""
+        rows = [*self.sizes.values(), [sum(column) for column in zip(*list(self.sizes.values())[:3])]]
+        return {**{key: {**dict(zip(GROWTH_FIELDS, row)), "net": row[0] - row[1]}
+                   for key, row in zip([*SIZE_ROLES.values(), "humanAuthored"], rows)},
+                "estimated": list(self.estimated)}
 
     def gap_streams(self) -> dict[str, tuple[str, ...]]:
         """The one completeness source every rule draws from: capture-level
         failures, baseline discovery gaps, unattributed diff hunks, and the
         per-entry measurement gaps (all entries, and the source subset the
         hunk-reading rules depend on)."""
-        return {
-            "capture": self.capture_gaps,
-            "baseline": self.baseline_gaps,
-            "baseline_roles": self.baseline_role_gaps,
-            "baseline_scope": self.baseline_scope_gaps,
-            "attribution": tuple(f"{path}: diff hunks matched no changed file" for path in self.unattributed),
-            "measurement": tuple(sorted({gap for entry in self.entries if entry.classification.source for gap in entry.gaps})),
-            "measurement_production": tuple(sorted({gap for entry in self.role_entries("production") for gap in entry.gaps})),
-            "measurement_all": tuple(sorted({gap for entry in self.entries for gap in entry.gaps})),
-        }
+        return self._streams
 
 
-def _entry(
-    repo: Path,
-    rel_path: str,
-    base_path: str,
-    base: str,
-    tree: str,
-    hunks: dict[str, tuple[Hunk, ...]],
-    counts: dict[str, Numstat],
-) -> SnapshotEntry:
-    classification = classify_path(rel_path)
-    # Candidate text is read for every entry: a temp artifact is detected by its
-    # presence, whatever its suffix. Base text only serves source-role rules and
-    # lives at the pre-rename path for a renamed entry, so a pure rename never
-    # reads as new content.
-    current_text = read_git_file(repo, tree, rel_path)
-    base_text = read_git_file(repo, base, base_path) if classification.source else None
-    added, deleted, gaps = _counts_for(rel_path, counts.get(rel_path))
-    return SnapshotEntry(
-        path=rel_path,
-        classification=classification,
-        base_text=base_text,
-        current_text=current_text,
-        added=added,
-        deleted=deleted,
-        hunks=hunks.get(rel_path, ()),
-        gaps=gaps,
-    )
+def _measure(blobs, renamed, classes, text, counts) -> tuple[dict[str, list[int]], tuple[str, ...]]:
+    """GROWTH_FIELDS per size role. Lines are Git's, under the entry's role.
+    Tokens and branch points count each side under its own path's role and
+    reader, so a file renamed across roles leaves one and joins the other and
+    moved code counts at both ends. Sides of one blob, role and name rule net out
+    before any lexing, and each net blob is lexed once; a side no reader reads,
+    or whose parse lizard abandons, is estimated and listed."""
+    sizes, net, estimated = {role: [0, 0, 0, 0] for role in SIZE_ROLES}, {}, set()
+    for path, (old, new) in blobs.items():
+        if classes[path].role in sizes:
+            for field, count in enumerate(counts.get(path, (0, 0))):
+                sizes[classes[path].role][field] += count
+        for sign, oid, side in ((1, new, path), (-1, old, renamed.get(path, path))):
+            if classes[side].role in sizes and oid in text:
+                # Only ordinary filenames are equivalent to their lowercase suffix for reader lookup.
+                name = side[side.rfind("."):].lower() if "." in side else ""
+                if "\n" in side or not side.isascii():
+                    name = side
+                reader = _reader(name) or (_reader(".ts") if classes[side].language == "javascript" else None)
+                # JSX and TSX share a reader with filename-dependent semantics; other reader aliases share the parse.
+                mode = name if reader and "jsx" in reader.language_names else "." + reader.ext[0] if reader else ""
+                found = net.setdefault((oid, classes[side].role, mode), [0, set()])
+                found[0] += sign
+                found[1].add(side)
+    size = functools.cache(_size)
+    for (oid, role, suffix), (sign, sides) in net.items():
+        tokens, branches, estimate = size(text[oid], suffix) if sign else (0, 0, _reader(suffix) is None)
+        if estimate:
+            estimated.update(sides)
+        sizes[role][2] += sign * tokens
+        sizes[role][3] += sign * branches
+    return sizes, tuple(sorted(estimated))
+
+
+def _size(text: str, suffix: str) -> tuple[int, int, bool]:
+    """Language tokens and branch points of one file whose name ends in
+    `suffix` as lizard 1.26.1 reads it, and whether they are an estimate:
+    comments and layout never count, decisions outside functions do. A name no
+    reader reads goes through the C-like reader; where lizard cannot load or
+    abandons the parse, a word-and-symbol count of the whole file stands in."""
+    lizard, found = _lizard(), _reader(suffix)
+    if lizard is not None:
+        context = lizard[1]("x" + suffix)
+        reader = (found or lizard[2])(context)
+        tokens = reader.generate_tokens(text)
+        for step in lizard[3]:
+            tokens = step(tokens, reader)
+        with contextlib.suppress(RecursionError):  # an abandoned parse leaves the whole file to the estimate below
+            deque(reader(tokens, reader), maxlen=0)  # drained in C, not a Python loop per token
+            return context.fileinfo.token_count, sum(function.cyclomatic_complexity - 1 for function in (
+                *context.fileinfo.function_list, context.global_pseudo_function)), found is None
+    decided = Counter(word[0] in {"if", "for", "while", "case", "catch", "&&", "||", "?"}
+                      for word in re.finditer(r"\w+|&&|\|\||\S", text))
+    return decided.total(), decided[True], True
+
+
+@functools.cache
+def _lizard():
+    """lizard's reader lookup, file builder, C-like reader and token steps,
+    imported once; None where lizard or the Pygments it imports is absent."""
+    try:
+        from lizard_core.extensions import get_extensions
+        from lizard_core.file_info_builder import FileInfoBuilder
+        from lizard_languages import CLikeReader, get_reader_for
+    except ImportError:
+        return None
+    return get_reader_for, FileInfoBuilder, CLikeReader, get_extensions([])
+
+
+@functools.cache
+def _reader(suffix: str):
+    """lizard's reader for a name's text after its last dot; .mts and .cts,
+    which it has none for, read as TypeScript. None where it has none or
+    cannot load."""
+    return lizard[0](suffix) if (lizard := _lizard()) else None
 
 
 def _baseline_index(
-    repo: Path, base: str, entries: tuple[SnapshotEntry, ...],
-) -> tuple[tuple[BaselineFile, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    repo: Path, base: str, roles: set[str], wanted: set[str], classes: dict[str, PathClass],
+) -> tuple[tuple[BaselineFile, ...], tuple[str, ...], tuple[str, ...], dict[str, str | None]]:
     """Capture existing owners across every directory and language of each changed role.
 
     Existing per-role file and per-file size caps apply before blob reads.
     Unread objects remain gaps; the candidate cannot select its own competitors.
+    One object read serves these owners and the `wanted` entry blobs, each once.
     """
-    if not base:
-        return (), (), (), ()
-    listed, failure = git_read(repo, ["ls-tree", "-r", "-l", "-z", base])
-    if failure:
-        return (), (f"reuse baseline listing failed: {failure}",), (), ()
-    roles = {entry.classification.role for entry in entries} & set(BASELINE_ROLES)
-    files, selected, gaps, reads = [], {}, [], {}
+    listed, failure = git_read(repo, ["ls-tree", "-r", "-l", "-z", base]) if base else ("", "")
+    files, selected, reads = [], {}, Counter()
+    gaps = {"production": [f"reuse baseline listing failed: {failure}"] if failure else [], "other": []}
     for record in listed.split("\0"):
-        meta, sep, path = record.partition("\t")
+        meta, _, path = record.partition("\t")
         fields = meta.split()
-        if not sep or not path or len(fields) < 4 or fields[1] != "blob":
+        if fields[1:2] != ["blob"]:
             continue
-        classification = classify_path(path)
+        classification = classes.get(path) or classify_path(path)
         if not classification.source:
             continue
         role = classification.role
         if role in roles:
+            bucket = gaps["production" if role == "production" else "other"]
             if int(fields[3]) > MAX_INDEX_FILE_BYTES:
-                gaps.append((role, f"{path}: reuse baseline exceeds {MAX_INDEX_FILE_BYTES} bytes"))
-            elif reads.get(role, 0) >= MAX_INDEX_FILES:
-                gaps.append((role, f"reuse baseline discovery stopped at {MAX_INDEX_FILES} files"))
+                bucket.append(f"{path}: reuse baseline exceeds {MAX_INDEX_FILE_BYTES} bytes")
+            elif reads[role] >= MAX_INDEX_FILES:
+                bucket.append(f"reuse baseline discovery stopped at {MAX_INDEX_FILES} files")
             else:
-                reads[role] = reads.get(role, 0) + 1
-                selected[path] = fields[2]
-        files.append(BaselineFile(path, role, classification.language, None))
-    captured = read_blobs(repo, list(selected.values()))
-    files = [BaselineFile(file.path, file.role, file.language, captured.get(selected.get(file.path))) for file in files]
-    gaps += [(file.role, f"{file.path}: reuse baseline could not be read")
-             for file in files if file.path in selected and file.text is None]
-    production = tuple(dict.fromkeys(text for role, text in gaps if role == "production"))
-    other = tuple(dict.fromkeys(text for role, text in gaps if role != "production"))
-    return tuple(files), production, other, ()
-
-
-def _counts_for(rel_path: str, record: Numstat | None) -> tuple[int, int, tuple[str, ...]]:
-    if record is None:
-        return 0, 0, ()
-    if record.added is None or record.deleted is None:
-        # Git reports "-" counts for a file it treats as binary. Inventing a
-        # number here would let an unmeasured file report as measured.
-        return 0, 0, (f"{rel_path}: Git reported no line counts (binary)",)
-    return record.added, record.deleted, ()
+                reads[role] += 1
+                selected[path] = fields[2], bucket
+        files.append((path, role, classification.language))
+    captured = read_blobs(repo, [*wanted, *(oid for oid, _ in selected.values())])
+    for path, (oid, bucket) in selected.items():
+        if captured.get(oid) is None:
+            bucket.append(f"{path}: reuse baseline could not be read")
+    return (tuple(BaselineFile(path, role, language, captured.get(selected[path][0]) if path in selected else None)
+                  for path, role, language in files),
+            tuple(dict.fromkeys(gaps["production"])), tuple(dict.fromkeys(gaps["other"])), captured)
 
 
 def _collect_hunks(raw_diff: str) -> dict[str, tuple[Hunk, ...]]:
@@ -338,7 +432,7 @@ def _collect_hunks(raw_diff: str) -> dict[str, tuple[Hunk, ...]]:
 
     def close() -> None:
         nonlocal in_hunk, added
-        if in_hunk and key:
+        if in_hunk:
             collected.setdefault(key, []).append(Hunk(tuple(added)))
         in_hunk, added = False, []
 
@@ -346,8 +440,6 @@ def _collect_hunks(raw_diff: str) -> dict[str, tuple[Hunk, ...]]:
     # break on vertical tab, form feed, and Unicode separators inside a
     # changed payload line, dropping the remainder without its +/- prefix.
     for line in raw_diff.split("\n"):
-        if line.endswith("\r"):
-            line = line[:-1]
         if line.startswith("diff --git "):
             close()
             base_path = key = ""
@@ -368,12 +460,12 @@ def _collect_hunks(raw_diff: str) -> dict[str, tuple[Hunk, ...]]:
             current_line = int(match.group(3))
             in_hunk = True
             continue
-        if not in_hunk or not key:
+        if not in_hunk:
             continue
         if line.startswith("+"):
             added.append((current_line, line[1:]))
             current_line += 1
-        elif line.startswith(" "):
+        elif line.startswith(" "):  # diff.interHunkContext joins near hunks with context even under -U0
             current_line += 1
     close()
     return {path: tuple(items) for path, items in collected.items()}
@@ -382,66 +474,11 @@ def _collect_hunks(raw_diff: str) -> dict[str, tuple[Hunk, ...]]:
 def _diff_path(value: str) -> str:
     # Git terminates a header path holding spaces with one tab; nothing else
     # may be trimmed, or a literal-whitespace filename loses its identity.
-    if value.endswith("\t"):
-        value = value[:-1]
+    value = value.removesuffix("\t")
     if value == "/dev/null":
         return ""
-    value = _unquote_git_path(value)
+    # Only Git's quoted headers need a C-escape decode.
+    if value.startswith('"') and value.endswith('"'):
+        value = codecs.escape_decode(value[1:-1].encode("utf-8", "surrogateescape"))[0].decode(
+            "utf-8", "surrogateescape")
     return value[2:] if value[:2] in {"a/", "b/"} else value
-
-
-def _unquote_git_path(value: str) -> str:
-    """Decode Git's C-style quoted path back to the literal filename.
-
-    Git only quotes in the textual diff header; the -z name and numstat
-    transports carry literal names, so decoding here reunites the hunks with
-    their entry. A literal name that merely begins with a quote character is
-    not quoted output and passes through untouched.
-    """
-    if len(value) < 2 or not value.startswith('"') or not value.endswith('"'):
-        return value
-    inner = value[1:-1]
-    out = bytearray()
-    index = 0
-    while index < len(inner):
-        char = inner[index]
-        if char != "\\":
-            out.extend(char.encode("utf-8", errors="surrogateescape"))
-            index += 1
-            continue
-        index += 1
-        if index >= len(inner):
-            return value
-        escape = inner[index]
-        if escape in _QUOTED_ESCAPES:
-            out.extend(_QUOTED_ESCAPES[escape].encode("latin-1"))
-            index += 1
-        elif escape.isdigit():
-            octal = inner[index : index + 3]
-            out.append(int(octal, 8))
-            index += 3
-        else:
-            return value
-    # Same lossless decode as the -z transports, or the header path and the
-    # entry path would key on different strings and the hunks would not attach.
-    return out.decode("utf-8", errors="surrogateescape")
-
-
-def _merge_numstats(records: list[Numstat]) -> dict[str, Numstat]:
-    merged: dict[str, Numstat] = {}
-    for record in records:
-        previous = merged.get(record.path)
-        merged[record.path] = record if previous is None else Numstat(
-            _sum(previous.added, record.added), _sum(previous.deleted, record.deleted), record.path
-        )
-    return merged
-
-
-def _sum(left: int | None, right: int | None) -> int | None:
-    return None if left is None or right is None else left + right
-
-
-def _totals(entries: list[SnapshotEntry]) -> dict[str, int]:
-    added = sum(entry.added for entry in entries)
-    deleted = sum(entry.deleted for entry in entries)
-    return {"added": added, "deleted": deleted, "net": added - deleted}

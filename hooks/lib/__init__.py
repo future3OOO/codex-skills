@@ -18,6 +18,7 @@ def secure_dir(path: Path) -> Path:
     return path
 
 
-def state_root() -> Path:
+def state_root(*, create: bool = True) -> Path:
     override = os.environ.get("CODEX_WORKFLOW_STATE_ROOT")
-    return secure_dir(Path(override).expanduser() if override else codex_home() / "state")
+    path = Path(override).expanduser() if override else codex_home() / "state"
+    return secure_dir(path) if create else path

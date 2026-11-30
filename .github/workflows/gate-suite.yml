@@ -43,7 +43,7 @@ jobs:
         # Pinned and isolated so the linted rule set never moves without an
         # operator choice.
         run: |
-          pip install ruff==0.16.2
+          pip install --no-deps ruff==0.16.2 lizard==1.26.1 pygments==2.17.2
           ruff check --isolated --select E9,F .
           python3 .github/scripts/unreferenced.py .
       - name: Package gate against the pull-request delta

@@ -106,12 +106,12 @@ Name:
 - branch names
 - owner slice per PR
 - commit structure per PR
-- estimated net-line budget per PR (review-budget measurement rules live in the delivery-governance skill)
+- estimated size per PR (delivery-governance)
 - scope breaker or regroup rule
 
 If the design cannot answer “which PR owns this behavior,” it is not ready.
 
-If any PR slice is likely to run past the review-budget target (~500 net lines), record the reason and shrink it where practical. If any slice is likely to exceed the split threshold (1,000 net lines), apply delivery-governance's split threshold rule before implementation.
+If any PR slice is likely to run past delivery-governance's review budget, record the reason and shrink it where practical; if one is likely to exceed its split threshold, apply its split rule before implementation.
 
 If the work updates an existing PR, also name:
 
@@ -191,7 +191,7 @@ Do not call the design ready unless it names all of the following:
 - PR ownership
 - PR order
 - commit structure
-- net-line budget per PR, with no slice above the split threshold
+- size per PR, none above delivery-governance's split threshold
 - verification commands
 - regroup or consolidation rule
 - every material preservation obligation and load-bearing assumption in prose

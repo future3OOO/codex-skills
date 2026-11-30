@@ -11,7 +11,6 @@ retention policy so a later persistence layer can preserve the same rule.
 """
 from __future__ import annotations
 
-import os
 import re
 from pathlib import Path
 
@@ -22,7 +21,7 @@ from ._workflow_db import (
     apply_retention,
     retention_inventory,
 )
-from .state_store import codex_home, read_json
+from .state_store import read_json, state_root
 
 # Measured review chains commonly span two to four passes, against a current
 # worst-case accumulation of fourteen. One owner for the constant, by contract.
@@ -124,9 +123,16 @@ def _apply_database(
     return "skipped"
 
 
-def _sqlite_entries(slot: Path) -> list[dict[str, str]]:
-    return [{"path": child.name, "decision": "retained", "reason": "authoritative-database" if child.name in DATABASE_FILES else "pass-cache"}
-            for child in sorted(slot.iterdir())]
+def _retire_file(path: Path, name: str, retain_reason: str | None, remove_reason: str, apply: bool) -> dict[str, str]:
+    if retain_reason:
+        return {"path": name, "decision": "retained", "reason": retain_reason}
+    if not apply:
+        return {"path": name, "decision": "removable", "reason": remove_reason}
+    try:
+        path.unlink()
+        return {"path": name, "decision": "removed", "reason": remove_reason}
+    except OSError as exc:
+        return {"path": name, "decision": "skipped", "reason": f"unlink-failed: {exc}"}
 
 
 def _retire_sessions(root: Path, retired: dict[str, str], pinned: set[str], apply: bool) -> list[dict[str, str]]:
@@ -140,25 +146,12 @@ def _retire_sessions(root: Path, retired: dict[str, str], pinned: set[str], appl
     """
     entries: list[dict[str, str]] = []
     for path in _walk(root / ADVISOR_SESSIONS):
-        match = SID.search(path.name)
-        if path.is_symlink() or not path.is_file() or match is None:
-            entries.append({"path": path.name, "decision": "retained", "reason": "unowned-pointer"})
-            continue
-        instance = match.group(1)
-        if instance in pinned:
-            entries.append({"path": path.name, "decision": "retained", "reason": "follows-retained-workflow"})
-        elif instance not in retired:
-            entries.append({"path": path.name, "decision": "retained", "reason": "unknown-workflow"})
-        elif not path.name.startswith(f"{retired[instance]}-"):
-            entries.append({"path": path.name, "decision": "retained", "reason": "foreign-repository"})
-        elif not apply:
-            entries.append({"path": path.name, "decision": "removable", "reason": "follows-removed-workflow"})
-        else:
-            try:
-                path.unlink()
-                entries.append({"path": path.name, "decision": "removed", "reason": "follows-removed-workflow"})
-            except OSError as exc:
-                entries.append({"path": path.name, "decision": "skipped", "reason": f"unlink-failed: {exc}"})
+        match = None if (path.is_symlink() or not path.is_file()) else SID.search(path.name)
+        instance = match.group(1) if match else ""
+        retain = ("unowned-pointer" if match is None else "follows-retained-workflow" if instance in pinned
+                  else "unknown-workflow" if instance not in retired
+                  else "foreign-repository" if not path.name.startswith(f"{retired[instance]}-") else None)
+        entries.append(_retire_file(path, path.name, retain, "follows-removed-workflow", apply))
     return entries
 
 
@@ -173,22 +166,11 @@ def _retire_associations(root: Path, apply: bool) -> list[dict[str, str]]:
     entries: list[dict[str, str]] = []
     for session in _walk(root / "sessions"):
         for marker in _walk(session):
-            name = f"{session.name}/{marker.name}"
-            document = read_json(marker) if marker.is_file() and not marker.is_symlink() else None
+            document = read_json(marker) if (marker.is_file() and not marker.is_symlink()) else None
             repo = document.get("repo") if isinstance(document, dict) else None
             root_value = repo.get("root") if isinstance(repo, dict) else None
-            if (not isinstance(root_value, str)
-                    or marker.name != f"{repo.get('key')}.json"
-                    or _root_state(root_value) != "dead"):
-                entries.append({"path": name, "decision": "retained", "reason": "unowned-or-live"})
-            elif not apply:
-                entries.append({"path": name, "decision": "removable", "reason": "dead-repository"})
-            else:
-                try:
-                    marker.unlink()
-                    entries.append({"path": name, "decision": "removed", "reason": "dead-repository"})
-                except OSError as exc:
-                    entries.append({"path": name, "decision": "skipped", "reason": f"unlink-failed: {exc}"})
+            dead = isinstance(root_value, str) and marker.name == f"{repo.get('key')}.json" and _root_state(root_value) == "dead"
+            entries.append(_retire_file(marker, f"{session.name}/{marker.name}", None if dead else "unowned-or-live", "dead-repository", apply))
     return entries
 
 
@@ -203,8 +185,7 @@ def prune(root: Path | None = None, *, apply: bool = False) -> dict[str, object]
     if root is None:
         # Resolved the way state_root() does, minus its secure_dir call: that
         # helper creates what it returns, and reporting must never do that.
-        override = os.environ.get("CODEX_WORKFLOW_STATE_ROOT")
-        root = Path(override).expanduser() if override else codex_home() / "state"
+        root = state_root(create=False)
     slots: list[dict[str, object]] = []
     if not root.is_dir():
         return {"root": str(root), "applied": apply, "slots": slots}
@@ -225,7 +206,8 @@ def prune(root: Path | None = None, *, apply: bool = False) -> dict[str, object]
                         "store": "sqlite",
                         "status": status,
                         "workflows": workflows,
-                        "entries": _sqlite_entries(slot),
+                        "entries": [{"path": child.name, "decision": "retained", "reason": "authoritative-database" if child.name in DATABASE_FILES else "pass-cache"}
+                                    for child in sorted(slot.iterdir())],
                     })
                     continue
                 if error is not None:
@@ -252,10 +234,8 @@ def prune(root: Path | None = None, *, apply: bool = False) -> dict[str, object]
     pinned: set[str] = set()
     removed_like = "removed" if apply else "removable"
     for report_slot in slots:
-        for entry in [*report_slot.get("workflows", []), *report_slot.get("entries", [])]:
-            instance = entry.get("workflowId")
-            if not isinstance(instance, str):
-                continue
+        for entry in report_slot.get("workflows", ()):
+            instance = str(entry["workflowId"])
             if entry["decision"] == removed_like:
                 retired.setdefault(instance, report_slot["slot"])
             else:

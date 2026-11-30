@@ -9,6 +9,7 @@ import sys
 from contextlib import suppress
 from pathlib import Path
 
+from .state_store import atomic_write_json, read_json, state_root
 
 _PATCH_PATH = re.compile(
     r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$", re.MULTILINE
@@ -23,13 +24,6 @@ def read_hook_payload() -> dict[str, object]:
     return value if isinstance(value, dict) else {}
 
 
-def _resolve(value: str, cwd: str | None) -> Path:
-    path = Path(value).expanduser()
-    if not path.is_absolute() and cwd:
-        path = Path(cwd) / path
-    return path.resolve(strict=False)
-
-
 def edited_path(payload: dict[str, object]) -> Path | None:
     tool_input = payload.get("tool_input")
     if not isinstance(tool_input, dict):
@@ -37,16 +31,15 @@ def edited_path(payload: dict[str, object]) -> Path | None:
     value = tool_input.get("file_path") or tool_input.get("notebook_path")
     if isinstance(value, str) and value:
         return Path(value).expanduser().resolve(strict=False)
-    command = tool_input.get("command")
-    if not isinstance(command, str) or not command:
+    if payload.get("tool_name") != "apply_patch" or not isinstance(command := tool_input.get("command"), str):
         return None
-    cwd = payload.get("cwd")
-    cwd = cwd if isinstance(cwd, str) and cwd else None
-    tool_name = payload.get("tool_name")
-    if tool_name == "apply_patch":
-        match = _PATCH_PATH.search(command)
-        return _resolve(match.group(1).strip(), cwd) if match else None
-    return None
+    match = _PATCH_PATH.search(command)
+    if not match:
+        return None
+    path = Path(match.group(1).strip()).expanduser()
+    if not path.is_absolute() and isinstance(cwd := payload.get("cwd"), str) and cwd:
+        path = Path(cwd) / path
+    return path.resolve(strict=False)
 
 
 def working_directory(payload: dict[str, object]) -> str:
@@ -59,8 +52,7 @@ def working_directory(payload: dict[str, object]) -> str:
         value = payload.get(key)
         if isinstance(value, str) and value:
             return value
-    env = os.environ.get("CODEX_PROJECT_DIR")
-    return env if env else os.getcwd()
+    return os.environ.get("CODEX_PROJECT_DIR") or os.getcwd()
 
 
 def emit(event: str, **fields: object) -> None:
@@ -75,7 +67,6 @@ def _heard(session: object) -> Path | None:
     """This session's record of what each advisory last said; no session, no record."""
     if not isinstance(session, str) or not session.strip():
         return None
-    from .state_store import state_root
     return state_root() / "_advisories" / (hashlib.sha256(session.encode()).hexdigest()[:32] + ".json")
 
 
@@ -83,7 +74,6 @@ def advise(event: str, session: object, advisories: dict[str, str]) -> None:
     """Emit each named advisory only when its text changed since this session last
     heard it in the current compaction epoch; an empty text records silence, so a
     cleared advisory that returns is announced again. A failed record repeats, never loses."""
-    from .state_store import atomic_write_json, read_json
     record = _heard(session)
     heard = (read_json(record) or {}) if record is not None else {}
     digests = {name: hashlib.sha256(text.encode()).hexdigest() for name, text in advisories.items()}

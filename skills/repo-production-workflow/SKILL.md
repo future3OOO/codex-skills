@@ -27,12 +27,12 @@ In a fresh session `begin` records the opening message verbatim; add `--intent-f
 with the verbatim body of a document it names. Deep in a session, or outside Codex,
 pass the task's exact requirements, in the user's words, with `--intent-file`.
 
-The repository-scoped SQLite event ledger remembers accepted transitions, logical evidence, phase, and next action across process restarts. Its disposable active projection is repaired from that history. It is agent-writable workflow continuity, not an attestation, approval, audit credential, or Git boundary.
+The repository-scoped SQLite event ledger remembers accepted transitions, evidence, phase, and next action across restarts; its active projection rebuilds from that history. Workflow state is continuity only — never an attestation, approval, or Git boundary.
 
 ## Continuation
 
 Each operation's result names the next step. Where `next.tool` is set, call that
-tool with the checkout as `cwd` and `next.args` as its `args`, filling the `<…>`
+tool with `next.args` as its `args`, filling the `<…>`
 placeholders `next.input` describes: it runs the step to its end and returns the
 result, so there is nothing to wait on or poll. Without a tool, `next.input` names
 the judgment or delegation still needed. Retain the returned evidence IDs.
@@ -64,9 +64,8 @@ Draft the two fields with `production-preflight`; the draft owns the contract an
 
 Submit the exact draft as the next step's `--preflight-file`; after `--`, pass only user
 instructions given after `begin`, each line verbatim after `> `.
-The lead checks deletion claims against every original
-outcome controlled by the affected logic and corrects false premises. The advisor
-then finalises and approves the draft in the same session; that consult records it.
+The advisor investigates the same operation, finds further savings, and finalises and approves the draft in that one call.
+The lead builds the approved draft: its first implementation meets every approved remaining count on the whole operation.
 
 ### 5. One recorded preflight
 
@@ -152,7 +151,7 @@ Complete after the current-head reviewer gate closes, or on the no-PR route belo
 
 `complete` first checks the retained findings its candidate tree has no result for; current candidate proof covers maintained cases.
 
-`complete` refuses, from inside its transaction, unless every current probe has fresh successful comparison evidence and no proof gap remains, required phases are ready, and no binding code-review or final finding is open. The immutable raw verdict remains evidence; `context-mismatch` still blocks. The reviewable working tree must match the manifest recorded by the lead review, and every evidence phase must carry its producer's evidence reference — a passed phase without one is a bare claim and reads pending, including legacy in-flight state at upgrade time. It changes workflow state only. It does not inspect, intercept, authorize, or execute Git.
+`complete` refuses inside its transaction unless every current probe has fresh passing comparison evidence, required phases carry producer evidence references, no binding code-review or final finding is open, `context-mismatch` is clear, and the working tree matches the reviewed manifest. It updates workflow state only.
 
 When the completed work is intentionally not delivered as a PR — local-only
 config, an estate sync, or work the user told you not to push — the no-PR

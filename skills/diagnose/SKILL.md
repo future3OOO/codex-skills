@@ -1,6 +1,6 @@
 ---
 name: diagnose
-description: Use when an observed failure needs causal investigation, a bug, flaky behavior or performance regression whose cause is not established; require real reproduction and a cause witness.
+description: Use when a failure stays unexplained after a repair attempt or a raised issue, or when the user asks for causal investigation; require real reproduction and a cause witness.
 ---
 
 # Diagnose

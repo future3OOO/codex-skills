@@ -6,7 +6,8 @@ import os
 import sys
 from pathlib import Path
 
-from .git_scope import git_ok, git_text
+from hooks.lib.repo_identity import RepoIdentityError, resolve_repo_identity
+
 from .runner import check, format_text
 
 
@@ -39,10 +40,12 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     repo = Path(args.repo).resolve()
-    if not git_ok(repo, ["rev-parse", "--show-toplevel"]):
+    try:
+        identity = resolve_repo_identity(repo)  # once: a worktree capture reuses it
+    except RepoIdentityError:
         print(f"ERROR: not a git repository: {repo}", file=sys.stderr)
         return 1
-    root = Path(git_text(repo, ["rev-parse", "--show-toplevel"]).strip()).resolve()
+    root = Path(identity.root)
     repo_context_packet, repo_context_error = read_optional_input(args.repo_context_packet)
     gitnexus_context_json, gitnexus_context_error = read_optional_input(args.gitnexus_context_json)
     if args.staged_only and not args.base_ref:
@@ -54,6 +57,7 @@ def main(argv: list[str]) -> int:
         repo_context_packet,
         gitnexus_context_json,
         args.staged_only,
+        identity,
     )
     optional_errors = [error for error in (repo_context_error, gitnexus_context_error) if error]
     if optional_errors:
