@@ -423,11 +423,20 @@ def _cmd_id(identity: RepoIdentity, text: str, scratch: str | None) -> tuple[tup
         return ((), (text,))
 
 
+def _protected_live(entry: JsonObject, run: JsonObject) -> bool:
+    """A live measured binding with a real original-tree measurement cannot be retired without coverage."""
+    arms = run.get("arms") or ()
+    if entry.get("measured") is not True or not arms or arms[0].get("outcome") != "passed":
+        return False
+    return entry["id"] in (arms[0].get("metrics") or {}) or (len(arms) == 4 and arms[1].get("outcome") == "passed")
+
+
 def _known_cases(items: list[JsonObject], runs: list[JsonObject], evaluation: JsonObject) -> list[tuple[str, str, JsonObject, bool]]:
     """Every live and retained evaluation binding as `(item_id, case_key, run, is_protected)`."""
     return [
-        *((f["id"], behavior_map.case_key(f["id"], r := runs[f["runIndex"]]), r, behavior_map.has_saving(f)) for f in evaluation.values()),
-        *((c["id"], behavior_map.case_key(c["id"], c["comparison"]), c["comparison"], False) for c in behavior_map.current_cases(items, runs)),
+        *((f["id"], behavior_map.case_key(f["id"], r := runs[f["runIndex"]]), r, bool(f.get("measured"))) for f in evaluation.values()),
+        *((c["id"], behavior_map.case_key(c["id"], c["comparison"]), c["comparison"], _protected_live(c, c["comparison"]))
+          for c in behavior_map.current_cases(items, runs)),
     ]
 
 
@@ -505,6 +514,9 @@ def _retire_keys(items: list[JsonObject], runs: list[JsonObject], evaluation: Js
             kept = {cmd: idx for cmd, idx in case_runs.items() if behavior_map.case_key(target_id, runs[idx]) != key}
             if len(kept) < len(case_runs):
                 removed_run = next(runs[idx] for idx in case_runs.values() if behavior_map.case_key(target_id, runs[idx]) == key)
+                if _protected_live(entry, removed_run):
+                    protected.append(f"{key}: measured workload (runIndex {removed_run['runIndex']}); replace with a covering case using tdd --correct")
+                    continue
                 entry["comparison"] = behavior_map.binding(proof, runs[max(kept.values())], kept) if kept else None
                 if entry["comparison"] is None:
                     entry.pop("comparison", None)
@@ -672,7 +684,7 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
             bound_new = corrected
         new_id, old_id = _cmd_id(identity, corrected, scratch), (_cmd_id(identity, replaced[0], scratch) if replaced else None)
         correct_filter = (set(correct_ids), bound_new)
-        known_all = _known_cases(items, runs, evaluation) if replaced else ()
+        known_all = _known_cases(items, runs, evaluation)
         prot_keys = {key for _, key, _, is_prot in known_all if is_prot}
         plan = []
         for identifier in correct_ids:
@@ -765,10 +777,7 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
         asked += [captured] if (identifier, value) in specs else []
     verified_correct = [key for key, pair in correct_retire.items() if pair in captured_pairs]
     if plain_correct := [key for key in verified_correct if key not in prot_keys]:
-        by_id = {entry["id"]: entry for entry in items}
-        non_measured_correct = [key for key in plain_correct if not (by_id.get(key.rpartition(":")[0]) or {}).get("measured")]
-        if non_measured_correct:
-            gone.extend(_retire_keys(items, runs, evaluation, non_measured_correct)[0])
+        gone.extend(_retire_keys(items, runs, evaluation, plain_correct)[0])
     named = {(probe.get("behaviorId"), probe["command"]) for _, probe in selected if "runIndex" not in probe}
     replayed = {probe["runIndex"]: position for position, (_, probe) in enumerate(selected) if "runIndex" in probe}
     again = set()
@@ -899,7 +908,8 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
         settled_doc = evidence_document(identity, state.get("tddEvidence")) or {}
         settled_eval = behavior_map.evaluation_map(state, settled_doc)
         settled_runs = settled_doc.get("runs", runs)
-        protected_retire.extend(_retire_keys([], settled_runs, settled_eval, [k for k in verified_correct if k in prot_keys])[1])
+        settled_items = settled_doc.get("behaviorMap") or []
+        protected_retire.extend(_retire_keys(settled_items, settled_runs, settled_eval, [k for k in verified_correct if k in prot_keys])[1])
     rows, baseline = [], candidate == original
     bound = {case["comparison"]["runIndex"] for case in cases}
     reported = {run["runIndex"]: (entry, run) for (entry, probe), run in zip(selected, compared) if entry is None or run["runIndex"] in bound}

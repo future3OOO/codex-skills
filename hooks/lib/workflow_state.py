@@ -7,7 +7,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import uuid
@@ -32,7 +31,7 @@ from ._workflow_db import (
     read_evidence,
     read_manifest,
 )
-from .case_runner import archive_savings, evaluate_tree_meter, refresh_proof, scratch_path as scratch_path
+from .case_runner import archive_savings, evaluate_tree_meter, refresh_proof, remove_execution_tree, replay_workload, scratch_path as scratch_path
 from .command_runner import compact_case_command, display_case_command
 from .repo_identity import RepoIdentity
 from .workflow_documents import ADVISOR_SHAPES, CASE, RECORD_SHAPES, validate_advisor_projection, validate_design_declaration, quality_candidates
@@ -371,6 +370,7 @@ def set_phase(
         )
 
 
+@comparison_scope()
 def commit_tdd(identity: RepoIdentity, slug: str, workflow_id: str | None, summary_doc: JsonObject, *, expected_evidence_id=None,
                tree_before=None, selected_only=False, release: JsonObject | None = None) -> tuple[JsonObject, str, JsonObject | None]:
     """Publish comparisons; full calls also judge readiness. `release`: the declines the advisor that bound them released
@@ -404,7 +404,8 @@ def commit_tdd(identity: RepoIdentity, slug: str, workflow_id: str | None, summa
         behavior_map.retain_savings(summary_doc["evaluation"], items, summary_doc["runs"], candidate, lambda reference: (
             (staged[reference].document if reference in staged else transaction.evidence(reference)) or {}).get("values", [None])[0],
             evaluate_tree=lambda run, tree: evaluate_tree_meter(identity, run, tree, summary_doc["runs"]),
-            accepted=release.get("decided", ()) if release else ())
+            accepted=release.get("decided", ()) if release else (),
+            replay_units=lambda run: replay_workload(identity, state, run, summary_doc["runs"]))
         archived = archive_savings(identity, state["workflowId"], summary_doc)
         runs = summary_doc["runs"]
         used = {case["comparison"]["runIndex"] for case in behavior_map.current_cases(items, runs)}
@@ -604,10 +605,20 @@ def commit_retained_checks(identity: RepoIdentity, slug: str, workflow_id: str, 
         return _commit(transaction, state, "retained-checks", evidence=[write])
 
 
-def hold_draft(identity: RepoIdentity, draft: JsonObject, slug: str | None = None, workflow_id: str | None = None) -> None:
+def _draft_findings(state: JsonObject, findings: list[JsonObject]) -> list[JsonObject]:
+    if not (held := state.get("heldFindings")):
+        return findings
+    by_id = {row["id"]: row for row in held}
+    by_id.update((row["id"], row) for row in findings)
+    return list(by_id.values())
+
+
+def hold_draft(identity: RepoIdentity, draft: JsonObject, slug: str | None = None, workflow_id: str | None = None,
+               *, findings: list[JsonObject] | None = None) -> None:
     with mutation(identity) as transaction:
         state = _bound_instance_state(transaction.state, slug, workflow_id, require_id=False) if slug or workflow_id else _require_state(transaction.state)
         state["heldDraft"] = draft
+        state["heldFindings"] = _draft_findings(state, findings or [])
         _commit(transaction, state, "advisor-held-draft")
 
 
@@ -1055,7 +1066,10 @@ def record_advisor_result(
             if state.get("preflightLatestEvidence") and verdict == "approved":
                 raise WorkflowError("preflight is already recorded; draft consultations are closed")
             current = state.get("advisorPreflight")
+            if intake is not None:
+                intake["findings"] = _draft_findings(state, intake["findings"])
             state.pop("heldDraft", None)
+            state.pop("heldFindings", None)
             recorded_reason = None
             if verdict == "unavailable":
                 recorded_reason = str(reason or "").strip() or None
@@ -1523,7 +1537,7 @@ def _discard_execution_tree(identity: RepoIdentity, workflow_id: str) -> None:
     if cache.exists():
         with contextlib.nullcontext() if owned else _flock(cache.with_suffix(".lock")):
             if cache.exists():
-                shutil.rmtree(cache)
+                remove_execution_tree(cache)
 
 
 def _reset_reviews(state: JsonObject) -> None:

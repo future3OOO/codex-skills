@@ -402,13 +402,18 @@ def record_advisor(identity: RepoIdentity, *, slug: str | None, workflow_id: str
             if raw_cases and len(ok_cases) == len(raw_cases):
                 entry["cases"] = ok_cases
         preflight_runs: list[dict[str, object]] = []
+        if draft is not None and verdict == "approved":
+            missing = [entry["id"] for entry in candidate_items if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+                       and entry.get("measured") and "remaining" not in entry]
+            if missing:
+                errors.append("approve an inclusive remaining-work ceiling for " + ", ".join(missing))
         if verdict == "approved" and draft is not None and not errors:
             q_errors, preflight_runs = tdd.qualify_cases(identity, state, draft["behaviorMap"], submitted_draft["behaviorMap"], scratch=scratch)
             errors.extend(q_errors)
         if errors:
             held_msg = ""
             if draft is not None:
-                ws.hold_draft(identity, draft, slug, workflow_id)
+                ws.hold_draft(identity, draft, slug, workflow_id, findings=intake["findings"] if intake else [])
                 held_msg = "; this draft is held: its advisor answers with only what it corrects"
             raise ValueError("; ".join(errors) + held_msg)
         if preflight_runs and intake is not None:

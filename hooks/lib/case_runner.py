@@ -474,6 +474,30 @@ def _advance_timestamp(path: Path, previous: int) -> None:
         os.utime(path, ns=(current.st_atime_ns, max(current.st_mtime_ns, previous) + 1_000_000_000))
 
 
+def remove_execution_tree(path: Path) -> None:
+    """Remove an owned tree. A probe may have made any of its directories inaccessible."""
+    def grant_directory(name: Path | str, parent: int | None = None) -> None:
+        # O_PATH can pin a mode-000 directory. chmod through the pinned descriptor
+        # cannot follow a substituted symlink, or change a hard-linked file.
+        fd = os.open(name, os.O_DIRECTORY | os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            pinned = f"/proc/self/fd/{fd}"
+            if os.fstat(fd).st_mode & 0o700 != 0o700:
+                os.chmod(pinned, 0o700)
+            with os.scandir(pinned) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        grant_directory(entry.name, fd)
+        finally:
+            os.close(fd)
+
+    try:
+        shutil.rmtree(path)
+    except PermissionError:
+        grant_directory(path)
+        shutil.rmtree(path)
+
+
 def _write_entry(root: Path, name: str, mode: str, data: bytes, previous: int = 0) -> None:
     path = root / name
     before = _stamp(path)
@@ -485,7 +509,7 @@ def _write_entry(root: Path, name: str, mode: str, data: bytes, previous: int = 
                 parent.unlink()
             parent.mkdir(exist_ok=True)
     if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path)
+        remove_execution_tree(path)
     elif path.is_symlink():
         path.unlink()
     if mode == "120000":
@@ -515,7 +539,7 @@ def _prepared_tree(identity: RepoIdentity, scope, source: str, probe: str, files
         old_index = (root / ".git/index").read_bytes() if kept else None
         subprocess.run(["git", "clone", "--shared", "--quiet", "--no-checkout", identity.root, str(clone)], check=True, capture_output=True)
         if kept:
-            shutil.rmtree(root / ".git")
+            remove_execution_tree(root / ".git")
             shutil.move(clone / ".git", root / ".git")
             (root / ".git/index").write_bytes(old_index)
         alternates = root / ".git/objects/info/alternates"
@@ -1025,35 +1049,91 @@ def archive_savings(identity: RepoIdentity, workflow_id: str, document: JsonObje
     return list({write.evidence_id: write for write in stored.values()}.values())
 
 
-def evaluate_tree_meter(identity: RepoIdentity, run: JsonObject, tree: str, runs: list[JsonObject]) -> JsonObject | None:
+def evaluate_tree_meter(identity: RepoIdentity, run: JsonObject, tree: str, runs: list[JsonObject],
+                        *, observer: Path | None = None) -> JsonObject | None:
     """Run `run`'s meter against an earlier `tree`; return the completed comparison run (with counts/differs/arms) or None if incomplete/unavailable."""
     try:
         if _git(identity, "cat-file", "-t", tree).strip() != b"tree":
             return None
         probe = {key: run[key] for key in ("command", "support", "timeout", "behaviorId", "probeFiles", "probeTree", "captureKey", "measuring") if key in run}
+        if observer is not None:
+            words, command, _, _ = parse_case_command(identity, probe["command"])
+            prefix = words[:len(words) - len(command)]
+            probe["command"] = shlex.join([*prefix, str(observer), *command])
         checked = _compare(identity, str(run["originalTree"]), tree, {**probe, "candidateTree": tree}, list(runs), passing_original=True)
     except (WorkflowError, RuntimeError, OSError, ValueError):
         return None
     return None if any(arm["outcome"] == "incomplete" for arm in checked["arms"]) else checked
 
 
-def _bound(identity: RepoIdentity, probe: JsonObject, workflow_id: str) -> dict[str, str]:
+@comparison_scope()
+def replay_workload(identity: RepoIdentity, state: JsonObject, run: JsonObject, runs: list[JsonObject]) -> tuple | None:
+    """Observe an existing raw comparison under the pass's independent workload observer."""
+    scope = _EXECUTION.get()
+    def freeze():
+        source = Path(scratch_path(identity, state)) / "workload-observer"
+        if not source.is_file() or not os.access(source, os.X_OK):
+            return None
+        try:
+            data = source.read_bytes()
+        except OSError:
+            return None
+        write = evidence_write(state["workflowId"], "measuring-input", {"octets": data.decode("latin1")})
+        scope.setdefault("resultEvidence", {})[write.evidence_id] = write
+        frozen = scope["root"] / write.evidence_id
+        frozen.write_bytes(data)
+        frozen.chmod(0o500)
+        return frozen
+    observer = _sample_input(("workload-observer", identity.key, state["workflowId"]), freeze)
+    if observer is None:
+        return None
+    archived = _bound(identity, run, state["workflowId"])
+    if any(_input_identity(identity, run["execution"], arm, recorded=True, archived=archived) != arm.get("inputs")
+           for arm in run["arms"]):
+        return None
+    checked = evaluate_tree_meter(identity, run, run["candidateTree"], runs, observer=observer)
+    if not checked or len(checked["arms"]) != len(run["arms"]):
+        return None
+    reports, refs = [], []
+    for raw, replay in zip(run["arms"], checked["arms"]):
+        if replay.get("protocolError") or raw["outcome"] != "passed" or replay["outcome"] != "passed" or raw.get("metrics") != replay.get("metrics"):
+            return None
+        ref = replay.get("resultRef")
+        if not ref:
+            return None
+        staged = scope.get("resultEvidence", {}).get(ref)
+        doc = staged.document if staged else (read_evidence(identity, ref) or {}).get("document", {})
+        report = doc.get("values", [None])[0]
+        if not isinstance(report, dict) or not isinstance(report.get("units"), dict):
+            return None
+        raw_ref = evidence_write(state["workflowId"], "case-result", {"values": [report["result"]]}).evidence_id if "result" in report else None
+        if raw_ref != raw.get("resultRef"):
+            return None
+        reports.append(report["units"])
+        refs.append(ref)
+    run["workloadReplay"] = {"observer": observer.name, "results": refs}
+    return observer.name, reports
+
+
+def _bound(identity: RepoIdentity, probe: JsonObject, workflow_id: str, *, mount: bool = False) -> dict[str, str]:
     """Archived digests and mounted bytes belong to the pass that earned them."""
-    cache = (_EXECUTION.get() or {}).get("cache_root")
+    scope = _EXECUTION.get()
+    cache = scope.get("cache_root") if scope else None
+    mount_root = cache or (scope["root"] if mount and scope else None)
     def materialize(ref):
         root = cache or _sample_input(("archive-root", identity.key, workflow_id), lambda: repo_state_dir(identity) / "execution-trees" / workflow_id)
         memo = root / "digests" / ref
         with suppress(FileNotFoundError):
             digest = memo.read_text()
-            if not cache or (cache / "measuring" / digest).is_file():
+            if not mount_root or (mount_root / "measuring" / digest).is_file():
                 return digest
         raw = read_evidence(identity, ref)["document"]["octets"].encode("latin1")
         digest = hashlib.sha256(raw).hexdigest()
-        if cache and not (file := secure_dir(cache / "measuring") / digest).is_file():
+        if mount_root and not (file := secure_dir(mount_root / "measuring") / digest).is_file():
             file.write_bytes(raw)
         atomic_write_bytes(memo, digest.encode())
         return digest
-    return {path: _sample_input(("bound", ref, cache), partial(materialize, ref)) for path, ref in probe.get("measuring", {}).items()}
+    return {path: _sample_input(("bound", ref, mount_root), partial(materialize, ref)) for path, ref in probe.get("measuring", {}).items()}
 
 
 @comparison_scope()
@@ -1196,7 +1276,7 @@ def _compare_many(identity: RepoIdentity, original: str, candidate: str, probes:
                 _require_overlay(_executable(identity, "bwrap", environment))
                 execute = partial(_after, previous, identity, source, (state, frozen), command, timeout, environment, scope["cancel"],
                                   first=source not in scope["first"], scope=scope)
-                if binds := tuple((str(scope["cache_root"] / "measuring" / digest), path) for path, digest in archived.items()):
+                if binds := tuple((str((scope.get("cache_root") or scope["root"]) / "measuring" / digest), path) for path, digest in archived.items()):
                     execute = lambda memory, objects, run=execute, binds=binds: run(memory, (*objects, *binds))
                 pending[pending_key] = scope["pool"].submit(execute, scope["memory"], tuple(scope["objects"].items()))
                 alone[pending_key] = execute, id(probe)
@@ -1223,7 +1303,7 @@ def _compare_many(identity: RepoIdentity, original: str, candidate: str, probes:
         cache.setdefault(arm["contextKey"], {}).setdefault(arm["key"], arm)
     jobs = []
     def selections(first, last, probe, prepared):
-        probe["bound"] = _bound(identity, probe, workflows[identity.key])
+        probe["bound"] = _bound(identity, probe, workflows[identity.key], mount=True)
         return [schedule(source, probe, prepared, command) for source, command in _arm_commands(*prepared[:2], first, last)]
     for probe, tree, prepared in plans:
         jobs.append((probe, tree, prepared[1], selections(original, candidate, probe, prepared), original, candidate))

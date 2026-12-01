@@ -1,6 +1,7 @@
 """Probe obligations, one readiness judgement and one compact comparison view shared by workflow consumers."""
 from __future__ import annotations
 
+from collections import Counter
 import copy
 import json
 import re
@@ -406,7 +407,7 @@ def retain_evaluation(items: list[JsonObject], required: list[JsonObject], retai
 
 
 def retain_savings(
-    retained: JsonObject, items: list[JsonObject], runs: list[JsonObject], candidate: str, result, evaluate_tree=None, accepted=(),
+    retained: JsonObject, items: list[JsonObject], runs: list[JsonObject], candidate: str, result, evaluate_tree=None, accepted=(), replay_units=None,
 ) -> None:
     """Single mechanical settlement seam: ceilinged items enforce `<= remaining`; open-ended items protect earned best."""
     live_by_id = {entry["id"]: entry for entry in items}
@@ -432,17 +433,29 @@ def retain_savings(
         original, cand = run["counts"][entry["id"]]
         entry["saving"] = dict(original=original, best=cand if best is None else best, tree=tree or candidate,
                                originalRef=run["arms"][0].get("resultRef"))
-    def holds_refs(newer_ref, older_ref) -> bool:
-        if older_ref is None or newer_ref == older_ref:
-            return True
-        wider, narrower = (None, None) if newer_ref is None else (once(("ref", ref), lambda ref=ref: result(ref)) for ref in (newer_ref, older_ref))
-        return narrower.items() <= wider.items() if isinstance(wider, dict) and isinstance(narrower, dict) else wider is not None and wider == narrower
-    def covers(older_run: JsonObject, new_run: JsonObject, oid: str, old_orig, old_ref, older_failed: bool) -> bool:
+    def contains(wider, narrower) -> bool:
+        if type(wider) is not type(narrower):
+            return False
+        if isinstance(narrower, dict):
+            return all(key in wider and contains(wider[key], value) for key, value in narrower.items())
+        if isinstance(narrower, list):
+            # JSON members can be arrays or objects. Count repeated observations separately.
+            return Counter(json.dumps(v, sort_keys=True) for v in narrower) <= Counter(json.dumps(v, sort_keys=True) for v in wider)
+        return wider == narrower
+
+    def covers(older_run: JsonObject, new_run: JsonObject, oid: str, old_ref) -> bool:
+        if older_run["originalTree"] != new_run["originalTree"]:
+            return False
         sizes = growth_spec(older_run.get("execution", {}))
         if sizes and sizes[:2] != (growth_spec(new_run.get("execution", {})) or ())[:2]:
             return False
-        if not holds_refs(new_run["arms"][0].get("resultRef"), old_ref):
-            return False
+        after_ref = new_run["arms"][0].get("resultRef")
+        if old_ref is not None and old_ref != after_ref:
+            if after_ref is None:
+                return False
+            newer, older = (once(("ref", ref), lambda ref=ref: result(ref)) for ref in (after_ref, old_ref))
+            if older is None or not contains(newer, older):
+                return False
         if not older_run.get("valid") and older_run["candidateTree"] == new_run["candidateTree"]:
             # A reporting correction may complete a one-sided metrics object, not change
             # any observation on either arm. There was no qualified pair to supersede.
@@ -453,13 +466,40 @@ def retain_savings(
                 return True
         if (key := older_run["arms"][0].get("key")) and key == new_run["arms"][0].get("key"):
             return True
-        if not old_ref:
+        # Older drivers explicitly returned this witness in their functional result.
+        # New raw probes keep their result opaque. A separate replay supplies scope.
+        original = once(("ref", old_ref), lambda: result(old_ref)) if old_ref else None
+        units = original.get("measuredInputs") if isinstance(original, dict) else None
+        if isinstance(units, dict) and isinstance(units.get(oid), list) and units[oid]:
+            return True
+        if replay_units is None:
             return False
-        # holds_refs checked the original result. Only explicitly witnessed metered inputs
-        # (from the frozen driver), not other result fields, establish measurement scope.
-        original = once(("ref", old_ref), lambda: result(old_ref))
-        witness = original.get("measuredInputs") if isinstance(original, dict) else None
-        return isinstance(witness, dict) and isinstance(witness.get(oid), list) and bool(witness[oid])
+        def observed(run, tree):
+            if tree != run["candidateTree"]:
+                if evaluate_tree is None:
+                    return None
+                run = once(("scope-tree", run["candidateKey"], tree), lambda: evaluate_tree(run, tree))
+                if not passed_run(run):
+                    return None
+            key = tuple(arm.get("key") for arm in run["arms"])
+            if not all(key):
+                return None
+            return once(("scope", key), lambda: replay_units(run))
+
+        # Compare both meters on common trees. A stale binding may have last
+        # run on a different candidate, whose conditional workload can differ.
+        for tree in dict.fromkeys((older_run["candidateTree"], new_run["candidateTree"])):
+            before = observed(older_run, tree)
+            if before is None:
+                return False
+            after = observed(new_run, tree)
+            if after is None or before[0] != after[0] or len(before[1]) != len(after[1]):
+                return False
+            if not all(isinstance(left.get(oid), list) and left[oid] and contains(right.get(oid), left[oid])
+                       for left, right in zip(before[1], after[1])):
+                return False
+        return True
+
     def settle_entry(name: str, older: JsonObject, replacement: JsonObject, *, saving_best=None, saving_tree=None) -> None:
         oid, drop_cmd = older["id"], runs[older["runIndex"]]["command"]
         if (lp := (live_by_id.get(oid) or {}).get("comparison")) and drop_cmd != replacement["command"] and {drop_cmd, replacement["command"]} <= set(cr := lp.get("caseRuns", {})):
@@ -495,7 +535,8 @@ def retain_savings(
         if valid_measured_run(entry, run):
             by_item.setdefault(entry["id"], []).append(run)
     for oid, group in by_item.items():
-        by_item[oid] = [{r["runIndex"]: r for r in group}[i] for i in sorted({r["runIndex"] for r in group}, reverse=True)]
+        indexed = {run["runIndex"]: run for run in group}
+        by_item[oid] = [indexed[i] for i in sorted(indexed, reverse=True)]
     if functional_ok and evaluate_tree is not None and non_measured:
         passed_on_tree = {(r["command"], r["candidateTree"]) for r in runs if passed_run(r)}
         for older in retained.values():
@@ -525,19 +566,17 @@ def retain_savings(
             continue
         if "remaining" in older:
             rem, older_own = older["remaining"], older_run.get("counts", {}).get(oid)
-            older_failed = not passed_run(older_run) or older_own is None or older_own[1] > rem
-            if not (older_failed and older_own is None) and (hit := next((r for r in candidates if r["counts"][oid][1] <= rem and _own_count(oid, r, rem)
-                    and covers(older_run, r, oid, older_own[0] if older_own else None, older_run["arms"][0].get("resultRef"), older_failed)), None)):
+            if older_own is not None and (hit := next((r for r in candidates if r["counts"][oid][1] <= rem and _own_count(oid, r, rem)
+                    and covers(older_run, r, oid, older_run["arms"][0].get("resultRef"))), None)):
                 settle_entry(name, older, hit)
             continue
         if not has_saving(older):
             continue
-        earned, older_own = older["saving"], older_run.get("counts", {}).get(oid)
-        older_failed = older_run["candidateTree"] == candidate and (not passed_run(older_run) or older_own is None or older_own[1] > earned["best"])
+        earned = older["saving"]
         for new_run in candidates:
             if new_run["command"] == older_run["command"] and _comparable(earned, new_run, oid):
                 continue
-            covered = covers(older_run, new_run, oid, earned["original"], earned.get("originalRef"), older_failed)
+            covered = covers(older_run, new_run, oid, earned.get("originalRef"))
             target = next((e for e in retained.values() if e["id"] == oid and e["runIndex"] == new_run["runIndex"]), None)
             if not covered and (new_run["runIndex"] != (live_by_id[oid].get("comparison") or {}).get("runIndex") or not target):
                 continue
@@ -548,20 +587,25 @@ def retain_savings(
             if evaluate_tree is not None and (checked := once(("meter", earned["tree"], new_run["runIndex"]), lambda new_run=new_run, tree=earned["tree"]: evaluate_tree(new_run, tree))) is not None:
                 if passed_run(checked) and (prev_own := (checked.get("counts") or {}).get(oid)) is not None:
                     previous = prev_own[1]
-                    if covered:
-                        settle_entry(name, older, new_run, **(dict(saving_best=previous, saving_tree=earned["tree"]) if new_run["counts"][oid][1] > previous else {}))
-                    elif previous < min(new_run["counts"][oid][1], (target.get("saving") or {}).get("best", float("inf"))):
+                    rises = new_run["counts"][oid][1] > previous
+                    old_count = older_run.get("counts", {}).get(oid)
+                    missed_rise = (older_run["candidateTree"] == candidate and _comparable(earned, older_run, oid)
+                                   and old_count[1] > earned["best"] and not rises)
+                    if covered and not missed_rise:
+                        settle_entry(name, older, new_run, **(dict(saving_best=previous, saving_tree=earned["tree"]) if rises else {}))
+                    elif target and previous < min(new_run["counts"][oid][1], (target.get("saving") or {}).get("best", float("inf"))):
                         # A measured improvement on the earlier tree belongs to the new
                         # case. It doesn't buy retirement of a workload it can't witness.
                         earn(target, new_run, best=previous, tree=earned["tree"])
                 break
+    if not functional_ok:
+        return
     for entry in items:
         oid, rem, proof = entry["id"], entry.get("remaining"), entry.get("comparison") or {}
         if entry.get("measured") is True and rem is not None and len(case_runs := proof.get("caseRuns") or {}) > 1 and (
                 best_run := next((r for r in by_item.get(oid, ()) if r["command"] in case_runs and r["counts"][oid][1] <= rem), None)):
             kept = {cmd: ridx for cmd, ridx in case_runs.items() if cmd == best_run["command"] or (
-                oid not in accepted and not covers(runs[ridx], best_run, oid, (runs[ridx].get("counts", {}).get(oid) or [None])[0], runs[ridx]["arms"][0].get("resultRef"),
-                                                   not passed_run(runs[ridx]) or (runs[ridx].get("counts", {}).get(oid) or [0, rem + 1])[1] > rem))}
+                oid not in accepted and not covers(runs[ridx], best_run, oid, runs[ridx]["arms"][0].get("resultRef")))}
             if len(kept) < len(case_runs):
                 entry["comparison"] = binding(proof, runs[kept[best_run["command"]]], kept)
 
