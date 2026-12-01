@@ -9,11 +9,17 @@ This skill owns the seven quality principles below. `production-code` extends
 them with execution procedure; it does not redefine them.
 
 Judge code the change edits or its requested operation runs through. Cite the
-diff, contract and concrete proof. `AGENTS.md` owns the hard invariants.
+diff, contract and concrete proof. The Hard Production Invariants govern proof, risk and root-cause rules.
 
 For a first design, run the original production operation under its profiler on a representative input, once: in a governed pass the preflight advisor does it and binds that measurement as each cost's case, which the lead implements against and reuses. For Python, use `cProfile` on the call and read the busiest internal functions in `pstats`. Follow the expensive operation to every caller that repeats it on this workload. Record the work at those sites and the count that must remain after the first implementation. For a reusable index, measure construction once and lookups at the observed reuse frequency.
 
 Derive the information and work each result actually needs, find where existing owners already provide it, and do work that depends only on stored data once where the data is stored rather than on each read. Attribute the dominant work to its term—removing a smaller or unrelated term never excuses leaving the dominant cost. Measure real internal work inside existing machinery and collaborators, never wrapper pass-counts. Name the smallest owning edit that removes each material avoidable term before dismissing it, and keep a material cost only with a measurement showing removing it costs more; patch size, "broader rewrite", a stored field, a schema version, or an earlier design choice are not cost evidence.
+
+Apply three measurement and review rules uniformly across languages and tasks:
+
+- **Frozen, invariant measurement:** Freeze the workload when the cost probe is first built (never walk an unfrozen checkout whose files change during implementation) and measure real work at invariant operation boundaries (never counters keyed to an original statement spelling, source line, or removed helper). Keep measurement scripts read-only (in-memory or `TMPDIR` only).
+- **Ceilings match the cheapest justified design:** For an existing implementation, start persistent storage or resource-footprint ceilings at most at the measured original footprint on the same workload and aim smaller (lower whenever bloat can be eliminated); any increase above original requires an evidenced appeal after simplifying rather than upfront growth discretion. Bind only repeatable requirement ceilings; emit open-ended or noisy total-work profiler readings as unmapped diagnostics unless the task specifically requires enforcing them.
+- **Candidate residual-work check:** Green pre-named counters never excuse uneliminated duplicate work on the candidate (such as repeating work an earlier pass, cache, or lookup structure already performed); verify residual hot-path work against the candidate's implementation and total-work diagnostics.
 
 ## Seven principles
 

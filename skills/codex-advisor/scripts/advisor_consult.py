@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sole production advisor consult module: in-process checkpoint, provider dispatch, recording, and round-2 chaining."""
+"""Sole production advisor consult module: in-process checkpoint, provider dispatch, and single-round recording."""
 from __future__ import annotations
 
 import argparse
@@ -206,32 +206,22 @@ def estate_main(argv: list[str] | None = None) -> int:
         return 0
     argv_cmd, environment = launch_spec(provider, arguments)
     os.execvpe(argv_cmd[0], argv_cmd, environment)
-_PREFLIGHT_R1 = (
+_PREFLIGHT = (
     "Checkpoint Interface: preflight-advice\n"
     "Verify deletion-scope and reuse claims against original deciding source. "
     "Bind preservation items to exact original results—even apparent defects (report as findings, never alter); approved drafts never authorize changing kept behavior. "
     "Use scratch probes only for deciding assumptions; never write competing production code.\n"
-    "Profile construction and repeated reads on real caller workloads first. "
+    "Profile construction and repeated reads on a frozen, read-only caller workload first. "
     "Trace every material cost across callers and sibling loops, name the cheapest justified design, and bind one shared single-tree scratch command per cost family: "
-    "print WORKFLOW_RESULT=<JSON of request-kept results only—deterministic across trees, no timings/paths/changed outputs> "
-    "and WORKFLOW_METRICS=<flat JSON counts keyed by UPPERCASE item id>. "
-    "Run on original for baselines: measured=true marks a WORKFLOW_METRICS-tracked item whose original baseline is measured and whose remaining is the target ceiling the lead builds against (not an achieved candidate count). "
-    "Bound enforced costs (storage/replacement work included) as mapped items with inclusive ceilings (0 for avoidable scans; positive ceilings cite and measure necessary remaining work); unmapped keys are diagnostics only. "
-    "Reuse valid cases and cite commands in findings. "
-    "Approve only with no material gaps; return checkpoint JSON only."
-)
-_PREFLIGHT_R2 = (
-    "Checkpoint Interface: preflight-advice\n"
-    "You own every remaining draft edit, so this round has no changes-required verdict: return verdict=approved to finalize the preflight spec/ceilings in draft for the lead to implement against (changed authoritativeContract, changed items by id with changed fields only or null to drop optional fields, new items, removed ids)—approving the spec does not claim candidate proof is complete. "
-    "Reconcile all material findings, binding each cost item's cases to the exact command run (no new probes) with remaining set to its justified final ceiling across all traced sites. "
-    "Ground expectations in the request, executed original behavior, or existing owning code/engine (establishing requested effects, not round-trips). "
-    "State cost model, chosen design, and deciding evidence in findings."
+    "print WORKFLOW_RESULT=<JSON of request-kept results only—deterministic across trees> and WORKFLOW_METRICS=<flat JSON counts keyed by UPPERCASE item id>. "
+    "Run on original for baselines: measured=true marks a WORKFLOW_METRICS-tracked item whose remaining is the inclusive target ceiling the lead builds against (0 for avoidable scans; positive ceilings cite necessary remaining work); unmapped keys are diagnostics only. "
+    "Apply all edits directly in draft (changed authoritativeContract, changed items by id with changed fields only or null to drop optional fields, new items, removed ids), state cost model and deciding evidence in findings, and return verdict=approved in checkpoint JSON only."
 )
 _PREFLIGHT_DECLINE = (
     "Checkpoint Interface: preflight-advice, the lead's declines\n"
     "The behavior map lists declined measured items with output and reason. "
-    "Release an item in draft.removed only when its measurement proves keeping that cost is cheaper in real use than removing it; otherwise keep it. "
-    "List revised ceilings in draft.items (id, remaining) and accepted readings in draft.accepted. "
+    "Release an item in draft.removed only when its measurement proves keeping that cost is cheaper in real use than removing it, or revise its requirement/ceiling in draft.items (id, remaining); otherwise keep it. "
+    "TDD judges candidate compliance against the revised requirement. "
     "Return approved with reasons in findings."
 )
 _FINAL_BASE = (
@@ -469,8 +459,6 @@ def main(argv: list[str] | None = None) -> int:
             if phase == "final-review":
                 reconsult = False
             else:
-                if st and st.get("heldDraft"):  # a held draft resumes the round that held it
-                    reconsult = bool(st.get("preflightRounds"))
                 if not args.design_file and not design_absent and not reconsult:
                     design_absent = "single-PR pass; no separate governing design"
             if args.fresh:
@@ -528,21 +516,17 @@ def main(argv: list[str] | None = None) -> int:
                 submitted_draft = st["heldDraft"]
 
             with _flock(sessions_dir / f"{identity.key}-{norm_slug}.lock"):
-                def load_cp(is_reconsult: bool, rnum: int) -> dict:
-                    try:
-                        with comparison_scope():
-                            cp = prepare_checkpoint(identity, phase, reconsult=is_reconsult,
-                                                    channel_dir=str(tdir / f"channels-{rnum}"), preflight_draft=submitted_draft)
-                    except (WorkflowError, LedgerError, ValueError) as exc:
-                        msg = str(exc)
-                        raise _ConsultError(f"{phase} requires an active workflow; begin the pass before consulting" if "no active workflow" in msg else msg) from exc
-                    if cp.get("slug") != producer_slug:
-                        raise _ConsultError(f"--slug {producer_slug} does not match the active workflow {cp.get('slug')}")
-                    if not cp.get("ready"):
-                        raise _ConsultError(f"{phase} is not reached: the pass is at {cp.get('nextAction')}; open: {','.join(cp.get('missing', ()))}")
-                    return cp
-
-                cp = load_cp(reconsult, 1)
+                try:
+                    with comparison_scope():
+                        cp = prepare_checkpoint(identity, phase, reconsult=reconsult,
+                                                channel_dir=str(tdir / "channels"), preflight_draft=submitted_draft)
+                except (WorkflowError, LedgerError, ValueError) as exc:
+                    msg = str(exc)
+                    raise _ConsultError(f"{phase} requires an active workflow; begin the pass before consulting" if "no active workflow" in msg else msg) from exc
+                if cp.get("slug") != producer_slug:
+                    raise _ConsultError(f"--slug {producer_slug} does not match the active workflow {cp.get('slug')}")
+                if not cp.get("ready"):
+                    raise _ConsultError(f"{phase} is not reached: the pass is at {cp.get('nextAction')}; open: {','.join(cp.get('missing', ()))}")
                 active_wid = str(cp["workflowId"])
                 scratch_dir = str(secure_dir(Path(cp["scratchPath"]))) if cp.get("scratchPath") else str(tdir)
                 sid_file = sessions_dir / f"{identity.key}-{norm_slug}-{phase}-{active_wid}.{provider}.sid"
@@ -574,9 +558,9 @@ def main(argv: list[str] | None = None) -> int:
 
                 out_file = tdir / "provider-output"
                 stage = "final" if phase == "final-review" else "preflight"
-                def build_prompt(cur_cp: dict, cur_mode: str, cur_reconsult: bool) -> tuple[str, dict[str, str]]:
+                def build_prompt(cur_cp: dict, cur_mode: str) -> tuple[str, dict[str, str]]:
                     if phase == "preflight-advice":
-                        hdr = _PREFLIGHT_DECLINE if submitted_draft is None else (_PREFLIGHT_R2 if cur_reconsult else _PREFLIGHT_R1)
+                        hdr = _PREFLIGHT_DECLINE if submitted_draft is None else _PREFLIGHT
                     else:
                         call = _final_recording_call(provider, repo_root, producer_slug, active_wid)
                         hdr = f"{_FINAL_BASE}\n{call}\n\n=== This consult: " + (
@@ -598,8 +582,8 @@ def main(argv: list[str] | None = None) -> int:
                     text, held_map = _held_sections("".join(parts), held_file, cur_mode, log)
                     return check_and_log(text, cur_mode, runner), held_map
 
-                def turn(cur_cp: dict, cur_mode: str, cur_reconsult: bool) -> dict:
-                    prompt_text, held_map = build_prompt(cur_cp, cur_mode, cur_reconsult)
+                def turn(cur_cp: dict, cur_mode: str) -> dict:
+                    prompt_text, held_map = build_prompt(cur_cp, cur_mode)
                     runner.ask(prompt_text, out_file)
                     atomic_write_bytes(held_file, json.dumps(held_map).encode("utf-8"))
                     def commit_answer() -> dict:
@@ -618,19 +602,8 @@ def main(argv: list[str] | None = None) -> int:
                             runner.ask(f"The workflow could not use your answer:\nerror: {exc}\nReturn the corrected answer in the same response form.\n", out_file)
                     raise AssertionError("unreachable")
 
-                cur_cp, cur_reconsult = cp, reconsult
-                receipt = turn(cur_cp, "create" if creating else "resume", cur_reconsult)
-                # Auto-chain preflight round 2 in-process on changes-required, reusing lock, identity, and SID.
-                if stage == "preflight" and not cur_reconsult and submitted_draft is not None and (evidence_document(identity, receipt.get("intake")) or {}).get("verdict") == "changes-required":
-                    try:
-                        cur_reconsult, cur_cp = True, load_cp(True, 2)
-                        receipt = turn(cur_cp, "resume", True)
-                    except (_ConsultError, WorkflowError, LedgerError, RepoIdentityError, ValueError, OSError):
-                        # Round 1 is already committed; emit its findings digest so the lead is not blinded if round 2 fails.
-                        sys.stdout.write(_digest(identity, stage, receipt, scratch_dir, False))
-                        sys.stdout.flush()
-                        raise
-                record_draft = bool(cur_reconsult and submitted_draft is not None)
+                receipt = turn(cp, "create" if creating else "resume")
+                record_draft = bool(stage == "preflight" and submitted_draft is not None)
                 sys.stdout.write(_digest(identity, stage, receipt, scratch_dir, record_draft))
                 sys.stdout.flush()
                 exit_code = 0

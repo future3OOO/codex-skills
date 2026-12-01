@@ -84,7 +84,7 @@ def advisor_envelope(
         raise ValueError(f"cannot read advisor envelope JSON: {exc}") from exc
     # a reviewer's verdict file carries no verdict, its command does; the recorder binds workflow, tree and evidence, an echoed id is ignored
     stage_spec = {
-        "preflight": ({"schemaVersion", "findings", "verdict"}, {"draft"}, {"approved", "changes-required"}),
+        "preflight": ({"schemaVersion", "findings", "verdict"}, {"draft"}, {"approved"}),
         "final": ({"schemaVersion", "findings", "verdict"}, {"workflowId", "candidateTree", "tddEvidence"}, FINAL_ENVELOPE_VERDICTS),
         "review": ({"schemaVersion", "findings"}, {"causes", "repair"}, {None}),
     }
@@ -131,8 +131,6 @@ def advisor_envelope(
                 if key in item:
                     finding[key] = item[key]
         typed.append(finding)
-    if verdict in {"approved", "changes-required"} and ((verdict == "approved") == any(item["material"] for item in typed)):
-        raise ValueError("advisor envelope verdict is incompatible with finding materiality")
     causes, repair = value.get("causes", []), value.get("repair") or None  # a blank repair names none
     if not isinstance(causes, list) or not all(isinstance(cause, dict) and _text(cause.get("id")) and _text(cause.get("test"))
                                                and isinstance(cause.get("findings"), list) and all(_text(name) for name in cause["findings"])
@@ -167,7 +165,7 @@ ITEM_SHAPE = ('{"id":"BM_X","measured":true,"remaining":0,"kind":"conformance|co
               '"interpretations":["reading a","reading b"],"interpretation":"...","authority":"..."}')
 CASE = "A case is one command the workflow runs on both trees, printing WORKFLOW_RESULT=<JSON> and, for a cost, WORKFLOW_METRICS=<JSON counts by item id>."
 ADVISOR_SHAPES = {
-    "preflight": '{"schemaVersion":1,"findings":[{"id":"SPEC-1","claim":"...","material":true}],"verdict":"approved|changes-required"}',
+    "preflight": '{"schemaVersion":1,"findings":[{"id":"SPEC-1","claim":"..."}],"verdict":"approved","draft":{"authoritativeContract":"text","items":[' + ITEM_SHAPE + '],"removed":["BM_Y"]}}',
     "final": ('{"schemaVersion":1,"verdict":"commit-ready|fix-before-commit|context-mismatch","findings":[{"id":"F1","claim":"...",'
               '"decision":"only when it blocks with no cause to record: the evidence and exactly what settles it"}]}'),
     # the reviewer's verdict file: its command carries the verdict

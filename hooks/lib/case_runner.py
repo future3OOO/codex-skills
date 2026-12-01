@@ -1011,21 +1011,22 @@ def _memory_available() -> int:
 
 
 def archive_savings(identity: RepoIdentity, workflow_id: str, document: JsonObject) -> list:
-    """Bind each newly earned saving to external files its run read, stored once by content."""
+    """Bind each retained measured evaluation run to external files its run read, stored once by content."""
     stored = {}
     for entry in document["evaluation"].values():
-        if not behavior_map.has_saving(entry) or "measuring" in (run := document["runs"][entry["runIndex"]]):
+        if entry.get("measured") is not True or "measuring" in (run := document["runs"][entry["runIndex"]]) or entry["id"] not in run.get("counts", {}):
             continue
         reads = {name for arm in run["arms"] for name in arm.get("reads", ()) if not name.startswith(identity.root + os.sep) and os.path.isfile(name)}
+        if not reads:
+            continue
         for path in reads - stored.keys():
             stored[path] = evidence_write(workflow_id, "measuring-input", {"octets": Path(path).read_bytes().decode("latin1")})
-        entry["runIndex"] = len(document["runs"])
-        document["runs"].append({**run, "runIndex": entry["runIndex"], "measuring": {path: stored[path].evidence_id for path in reads}})
+        run["measuring"] = {path: stored[path].evidence_id for path in reads}
     return list({write.evidence_id: write for write in stored.values()}.values())
 
 
-def tree_passes_meter(identity: RepoIdentity, run: JsonObject, tree: str, runs: list[JsonObject]) -> bool | None:
-    """Run `run`'s meter against an earlier earning `tree`; False proves that tree fails the updated meter, None cannot verify."""
+def evaluate_tree_meter(identity: RepoIdentity, run: JsonObject, tree: str, runs: list[JsonObject]) -> JsonObject | None:
+    """Run `run`'s meter against an earlier `tree`; return the completed comparison run (with counts/differs/arms) or None if incomplete/unavailable."""
     try:
         if _git(identity, "cat-file", "-t", tree).strip() != b"tree":
             return None
@@ -1033,8 +1034,7 @@ def tree_passes_meter(identity: RepoIdentity, run: JsonObject, tree: str, runs: 
         checked = _compare(identity, str(run["originalTree"]), tree, {**probe, "candidateTree": tree}, list(runs), passing_original=True)
     except (WorkflowError, RuntimeError, OSError, ValueError):
         return None
-    return None if any(arm["outcome"] == "incomplete" for arm in checked["arms"]) else bool(
-        checked["valid"] and checked["arms"][-1]["outcome"] == "passed" and not checked.get("differs"))
+    return None if any(arm["outcome"] == "incomplete" for arm in checked["arms"]) else checked
 
 
 def _bound(identity: RepoIdentity, probe: JsonObject, workflow_id: str) -> dict[str, str]:

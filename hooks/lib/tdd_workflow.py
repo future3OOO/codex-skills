@@ -424,7 +424,7 @@ def _cmd_id(identity: RepoIdentity, text: str, scratch: str | None) -> tuple[tup
 
 
 def _known_cases(items: list[JsonObject], runs: list[JsonObject], evaluation: JsonObject) -> list[tuple[str, str, JsonObject, bool]]:
-    """Every live and retained evaluation binding as `(item_id, case_key, run, is_protected_saving)`."""
+    """Every live and retained evaluation binding as `(item_id, case_key, run, is_protected)`."""
     return [
         *((f["id"], behavior_map.case_key(f["id"], r := runs[f["runIndex"]]), r, behavior_map.has_saving(f)) for f in evaluation.values()),
         *((c["id"], behavior_map.case_key(c["id"], c["comparison"]), c["comparison"], False) for c in behavior_map.current_cases(items, runs)),
@@ -493,8 +493,12 @@ def _retire_keys(items: list[JsonObject], runs: list[JsonObject], evaluation: Js
         target_id = key.rpartition(":")[0]
         entry, removed_run = by_id.get(target_id), None
         ev_name = ev_by_key.get(key)
-        if ev_name and behavior_map.has_saving(evaluation[ev_name]):
-            protected.append(f"{key}: protected earned saving on {evaluation[ev_name]['saving']['tree'][:12]} cannot be retired")
+        if ev_name and evaluation[ev_name].get("measured"):
+            if not behavior_map.has_saving(evaluation[ev_name]):
+                protected.append(f"{key}: measured workload (runIndex {evaluation[ev_name]['runIndex']}); replace with a covering case using tdd --correct")
+                continue
+            ev = evaluation[ev_name]
+            protected.append(f"{key}: protected earned saving on {ev['saving']['tree'][:12]} (runIndex {ev['runIndex']}, original {ev['saving']['original']}, best {ev['saving']['best']}) cannot be retired")
             continue
         if entry is not None and (proof := entry.get("comparison")):
             case_runs = proof.get("caseRuns", {})
@@ -565,7 +569,7 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
     if args.reject and not args.author:
         if any((command, args.case, args.retire, args.change, args.verdict, args.behavior_id)):
             raise WorkflowError("a rejection call carries only --reject ID ['COMMAND'] and --report 'REASON'")
-        _emit_json(_reject(identity, state, args.reject, " ".join(args.report).strip() or None))
+        emit(_reject(identity, state, args.reject, " ".join(args.report).strip() or None))
         return 0
     if args.author:
         recording = args.author == "final"
@@ -761,14 +765,17 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
         asked += [captured] if (identifier, value) in specs else []
     verified_correct = [key for key, pair in correct_retire.items() if pair in captured_pairs]
     if plain_correct := [key for key in verified_correct if key not in prot_keys]:
-        gone.extend(_retire_keys(items, runs, evaluation, plain_correct)[0])
+        by_id = {entry["id"]: entry for entry in items}
+        non_measured_correct = [key for key in plain_correct if not (by_id.get(key.rpartition(":")[0]) or {}).get("measured")]
+        if non_measured_correct:
+            gone.extend(_retire_keys(items, runs, evaluation, non_measured_correct)[0])
     named = {(probe.get("behaviorId"), probe["command"]) for _, probe in selected if "runIndex" not in probe}
     replayed = {probe["runIndex"]: position for position, (_, probe) in enumerate(selected) if "runIndex" in probe}
     again = set()
     for case in behavior_map.current_cases(target_items, runs):
         run, key = case["comparison"], behavior_map.case_key(case["id"], case["comparison"])
         source = (case["id"], run["command"])
-        if source in named or key in args.retire or not (key in retired or behavior_map._case_question(case)):
+        if source in named or key in args.retire or key in verified_correct or not (key in retired or behavior_map._case_question(case)):
             continue
         entry, captured = behavior_map.item(items, case["id"]), None
         try:
@@ -783,14 +790,17 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
             selected[position] = (entry, captured)
         elif captured or position is None and key not in retired:
             selected.append((entry, captured or {k: v for k, v in run.items() if k != "measuring"}))
-    selected_indexes = {probe.get("runIndex") for _, probe in selected}
+    selected_indexes = {(probe.get("runIndex"), "measuring" in probe) for _, probe in selected}
     replacing = {(probe.get("behaviorId"), probe["command"]) for _, probe in selected if "runIndex" not in probe and not probe["support"]}
+    corrected_ids = correct_filter[0] if correct_filter else ()
     selected.extend((None, dict(support_overrides.get(index, runs[index])))
                     for frozen in evaluation.values() if (not args.behavior_id or frozen["id"] in args.behavior_id)
-                    and ((saved := behavior_map.has_saving(frozen)) or behavior_map.case_key(frozen["id"], runs[frozen["runIndex"]]) not in retired)
-                    and (index := frozen["runIndex"]) not in selected_indexes
+                    and ((saved := bool(frozen.get("measured"))) or behavior_map.case_key(frozen["id"], runs[frozen["runIndex"]]) not in retired)
+                    and ((index := frozen["runIndex"]), "measuring" in runs[index]) not in selected_indexes
                     and (saved or (frozen["id"], runs[index]["command"]) not in again | replacing)
-                    and (saved and runs[index]["candidateTree"] != candidate or not specs or behavior_map._case_question({**frozen, "comparison": runs[index]})))
+                    and (behavior_map.case_key(frozen["id"], runs[index]) not in verified_correct)
+                    and (saved and runs[index]["candidateTree"] != candidate and frozen["id"] not in corrected_ids
+                         or not specs or (frozen["id"] not in corrected_ids and behavior_map._case_question({**frozen, "comparison": runs[index]}))))
     held = {key: run for _, key, run, _ in _known_cases([], runs, evaluation)} if args.retire else {}
     retiring = {}
     live = {behavior_map.case_key(case["id"], case["comparison"]): case for case in behavior_map.current_cases(items, runs)}
@@ -831,7 +841,7 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
     for position, run in zip(recaptured, compared[len(selected):]):
         selected[position], compared[position] = (selected[position][0], recaptured[position]), run
     del compared[len(selected):]
-    indexes = {probe["runIndex"]: run["runIndex"] for (_, probe), run in zip(selected, compared) if "runIndex" in probe}
+    indexes = {(probe["runIndex"], "measuring" in probe): run["runIndex"] for (_, probe), run in zip(selected, compared) if "runIndex" in probe}
     released = []
     asked_ids = set(map(id, asked))
     keep_named = {*((entry["id"] if entry else None, probe["command"]) for entry, probe in selected if id(probe) in asked_ids),
@@ -850,8 +860,6 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
         obligation = behavior_map.obligation(entry)
         if prior.get("caseRuns") != references or any(prior.get(key) != run.get(key) for key in ("runIndex", "candidateKey", "sensitive")) or prior.get("obligation") != obligation:
             entry["comparison"] = behavior_map.binding({**prior, "obligation": obligation}, run, references)
-        if "remaining" in entry and run["valid"] and run["candidateTree"] == candidate and entry["id"] in run.get("counts", ()):
-            entry["comparison"]["credited"] = behavior_map.credit(prior.get("credited"), entry["id"], run["counts"])
         if (specs or drafted) and not behavior_map._case_question(entry):
             behavior_map.release(items, entry, run, runs, keep_named)
             released.append((entry, run))
@@ -861,12 +869,13 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
     if indexes:
         for frozen in evaluation.values():
             if behavior_map.has_saving(frozen) or behavior_map.case_key(frozen["id"], runs[frozen["runIndex"]]) not in retired:
-                frozen["runIndex"] = indexes.get(frozen["runIndex"], frozen["runIndex"])
+                idx = frozen["runIndex"]
+                frozen["runIndex"] = indexes.get((idx, "measuring" in runs[idx]), indexes.get((idx, False), idx))
         for entry in items:
             proof = entry.get("comparison", {})
             if references := proof.get("caseRuns"):
-                updated = {command: indexes.get(index, index) for command, index in references.items()}
-                new_idx = indexes.get(proof["runIndex"], proof["runIndex"])
+                updated = {command: indexes.get((index, False), index) for command, index in references.items()}
+                new_idx = indexes.get((proof["runIndex"], False), proof["runIndex"])
                 if updated != references or new_idx != proof["runIndex"]:
                     entry["comparison"] = behavior_map.binding(proof, runs[new_idx], updated)
     if retiring:
@@ -887,7 +896,10 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
         state, _, readiness = commit_tdd(identity, slug, workflow_id, document,
                     expected_evidence_id=state.get("tddEvidence"), tree_before=before, selected_only=selected_only)
     if prot_keys:
-        protected_retire.extend(_retire_keys([], runs, dict(evaluation), [k for k in verified_correct if k in prot_keys])[1])
+        settled_doc = evidence_document(identity, state.get("tddEvidence")) or {}
+        settled_eval = behavior_map.evaluation_map(state, settled_doc)
+        settled_runs = settled_doc.get("runs", runs)
+        protected_retire.extend(_retire_keys([], settled_runs, settled_eval, [k for k in verified_correct if k in prot_keys])[1])
     rows, baseline = [], candidate == original
     bound = {case["comparison"]["runIndex"] for case in cases}
     reported = {run["runIndex"]: (entry, run) for (entry, probe), run in zip(selected, compared) if entry is None or run["runIndex"] in bound}
@@ -1107,24 +1119,23 @@ def release(identity: RepoIdentity, state: JsonObject, draft: JsonObject, intake
     """Settle pending declines in one commit."""
     pending = ws.declined(state)
     released = pending.intersection(draft.get("removed") or ())
-    accepted = pending.intersection(draft.get("accepted") or ()) - released
     items, document = current_map(identity, state)
     items, document = items or [], document or {"workflowId": state["workflowId"], "runs": []}
     mapped = {entry["id"]: entry for entry in items}
     edits = {update["id"]: update for update in behavior_map.merge(items, {"items": draft.get("items") or []})[0]
-             if update["id"] in pending - released and any(mapped[update["id"]].get(key) != value for key, value in update.items())}
-    for entry in items:
-        entry.update(edits.get(entry["id"], {}))
-        if entry["id"] in accepted and entry["id"] in (counts := (proof := entry.get("comparison", {})).get("counts", {})):
-            proof["credited"] = behavior_map.credit(proof.get("credited"), entry["id"], counts, accept=True)
-    document = {**document, "behaviorMap": [e for e in items if e["id"] not in released], "updatedAt": utc_timestamp(),
-                "evaluation": {k: {**e, **edits.get(e["id"], {})} for k, e in document.get("evaluation", {}).items() if e["id"] not in released}}
+             if update["id"] in pending - released and update != {k: v for k, v in mapped[update["id"]].items() if k != "comparison"}}
+    items = [{**edits[e["id"]], **({"comparison": {k: v for k, v in e["comparison"].items() if k != "credited"}} if isinstance(e.get("comparison"), dict) else {})}
+             if e["id"] in edits else e for e in items if e["id"] not in released]
+    evaluation = {k: ({**edits[e["id"]], "runIndex": e["runIndex"], **({"saving": e["saving"]} if "saving" in e and "remaining" not in edits[e["id"]] else {})}
+                      if e["id"] in edits else e)
+                  for k, e in document.get("evaluation", {}).items() if e["id"] not in released}
+    document = {**document, "behaviorMap": items, "updatedAt": utc_timestamp(), "evaluation": evaluation}
     return commit_tdd(identity, state["slug"], state["workflowId"], document, expected_evidence_id=intake["tddEvidence"],
-                      release={"released": released, "decided": accepted | set(edits), "accepted": accepted, "intake": intake})[0]
+                      release={"released": released, "decided": set(edits), "intake": intake})[0]
 
 
 def _reject(identity: RepoIdentity, state: JsonObject, requests: list[list[str]], reason: str | None) -> JsonObject:
-    """Reject a final finding or decline measured map items grouped by shared candidate execution."""
+    """Reject a final finding or decline explicitly named measured map items with a compact settlement receipt."""
     all_items, current = current_map(identity, state)
     items = {entry["id"]: entry for entry in all_items or [] if entry["id"] in state.get("measuredItems", [])}
     known_cases = _known_cases(all_items or [], (current or {}).get("runs", []), behavior_map.evaluation_map(state, current))
@@ -1138,9 +1149,7 @@ def _reject(identity: RepoIdentity, state: JsonObject, requests: list[list[str]]
         return (name.rpartition(":")[0], cmd or keyed[name]) if name in keyed else (name, cmd or (str(by_item_cmd.get(name) or (items[name].get("cases") or [""])[0]) if name in items else ""))
     raw_commands = [resolve(name, (words[0] if len(words) == 1 else shlex.join(words)).strip())
                     for target, *words in requests for name in target.split(",")]
-    shared = {run["candidateKey"]: command for target, command in reversed(raw_commands)
-              if command and (run := items.get(target, {}).get("comparison"))}
-    commands = {**{name: shared[key] for name, entry in items.items() if (key := entry.get("comparison", {}).get("candidateKey")) in shared}, **dict(raw_commands)}.items()
+    commands = dict(raw_commands).items()
     refuse = lambda why, **fields: rows.append({"target": target, **fields, "open": why})
     for target, command in commands:
         item = items.get(target)
@@ -1162,17 +1171,30 @@ def _reject(identity: RepoIdentity, state: JsonObject, requests: list[list[str]]
         record["claim"] = item["behavior"] if item else next((finding["claim"] for finding in (evidence_document(
             identity, findings[target]["intakeEvidenceId"], restore_runs=False) or {}).get("findings", []) if finding["id"] == target), "")
         records.append(record)
-    advice = None
+    summary = None
     if records:
         state = ws.commit_rejections(identity, state["slug"], state["workflowId"], records)
         if any(record["kind"] == "item" for record in records):
             consult = subprocess.run(shlex.split(ws.next_operation(identity, state)["command"]), cwd=identity.root, capture_output=True, text=True, check=False)
-            state, advice = read_active(identity), consult.stdout.strip() or consult.stderr.strip()[-600:]
+            state = read_active(identity)
             if (scope := _EXECUTION.get()) is not None:
                 scope["samples"].clear()
-        records = ws.rejection_rows(state)[-len(records):]
-    paths: dict[str, str] = {}
-    view_rows = [{**row, **({"command": compact_case_command(identity, str(row["command"]), scratch, paths)} if row.get("command") else {})}
-                 for row in (*records, *rows)]
-    return _lead_reply(identity, state, rejected=behavior_map.group_rejections(view_rows),
-                       **({"paths": paths} if paths else {}), **({"advisor": advice} if advice else {}))
+            if consult.returncode:
+                summary = behavior_map.bounded_excerpt(consult.stderr.strip() or consult.stdout.strip(), limit=240)
+        settled = state.get("rejections", [])[-len(records):]
+    else:
+        settled = []
+    by_status = lambda *ss: [r["target"] for r in settled if r.get("kind") == "item" and r.get("status") in ss]
+    released_ids, decided_ids, kept_ids = by_status("released"), by_status("decided"), by_status("kept")
+    pending_ids = by_status("pending")
+    finding_ids = [r["target"] for r in settled if r.get("kind") == "finding"]
+    advice_id = next((r["advice"] for r in reversed(settled) if r.get("advice")), None)
+    if len(released_ids) == 1 and not any((decided_ids, kept_ids, pending_ids, finding_ids, rows, summary)):
+        return {"released": released_ids[0], "evidenceId": advice_id, "nextAction": state.get("nextAction")}
+    if advice_id and not summary:
+        doc = evidence_document(identity, advice_id, restore_runs=False) or {}
+        claims = "; ".join(f"{f['id']}: {f['claim']}" for f in doc.get("findings", ()) if f.get("claim"))
+        summary = behavior_map.bounded_excerpt(claims, limit=240) if claims else None
+    fields = {k: v for k, v in (("released", released_ids), ("decided", decided_ids), ("kept", kept_ids), ("pending", pending_ids), ("rejected", finding_ids),
+                                ("evidenceId", advice_id), ("summary", summary), ("refused", [{"target": r["target"], "open": r["open"]} for r in rows])) if v}
+    return _lead_reply(identity, state, **fields)

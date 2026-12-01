@@ -15,13 +15,13 @@ The advisor designs against [Production Preflight's frozen evaluation and archit
 checking preservation against executed original results and challenging change expectations and costs.
 
 The advisor derives required work and outcomes using the proposed owners and reuse
-paths as inputs, and proposes the performance cases with their bounds. A changes-required
-answer resumes the same session at once with `--reconsult`, where the advisor finalises
-and approves the draft; the lead does not revise between them. Preflight is exactly these two consultations:
-the second completes and records the draft, so `approved` is its only verdict and a third is refused.
-The first consult receives the whole draft. Reconsults send its delta with both
-content identities; failed results keep that base. A resumed consult, preflight or
-final, carries only the sections whose content changed, ignoring tree, run and evidence ids,
+paths as inputs, profiles on a frozen read-only workload, applies all edits directly in
+`draft`, and returns `approved` in one consultation so the wrapper publishes the approved map
+and starts ready baselines in that same lead call. Schema or case-qualification errors hold
+the merged draft and retry in-turn on the same session without a second round. `--reconsult`
+resumes the preflight session only for post-preflight measured-item declines (changing or
+removing an agreed requirement); unchanged requirements settle mechanically in TDD. A resumed
+consult carries only the sections whose content changed, ignoring tree, run and evidence ids,
 since its session last received them.
 
 Preflight records the governing-design declaration: `--design-file` with the
@@ -46,8 +46,7 @@ framed evidence, and the advisor never owns dispositions.
 `AGENTS.md` governs architecture-family decisions (imaginary-risk ban and
 premise/occurrence checks). Any selection or rejection resting on an unmeasured
 falsifiable prediction stays explicitly unresolved until the smallest real-Seam
-measurement settles it; the advisor finalizes the draft in the auto-chained
-second consult.
+measurement settles it; the advisor finalizes the draft in the single preflight consult.
 
 ### `final-review`
 

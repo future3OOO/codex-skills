@@ -388,8 +388,8 @@ def record_advisor(identity: RepoIdentity, *, slug: str | None, workflow_id: str
     draft = base_draft
     if base_draft is not None:  # collect schema, startability and measurement errors across all items in one pass
         errors, draft, candidate_items = (
-            wd.finalised_draft(base_draft, changes, collect=True)
-            if changes is not None else ([], base_draft, list(base_draft["behaviorMap"]))
+            wd.finalised_draft(base_draft, {} if changes is None else changes, collect=True)
+            if changes is not None or state.get("heldDraft") is not None else ([], base_draft, list(base_draft["behaviorMap"]))
         )
         scratch = ws.scratch_path(identity, state)
         for entry in candidate_items:
@@ -402,9 +402,8 @@ def record_advisor(identity: RepoIdentity, *, slug: str | None, workflow_id: str
             if raw_cases and len(ok_cases) == len(raw_cases):
                 entry["cases"] = ok_cases
         preflight_runs: list[dict[str, object]] = []
-        if verdict == "approved" and draft is not None:
-            to_qualify = draft["behaviorMap"] if not errors else [e for e in candidate_items if isinstance(e, dict) and e.get("measured") is True]
-            q_errors, preflight_runs = tdd.qualify_cases(identity, state, to_qualify, submitted_draft["behaviorMap"], scratch=scratch)
+        if verdict == "approved" and draft is not None and not errors:
+            q_errors, preflight_runs = tdd.qualify_cases(identity, state, draft["behaviorMap"], submitted_draft["behaviorMap"], scratch=scratch)
             errors.extend(q_errors)
         if errors:
             held_msg = ""

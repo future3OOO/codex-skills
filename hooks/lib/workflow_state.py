@@ -1,7 +1,6 @@
 """Repository-scoped production workflow policy and transactional commands."""
 from __future__ import annotations
 
-import difflib
 import contextlib
 import hashlib
 import json
@@ -33,10 +32,10 @@ from ._workflow_db import (
     read_evidence,
     read_manifest,
 )
-from .case_runner import archive_savings, refresh_proof, scratch_path as scratch_path, tree_passes_meter
-from .command_runner import compact_case_command, display_case_command, parse_case_command
+from .case_runner import archive_savings, evaluate_tree_meter, refresh_proof, scratch_path as scratch_path
+from .command_runner import compact_case_command, display_case_command
 from .repo_identity import RepoIdentity
-from .workflow_documents import ADVISOR_SHAPES, CASE, ITEM_SHAPE, RECORD_SHAPES, validate_advisor_projection, validate_design_declaration, quality_candidates
+from .workflow_documents import ADVISOR_SHAPES, CASE, RECORD_SHAPES, validate_advisor_projection, validate_design_declaration, quality_candidates
 from .state_store import (
     _EXECUTION,
     _candidate_matches,
@@ -402,18 +401,11 @@ def commit_tdd(identity: RepoIdentity, slug: str, workflow_id: str | None, summa
             summary_doc["evaluation"] = behavior_map.evaluation_map(state, transaction.evidence(state.get("tddEvidence")))
         behavior_map.retain_evaluation(items, items, summary_doc["evaluation"], summary_doc["runs"], behavior_map.retired_keys(state))
         staged = (_EXECUTION.get() or {}).get("resultEvidence", {})  # this call's results publish with this commit
-        def meter(run):  # a Python meter's source as its run read it: archived with a saving, else live
-            path = os.path.normpath(os.path.join(identity.root, next((word for word in parse_case_command(identity, run["command"])[0] if word.endswith(".py")), ".")))
-            ref = run.get("measuring", {}).get(path)
-            return transaction.evidence(ref)["octets"].encode("latin1") if ref else Path(path).read_bytes() if os.path.isfile(path) else None
         behavior_map.retain_savings(summary_doc["evaluation"], items, summary_doc["runs"], candidate, lambda reference: (
-            (staged[reference].document if reference in staged else transaction.evidence(reference)) or {}).get("values", [None])[0], meter,
-            passes_tree=lambda run, tree: tree_passes_meter(identity, run, tree, summary_doc["runs"]),
-            accepted=release.get("accepted", ()) if release else ())
-        readiness = None if selected_only else _readiness_lines(identity, state, items,
-                    documents=(summary_doc, None), candidate=candidate, keys=True)
+            (staged[reference].document if reference in staged else transaction.evidence(reference)) or {}).get("values", [None])[0],
+            evaluate_tree=lambda run, tree: evaluate_tree_meter(identity, run, tree, summary_doc["runs"]),
+            accepted=release.get("decided", ()) if release else ())
         archived = archive_savings(identity, state["workflowId"], summary_doc)
-        pending = readiness is None or bool(readiness["open"])
         runs = summary_doc["runs"]
         used = {case["comparison"]["runIndex"] for case in behavior_map.current_cases(items, runs)}
         used.update(entry["comparison"]["runIndex"] for entry in items if entry.get("comparison"))
@@ -427,6 +419,9 @@ def commit_tdd(identity: RepoIdentity, slug: str, workflow_id: str | None, summa
         summary_doc["evaluation"] = {key: {**entry, "runIndex": positions[entry["runIndex"]]}
                                      for key, entry in summary_doc["evaluation"].items()}
         summary_doc.pop("comparedRuns", None)
+        readiness = None if selected_only else _readiness_lines(identity, state, summary_doc["behaviorMap"],
+                    documents=(summary_doc, None), candidate=candidate, keys=True)
+        pending = readiness is None or bool(readiness["open"])
         advice = []
         if release:
             advice.append(evidence_write(state["workflowId"], "finding-intake-preflight", release["intake"]))
@@ -1055,15 +1050,10 @@ def record_advisor_result(
                 raise WorkflowError(PREFLIGHT_CLOSED)
             if not _allows_next(state, "repo-context-forge"):
                 raise WorkflowIncomplete("advisor-preflight requires repo-context-forge")
-            if verdict not in {"unavailable", "approved", "changes-required"}:
-                raise ValueError("preflight verdict must be approved, changes-required or unavailable")
-            if state.get("preflightLatestEvidence") and verdict in {"approved", "changes-required"}:
+            if verdict not in {"unavailable", "approved"}:
+                raise ValueError("preflight verdict must be approved or unavailable")
+            if state.get("preflightLatestEvidence") and verdict == "approved":
                 raise WorkflowError("preflight is already recorded; draft consultations are closed")
-            rounds = int(state.get("preflightRounds", 0))
-            if rounds >= 2 and not state.get("preflightLatestEvidence"):
-                raise WorkflowError("both preflight consultations are recorded; record preflight publishes the approved draft")
-            if verdict == "changes-required" and rounds:
-                raise WorkflowError("the second preflight consultation completes the draft; its only verdict is approved")
             current = state.get("advisorPreflight")
             state.pop("heldDraft", None)
             recorded_reason = None
@@ -1099,8 +1089,7 @@ def record_advisor_result(
                     intake["draftEdits"] = edits
                     if added := [name for name in changed if name not in sent]:
                         intake["added"] = added
-                state["preflightRounds"] = rounds + 1
-                findings_state = "pending" if verdict == "changes-required" else "none"
+                findings_state = "none"
             if intake is not None:
                 intake_write = evidence_write(
                     state["workflowId"], "finding-intake-preflight", intake,
@@ -1110,7 +1099,7 @@ def record_advisor_result(
             state.pop("paused", None)
             state["advisorPreflight"] = {
                 "source": source,
-                "status": "pending" if verdict == "approved" and state.get("preflightRounds") == 1 else verdict,
+                "status": verdict,
                 "findings": findings_state,
                 "reason": recorded_reason,
                 **({"intakeEvidence": intake_reference} if intake_reference else {}),
@@ -1356,7 +1345,7 @@ def checkpoint(identity: RepoIdentity, phase: str, *, reconsult: bool = False,
     workflow_id = instance_id(state)
     candidate = active_candidate_tree(identity)
     if held := phase == "preflight-advice" and state.get("heldDraft") is not None:  # it resumes the consultation that held it
-        reconsult, preflight_draft = bool(state.get("preflightRounds")), state["heldDraft"]
+        preflight_draft = state["heldDraft"]
     revalidation = bool(state.get("revalidation"))
     reviewing = phase == "code-review"
     phase_steps = ("repo-context-forge",) if phase == "preflight-advice" else (("tdd", "preflight", "verification") if reviewing else ("tdd", "preflight", "verification", "code-review"))
@@ -1372,12 +1361,12 @@ def checkpoint(identity: RepoIdentity, phase: str, *, reconsult: bool = False,
         missing.append("bind cases for open review finding proof before returning to code-review: " + "; ".join(owed_proof))
     declining = reconsult and declined(state)  # a consult on the lead's declines
     if phase == "preflight-advice" and not declining:
+        if reconsult:
+            missing.append("--reconsult is only for pending measured-item declines")
         if preflight_draft is None:
             missing.append("preflight draft (--preflight-file)")
         if state.get("preflightLatestEvidence"):
             missing.append("preflight is already recorded; draft consultations are closed")
-        elif (rounds := int(state.get("preflightRounds", 0))) != int(reconsult):
-            missing.append(f"preflight takes exactly two consultations, the second resuming the first with --reconsult; {rounds} recorded")
     evidence_id = state.get("repoContextForgeEvidence")
     graph_document = evidence_document(identity, evidence_id)
     projection = None
@@ -1426,10 +1415,8 @@ def checkpoint(identity: RepoIdentity, phase: str, *, reconsult: bool = False,
     shape = json.loads(ADVISOR_SHAPES["preflight" if phase == "preflight-advice" else "review" if phase == "code-review" else "final"])
     if phase == "code-review":
         result.update(review_commands(identity, state, candidate))
-    elif reconsult:  # the second consultation completes the draft in its answer; one on the lead's declines decides each
-        shape.update(findings=[{key: value for key, value in shape["findings"][0].items() if key != "material"}], verdict="approved", draft=json.loads(
-            '{"items":[{"id":"BM_X","remaining":0}],"removed":["BM_Y"],"accepted":["BM_Z"]}') if declining else {
-            "authoritativeContract": "text", "items": [json.loads(ITEM_SHAPE)], "removed": ["BM_Y"]})
+    elif declining:
+        shape["draft"] = json.loads('{"items":[{"id":"BM_X","remaining":0}],"removed":["BM_Y"]}')
     result["responseFormat"] = json.dumps(shape)
     if state.get("tddEvidence"):
         result["evidenceCommand"] = shlex.join([*WORKFLOW, "evidence", "--repo", identity.root, "--evidence-id", state["tddEvidence"]])
@@ -1438,15 +1425,8 @@ def checkpoint(identity: RepoIdentity, phase: str, *, reconsult: bool = False,
     # The map shows each recorded result; freshness is judged once, by the readiness read_workflow derived in this scope.
     ledger = _finding_ledger(identity, state)
     if phase == "preflight-advice" and preflight_draft is not None:
-        previous = evidence_document(identity, state.get("advisorPreflight", {}).get("intakeEvidence")) or {}
-        prior = previous.get("preflightDraft") if reconsult else None
         draft_id = evidence_write(str(workflow_id), "preflight-draft", preflight_draft).evidence_id
         map_content = {"digest": draft_id, "draft": preflight_draft}
-        if prior is not None:
-            lines = lambda doc: json.dumps(doc, sort_keys=True, indent=2).splitlines(keepends=True)
-            map_content = {"digest": draft_id,
-                           "baseDigest": evidence_write(str(workflow_id), "preflight-draft", prior).evidence_id,
-                           "delta": "".join(difflib.unified_diff(lines(prior), lines(preflight_draft), fromfile="last-recorded-draft", tofile="current-draft"))}
     else:
         items, document = current_map(identity, state)
         items = items or []
@@ -1733,7 +1713,7 @@ def next_operation(identity: RepoIdentity, state: JsonObject, receipt: JsonObjec
         advice = state.get("advisorPreflight", {})
         intake = evidence_document(identity, advice.get("intakeEvidence")) or {}
         draft = intake.get("preflightDraft")
-        # A first approval is held pending, so an approved status is the second consultation's: publish its draft.
+        # Publish the advisor-approved preflight draft once recorded.
         if advice.get("status") == "approved" and intake.get("verdict") == "approved" and draft and not state.get("preflightEvidence"):
             return {"command": shlex.join([*cli, "record", "preflight", *bound])}
         if state.get("preflightEvidence"):  # the lead's declines go to the session that bound the items
@@ -1745,12 +1725,9 @@ def next_operation(identity: RepoIdentity, state: JsonObject, receipt: JsonObjec
             consult += ["--design-absent", declaration["reason"]]
         if state.get("heldDraft") is not None:  # the consult resumes the round that held it
             return {"command": shlex.join(consult)}
-        if draft:
-            consult += ["--reconsult"]
         reply = {"command": shlex.join(consult), "args": ["--preflight-file", preflight_file or "<current-draft.json>"]}
         if not preflight_file:
-            reply["input"] = ("<current-draft.json>: the draft corrected for its functional findings; the advisor's cost findings and case stand unless a measurement disproves one"
-                              if draft else FIRST_DRAFT + RECORD_SHAPES["preflight"] + ". " + CASE)
+            reply["input"] = FIRST_DRAFT + RECORD_SHAPES["preflight"] + ". " + CASE
         return reply
     elif action == "code-review":
         return {"command": None, "input": "Delegate code-review to the pass's reviewer now: until it is tasked the host runs no other call. Its checkpoint supplies the verdict command."}
