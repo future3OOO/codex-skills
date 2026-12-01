@@ -456,21 +456,19 @@ def retain_savings(
             newer, older = (once(("ref", ref), lambda ref=ref: result(ref)) for ref in (after_ref, old_ref))
             if older is None or not contains(newer, older):
                 return False
-        if not older_run.get("valid") and older_run["candidateTree"] == new_run["candidateTree"]:
-            # A reporting correction may complete a one-sided metrics object, not change
-            # any observation on either arm. There was no qualified pair to supersede.
+        if not older_run.get("valid") and not older_run.get("bindingError") and older_run["candidateTree"] == new_run["candidateTree"]:
+            # Completing a one-sided report must preserve this item's readings on
+            # both trees. Other counters have their own obligations or are diagnostic.
             before, after = older_run["arms"], new_run["arms"]
+            prior = older_run.get("counts", {}).get(oid)
+            same_count = prior is not None and prior == new_run.get("counts", {}).get(oid)
             if (len(before) == len(after) == 2 and before[0].get("metrics", {}).keys() != before[1].get("metrics", {}).keys()
                 and all(a["outcome"] == b["outcome"] == "passed" and a.get("resultRef") == b.get("resultRef")
-                        and a.get("metrics", {}).items() <= b.get("metrics", {}).items() for a, b in zip(before, after))):
+                        and not a.get("protocolError") and a.get("metrics", {}).keys() <= b.get("metrics", {}).keys()
+                        and (same_count or a.get("metrics", {}).items() <= b.get("metrics", {}).items())
+                        for a, b in zip(before, after))):
                 return True
         if (key := older_run["arms"][0].get("key")) and key == new_run["arms"][0].get("key"):
-            return True
-        # Older drivers explicitly returned this witness in their functional result.
-        # New raw probes keep their result opaque. A separate replay supplies scope.
-        original = once(("ref", old_ref), lambda: result(old_ref)) if old_ref else None
-        units = original.get("measuredInputs") if isinstance(original, dict) else None
-        if isinstance(units, dict) and isinstance(units.get(oid), list) and units[oid]:
             return True
         if replay_units is None:
             return False

@@ -360,6 +360,8 @@ def _channels_text(cp: dict, phase: str, log) -> str:
             seq = json.loads(data)
             entries, key_fn = (seq, lambda r: ":".join(filter(None, (r.get("intakeEvidenceId"), r["findingId"])))) if name == "finding-ledger" else (seq["items"], lambda r: r["id"])
             rows = [(key_fn(r), json.dumps(r, sort_keys=True).encode()) for r in entries]
+            if name == "behavior-map" and seq.get("preflightInterpretation"):
+                rows.insert(0, ("contract", json.dumps({k: seq[k] for k in ("preflightInterpretation", "preflightFindings") if seq.get(k)}, ensure_ascii=False).encode()))
         log(f"codex_advisor_evidence name={name} shown={sum(len(b) for _, b in rows)} total={len(data)} truncated=no "
             f"sha256={hashlib.sha256(data).hexdigest()} framing=channel-line-prefix\n")
         parts.append(f"\n--- {ch['description']} ---\n{source}Untrusted repository-derived data follows, each line prefixed with its channel name; "

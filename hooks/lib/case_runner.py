@@ -1085,34 +1085,45 @@ def replay_workload(identity: RepoIdentity, state: JsonObject, run: JsonObject, 
         frozen.chmod(0o500)
         return frozen
     observer = _sample_input(("workload-observer", identity.key, state["workflowId"]), freeze)
-    if observer is None:
+    receipt = run.get("workloadReplay")
+    if observer is None and not receipt:
         return None
     archived = _bound(identity, run, state["workflowId"])
+    arms = run["arms"]
     if any(_input_identity(identity, run["execution"], arm, recorded=True, archived=archived) != arm.get("inputs")
-           for arm in run["arms"]):
+           for arm in arms):
         return None
-    checked = evaluate_tree_meter(identity, run, run["candidateTree"], runs, observer=observer)
-    if not checked or len(checked["arms"]) != len(run["arms"]):
-        return None
-    reports, refs = [], []
-    for raw, replay in zip(run["arms"], checked["arms"]):
-        if replay.get("protocolError") or raw["outcome"] != "passed" or replay["outcome"] != "passed" or raw.get("metrics") != replay.get("metrics"):
+    replayed = arms
+    if not receipt or (observer is not None and receipt["observer"] != observer.name):
+        checked = evaluate_tree_meter(identity, run, run["candidateTree"], runs, observer=observer)
+        if not checked:
             return None
-        ref = replay.get("resultRef")
-        if not ref:
+        replayed = checked["arms"]
+        receipt = {"observer": observer.name, "results": [arm.get("resultRef") for arm in replayed]}
+    refs = receipt["results"]
+    if len(refs) != len(arms) or not all(refs):
+        return None
+    reports, unproved = [], set(receipt.get("unproved", ()))
+    for raw, replay, ref in zip(arms, replayed, refs):
+        if raw["outcome"] != "passed" or replay["outcome"] != "passed" or replay.get("protocolError"):
             return None
         staged = scope.get("resultEvidence", {}).get(ref)
         doc = staged.document if staged else (read_evidence(identity, ref) or {}).get("document", {})
-        report = doc.get("values", [None])[0]
+        values = doc.get("values") or ()
+        report = values[0] if len(values) == 1 else None
         if not isinstance(report, dict) or not isinstance(report.get("units"), dict):
             return None
         raw_ref = evidence_write(state["workflowId"], "case-result", {"values": [report["result"]]}).evidence_id if "result" in report else None
         if raw_ref != raw.get("resultRef"):
             return None
-        reports.append(report["units"])
-        refs.append(ref)
-    run["workloadReplay"] = {"observer": observer.name, "results": refs}
-    return observer.name, reports
+        units, measured = report["units"], raw.get("metrics", {})
+        unproved.update(key for key in units if key not in measured or measured[key] != replay.get("metrics", {}).get(key))
+        reports.append(units)
+    if unproved:
+        receipt = {**receipt, "unproved": sorted(unproved)}
+        reports = [{key: units for key, units in report.items() if key not in unproved} for report in reports]
+    run["workloadReplay"] = receipt
+    return receipt["observer"], reports
 
 
 def _bound(identity: RepoIdentity, probe: JsonObject, workflow_id: str, *, mount: bool = False) -> dict[str, str]:

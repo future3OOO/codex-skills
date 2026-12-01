@@ -1127,13 +1127,20 @@ def map_update(identity: RepoIdentity, state: JsonObject, value: JsonObject) -> 
 
 def release(identity: RepoIdentity, state: JsonObject, draft: JsonObject, intake: JsonObject) -> JsonObject:
     """Settle pending declines in one commit."""
+    if not isinstance(draft, dict):
+        raise ValueError("decline decisions require a draft object")
     pending = ws.declined(state)
-    released = pending.intersection(draft.get("removed") or ())
     items, document = current_map(identity, state)
     items, document = items or [], document or {"workflowId": state["workflowId"], "runs": []}
     mapped = {entry["id"]: entry for entry in items}
-    edits = {update["id"]: update for update in behavior_map.merge(items, {"items": draft.get("items") or []})[0]
-             if update["id"] in pending - released and update != {k: v for k, v in mapped[update["id"]].items() if k != "comparison"}}
+    updates, _ = behavior_map.merge(items, draft)
+    released = set(draft.get("removed", []))
+    revised = {update["id"] for update in updates}
+    if outside := (released | revised) - (pending & mapped.keys()):
+        raise WorkflowError("decline decisions must use existing pending item IDs; outside this decision: " + ", ".join(sorted(outside)))
+    if conflict := released & revised:
+        raise WorkflowError("cannot both revise and remove " + ", ".join(sorted(conflict)))
+    edits = {update["id"]: update for update in updates if update != {k: v for k, v in mapped[update["id"]].items() if k != "comparison"}}
     items = [{**edits[e["id"]], **({"comparison": {k: v for k, v in e["comparison"].items() if k != "credited"}} if isinstance(e.get("comparison"), dict) else {})}
              if e["id"] in edits else e for e in items if e["id"] not in released]
     evaluation = {k: ({**edits[e["id"]], "runIndex": e["runIndex"], **({"saving": e["saving"]} if "saving" in e and "remaining" not in edits[e["id"]] else {})}

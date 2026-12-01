@@ -1292,11 +1292,14 @@ def _review_entries(
     rejected: dict[str, JsonObject], earned: dict[str, float],
 ) -> list[JsonObject]:
     """Each map item as a reviewer or advisor reads it: its obligation, its comparison's results, command and failure
-    output, and its decline, a settled one without its output and command (retaining bounded reason). Tree, run and probe-tree labels
+    output, and its decline, a settled one without its output and command (retaining bounded reason). Successful
+    measured comparisons share their proof. The most CPU-intensive full-size candidate supplies a paired diagnostic excerpt.
+    Tree, run and probe-tree labels
     change with every candidate and stay in the evidence read; `proof` changes when a recorded assertion, test input or
     execution input does: the original arms' execution keys and every arm's input digest. Identical displayed proof or
     decline renders once; each later owner names the first."""
     proofs, declines, entries = {}, {}, []
+    hottest = None
     for item in items:
         eid, entry = item["id"], {k: v for k, v in item.items() if k != "comparison"}
         if "remaining" in entry:
@@ -1305,8 +1308,9 @@ def _review_entries(
             entry.pop("expected", None)
         if entry.get("boundaryInputs") == [entry.get("behavior")]:
             entry.pop("boundaryInputs", None)
-        if (rejection := rejected.get(eid)) is not None:
-            pending = rejection.get("status") == "pending"
+        rejection = rejected.get(eid)
+        pending = rejection is not None and rejection.get("status") == "pending"
+        if rejection is not None:
             omit = ("target", "kind", "claim", *(() if pending else ("output", "command")))
             key_fields = {key: value for key, value in rejection.items() if (key, value) != ("exitCode", 0) and key not in omit}
             shown = {key: value for key, value in behavior_map.rejection_view(rejection).items() if (key, value) != ("exitCode", 0) and key not in omit}
@@ -1331,8 +1335,20 @@ def _review_entries(
                      else [{key: value for key, value in arm.items() if key != "tree" and value is not False and (key != "resultRef" or "differs" in view)}
                            for arm in view["arms"]]}
             owner = proofs.setdefault(_canonical(shown), eid)
+            if owner == eid and run.get("counts") and view["comparison"] == "preserved" and not pending:
+                cpu = (arms[-1].get("work") or {}).get("cpuSeconds")
+                if cpu is not None and (hottest is None or cpu > hottest[0]):
+                    hottest = cpu, shown, arms
             entry["comparison"] = shown if owner == eid else {"sameProofAs": owner}
         entries.append(entry)
+    if hottest:
+        _, shown, arms = hottest
+        for side, arm in (("original", arms[0]), ("candidate", arms[-1])):
+            shown.setdefault("work", {})[side] = arm.get("work", {})
+            output = "\n".join(line for line in arm.get("output", "").splitlines()
+                               if not line.startswith(("WORKFLOW_RESULT=", "WORKFLOW_METRICS="))).strip()
+            if output:
+                shown.setdefault("output", {})[side] = output if len(output) <= 1600 else output[:1600] + "…"
     return entries
 
 
@@ -1452,7 +1468,7 @@ def checkpoint(identity: RepoIdentity, phase: str, *, reconsult: bool = False,
                 earned[cid] = min(earned.get(cid, best), best)
         map_items = [item for item in items if item["id"] in declining] if declining else items
         shared = _review_entries(identity, result["scratchPath"], map_items, rejections(state, "item"), earned)
-        map_content = (_canonical({"preflightInterpretation": contract, **(readiness or _readiness_lines(identity, state))})[:-1]
+        map_content = (_canonical({"preflightInterpretation": contract, "preflightFindings": state.get("advisorPreflight", {}).get("intakeEvidence"), **(readiness or _readiness_lines(identity, state))})[:-1]
                        + ',"items":[\n' + ",\n".join(map(_canonical, shared)) + "\n]}") if contract or items else None
     since = (state.get("repairTree") or state.get("judgedTree")) if phase == "final-review" else (
         (evidence_document(identity, state["codeReviewEvidence"], restore_runs=False) or {}).get("candidateTree") if reviewing and state.get("codeReviewEvidence") else None)
@@ -1461,7 +1477,7 @@ def checkpoint(identity: RepoIdentity, phase: str, *, reconsult: bool = False,
     values = {
         "intent": (None, state.get("intent") or None),
         "advisor-projection": (evidence_id, projection),
-        "behavior-map": (None, map_content or None),
+        "behavior-map": (None if preflight_draft is not None else state.get("tddEvidence"), map_content or None),
         "finding-ledger": (None, ledger or None),
         "quality-candidates": (state.get("qualityGateEvidence"), (quality_candidates(gate_rep[0]) if gate_rep else None) or None),
         "diff": (None, None if "passStartOid" in missing else _pass_diff(
