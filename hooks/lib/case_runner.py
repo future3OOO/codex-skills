@@ -293,7 +293,7 @@ def _comparison_input(identity: RepoIdentity, probe: JsonObject, scratch: str | 
     return command, execution, environment
 
 
-def _input_identity(identity: RepoIdentity, execution: JsonObject, arm: JsonObject, recorded: bool = False, archived: dict[str, str] | None = None) -> str:
+def _input_identity(identity: RepoIdentity, execution: JsonObject, arm: JsonObject, recorded: bool = False, archived: dict[str, str | None] | None = None) -> str:
     tools, reads = arm.get("tools", []), _read_paths(arm.get("reads", []))
     scope = None if recorded else _EXECUTION.get()
     cache_key = json.dumps([identity.root, execution.get("lookup") or execution["executable"], execution.get("search"),
@@ -308,8 +308,9 @@ def _input_identity(identity: RepoIdentity, execution: JsonObject, arm: JsonObje
                 execution.get("lookup") or execution["executable"]])})[1],
         )
         tool_inputs = [_sample_input(("tool", name), lambda name=name: _tool_input(name)) for name in tools]
+        captured = archived or {}
         metadata = [("environment", current["environment"]), *tool_inputs,
-                    *(("read", name, (archived or {}).get(name) or _sample_input(("read", name), partial(_read_digest, name))) for name in reads)]
+                    *(("read", name, captured[name] if name in captured else _sample_input(("read", name), partial(_read_digest, name))) for name in reads)]
         lookups = dict(arm.get("lookups", {}))
         origin = lookups.get("bwrap")
         if origin is not None:
@@ -1036,16 +1037,29 @@ def _memory_available() -> int:
 
 def archive_savings(identity: RepoIdentity, workflow_id: str, document: JsonObject) -> list:
     """Bind each retained measured evaluation run to external files its run read, stored once by content."""
-    stored = {}
+    stored, digests = {}, {}
     for entry in document["evaluation"].values():
-        if entry.get("measured") is not True or "measuring" in (run := document["runs"][entry["runIndex"]]) or entry["id"] not in run.get("counts", {}):
+        run = document["runs"][entry["runIndex"]]
+        if entry.get("measured") is not True or entry["id"] not in run.get("counts", {}):
             continue
-        reads = {name for arm in run["arms"] for name in arm.get("reads", ()) if not name.startswith(identity.root + os.sep) and os.path.isfile(name)}
+        bound = run.get("measuring", {})
+        reads = {name for arm in run["arms"] for name in arm.get("reads", ())
+                 if name not in bound and not name.startswith(identity.root + os.sep)}
         if not reads:
             continue
-        for path in reads - stored.keys():
-            stored[path] = evidence_write(workflow_id, "measuring-input", {"octets": Path(path).read_bytes().decode("latin1")})
-        run["measuring"] = {path: stored[path].evidence_id for path in reads}
+        for path in reads - digests.keys():
+            if not os.path.isfile(path):
+                digests[path] = None
+                continue
+            data = Path(path).read_bytes()
+            stored[path] = evidence_write(workflow_id, "measuring-input", {"octets": data.decode("latin1")})
+            digests[path] = hashlib.sha256(data).hexdigest()
+        frozen = _bound(identity, run, workflow_id) | {path: digests[path] for path in reads}
+        if any(_input_identity(identity, run["execution"], arm, recorded=True, archived=frozen) != arm.get("inputs")
+               for arm in run["arms"]):
+            raise WorkflowError("the recorded meter inputs changed before they could be archived: " + run["command"])
+        if additions := reads & stored.keys():
+            run["measuring"] = {**bound, **{path: stored[path].evidence_id for path in additions}}
     return list({write.evidence_id: write for write in stored.values()}.values())
 
 
@@ -1247,9 +1261,7 @@ def _compare_many(identity: RepoIdentity, original: str, candidate: str, probes:
                         differs = _difference(*(doc["values"][0] for doc in docs)) or "different JSON values"
                     else:
                         differs = "structured result evidence unavailable"
-            one_sided = sorted(set(left.get("metrics", {})) ^ set(right.get("metrics", {})))
-            if one_sided or ("metrics" in left) != ("metrics" in right):
-                differs = differs or "WORKFLOW_METRICS on one tree only: " + (", ".join(one_sided) or "the line itself")
+            differs = differs or behavior_map.metric_gap(left, right)
         counts = [arm.get("metrics") for arm in (arms[0], arms[-1])]
         timed_out = any(arm["timedOut"] for arm in arms)
         valid = all(o == "passed" for o in outcomes[len(arms) // 2:]) and not timed_out and outcomes[0] in {"passed", "failed"} and not differs

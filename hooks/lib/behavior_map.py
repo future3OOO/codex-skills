@@ -213,6 +213,23 @@ def has_saving(entry: JsonObject) -> bool:
     return entry.get("measured") is True and "remaining" not in entry and isinstance(entry.get("saving"), dict) and entry["saving"].get("best") is not None
 
 
+def metric_gap(left: JsonObject, right: JsonObject) -> str | None:
+    missing = left.get("metrics", {}).keys() ^ right.get("metrics", {}).keys()
+    if missing or ("metrics" in left) != ("metrics" in right):
+        return "WORKFLOW_METRICS on one tree only: " + (", ".join(sorted(missing)) or "the line itself")
+    return None
+
+
+def _one_sided_report(run: JsonObject, identifier: str) -> bool:
+    """Only the diagnostic schema failed; the original workload measured this item on both trees."""
+    arms = run.get("arms", ())
+    return (not run.get("valid") and not run.get("bindingError") and not run.get("timedOut")
+            and len(arms) == 2 and bool(run.get("differs"))
+            and all(arm["outcome"] == "passed" and not arm.get("protocolError") and identifier in arm.get("metrics", {}) for arm in arms)
+            and run.get("counts", {}).get(identifier) == [arm["metrics"][identifier] for arm in arms]
+            and arms[0].get("resultRef") == arms[1].get("resultRef") and run["differs"] == metric_gap(*arms))
+
+
 def _case_question(entry: JsonObject, *, measured: bool | None = None) -> list[str]:
     """Why a case does not yet hold, each reason with its one fix; a reason that names the case ends with its command."""
     is_measured = (entry.get("measured") is True) if measured is None else measured
@@ -224,7 +241,7 @@ def _case_question(entry: JsonObject, *, measured: bool | None = None) -> list[s
     run = entry.get("comparison", {})
     idx = run.get("runIndex")
     idx_tag = f"runIndex {idx}" if idx is not None else "unrecorded run"
-    if "remaining" in entry and run.get("valid") and run.get("fresh", True):
+    if "remaining" in entry and run.get("fresh", True) and (run.get("valid") or _one_sided_report(run, entry["id"])):
         counts, name = run.get("counts", {}), entry["id"]
         if (own := counts.get(name)) is None:
             return [f"{name} remaining work unmeasured ({idx_tag}): its case reports {', '.join(counts) or 'no counts'}, none keyed {name}; print "
@@ -389,9 +406,9 @@ def retain_evaluation(items: list[JsonObject], required: list[JsonObject], retai
         binders.setdefault(case["comparison"]["command"], set()).add(case["id"])
     present = {entry["id"] for entry in items}
     for entry in required:
-        if _case_question(entry):
+        run = entry.get("comparison", {})
+        if _case_question(entry) and not (entry.get("measured") and _one_sided_report(run, entry["id"])):
             continue
-        run = entry["comparison"]
         command, key = run["command"], case_key(entry["id"], run)
         related = {name: case_key(old["id"], prior) for name, old in retained.items()
                    if (prior := runs[old["runIndex"]])["command"] == command and
@@ -443,6 +460,10 @@ def retain_savings(
             return Counter(json.dumps(v, sort_keys=True) for v in narrower) <= Counter(json.dumps(v, sort_keys=True) for v in wider)
         return wider == narrower
 
+    def capture(run):
+        keys = tuple(arm.get("key") for arm in run["arms"])
+        return run["captureKey"], keys if all(keys) else run["runIndex"]
+
     def covers(older_run: JsonObject, new_run: JsonObject, oid: str, old_ref) -> bool:
         if older_run["originalTree"] != new_run["originalTree"]:
             return False
@@ -456,36 +477,34 @@ def retain_savings(
             newer, older = (once(("ref", ref), lambda ref=ref: result(ref)) for ref in (after_ref, old_ref))
             if older is None or not contains(newer, older):
                 return False
-        if not older_run.get("valid") and not older_run.get("bindingError") and older_run["candidateTree"] == new_run["candidateTree"]:
-            # Completing a one-sided report must preserve this item's readings on
-            # both trees. Other counters have their own obligations or are diagnostic.
-            before, after = older_run["arms"], new_run["arms"]
-            prior = older_run.get("counts", {}).get(oid)
-            same_count = prior is not None and prior == new_run.get("counts", {}).get(oid)
-            if (len(before) == len(after) == 2 and before[0].get("metrics", {}).keys() != before[1].get("metrics", {}).keys()
-                and all(a["outcome"] == b["outcome"] == "passed" and a.get("resultRef") == b.get("resultRef")
-                        and not a.get("protocolError") and a.get("metrics", {}).keys() <= b.get("metrics", {}).keys()
-                        and (same_count or a.get("metrics", {}).items() <= b.get("metrics", {}).items())
-                        for a, b in zip(before, after))):
-                return True
-        if (key := older_run["arms"][0].get("key")) and key == new_run["arms"][0].get("key"):
+        # A conditional dependency may be frozen from an earlier tree. These
+        # executions say nothing about differing versions they never exercised.
+        for source, other in ((older_run, new_run), (new_run, older_run)):
+            pins = source.get("measuring", {})
+            other_pins = other.get("measuring", {})
+            if pins and pins != other_pins:
+                unread = set(pins).difference(*(arm.get("reads", ()) for arm in source["arms"]))
+                if any(pins[path] != other_pins.get(path) for path in unread):
+                    return False
+        # The original and candidate can load different meter dependencies.
+        if (older_run["candidateTree"] == new_run["candidateTree"] and len(older_run["arms"]) == len(new_run["arms"])
+                and all(a.get("key") and a["key"] == b.get("key") for a, b in zip(older_run["arms"], new_run["arms"]))):
             return True
         if replay_units is None:
             return False
+
         def observed(run, tree):
             if tree != run["candidateTree"]:
                 if evaluate_tree is None:
                     return None
-                run = once(("scope-tree", run["candidateKey"], tree), lambda: evaluate_tree(run, tree))
+                run = once(("scope-tree", capture(run), tree), lambda: evaluate_tree(run, tree))
                 if not passed_run(run):
                     return None
-            key = tuple(arm.get("key") for arm in run["arms"])
-            if not all(key):
+            keys = tuple(arm.get("key") for arm in run["arms"])
+            if not all(keys):
                 return None
-            return once(("scope", key), lambda: replay_units(run))
+            return once(("scope", keys), lambda: replay_units(run))
 
-        # Compare both meters on common trees. A stale binding may have last
-        # run on a different candidate, whose conditional workload can differ.
         for tree in dict.fromkeys((older_run["candidateTree"], new_run["candidateTree"])):
             before = observed(older_run, tree)
             if before is None:
@@ -493,16 +512,29 @@ def retain_savings(
             after = observed(new_run, tree)
             if after is None or before[0] != after[0] or len(before[1]) != len(after[1]):
                 return False
-            if not all(isinstance(left.get(oid), list) and left[oid] and contains(right.get(oid), left[oid])
-                       for left, right in zip(before[1], after[1])):
+            if not all(isinstance(a.get(oid), list) and a[oid] and contains(b.get(oid), a[oid])
+                       for a, b in zip(before[1], after[1])):
                 return False
         return True
 
+    def rebind(oid, source, replacement, guard=None):
+        proof = live_by_id.get(oid, {}).get("comparison") or {}
+        refs = proof.get("caseRuns", {})
+        old_cmd, new_cmd = source["command"], replacement["command"]
+        if old_cmd not in refs:
+            return
+        live = capture(runs[refs[old_cmd]])
+        same = live == capture(source)
+        if old_cmd != new_cmd and new_cmd in refs and capture(runs[refs[new_cmd]]) == capture(replacement):
+            if same or (guard is not None and (oid, live) in once("frozen-bindings", lambda: {
+                    (e["id"], capture(runs[e["runIndex"]])) for e in retained.values()})):
+                live_by_id[oid]["comparison"] = binding(proof, replacement, {cmd: idx for cmd, idx in refs.items() if cmd != old_cmd})
+                return
+        if guard is not None and same:
+            live_by_id[oid]["comparison"] = binding(proof, guard, {**refs, old_cmd: guard["runIndex"]})
+
     def settle_entry(name: str, older: JsonObject, replacement: JsonObject, *, saving_best=None, saving_tree=None) -> None:
-        oid, drop_cmd = older["id"], runs[older["runIndex"]]["command"]
-        if (lp := (live_by_id.get(oid) or {}).get("comparison")) and drop_cmd != replacement["command"] and {drop_cmd, replacement["command"]} <= set(cr := lp.get("caseRuns", {})):
-            kept = {cmd: idx for cmd, idx in cr.items() if cmd != drop_cmd}
-            live_by_id[oid]["comparison"] = binding(lp, runs[kept[replacement["command"]]], kept)
+        oid, source = older["id"], runs[older["runIndex"]]
         dup = next((k for k, o in retained.items() if o is not older and o["id"] == oid and o["runIndex"] == replacement["runIndex"]), None)
         drop = (dup if name == oid else name) if dup is not None else None
         keep = (older if drop == dup else retained[dup]) if drop is not None else older
@@ -512,6 +544,7 @@ def retain_savings(
                 return
             if floor["best"] < (replacement["counts"][oid][1] if saving_best is None else saving_best):
                 saving_best, saving_tree = floor["best"], floor["tree"]
+        rebind(oid, source, replacement)
         if drop is not None:
             del retained[drop]
         keep["runIndex"] = replacement["runIndex"]
@@ -522,19 +555,43 @@ def retain_savings(
 
     non_measured = [case for case in cases if not case.get("measured")]
     functional_ok = all(green(case) and not _case_question(case) for case in non_measured)
+    by_item: dict[str, list[JsonObject]] = {}
+    incomplete = []
+    for entry, run in (*((c, c["comparison"]) for c in cases), *((e, runs[e["runIndex"]]) for e in retained.values())):
+        if valid_measured_run(entry, run):
+            by_item.setdefault(entry["id"], []).append(runs[run["runIndex"]])
+        elif (functional_ok and "runIndex" in entry and entry.get("measured") and run["candidateTree"] == candidate
+              and _one_sided_report(run, entry["id"])):
+            incomplete.append((entry, run))
+    for oid, group in by_item.items():
+        indexed = {run["runIndex"]: run for run in group}
+        by_item[oid] = [indexed[i] for i in sorted(indexed, reverse=True)]
+    # A complete report can corroborate the old workload's own reading on these
+    # trees. Keep that workload frozen. Only covers() can replace its capture.
+    repaired = False
+    for entry, old in incomplete:
+        oid = entry["id"]
+        replacement = next((r for r in by_item.get(oid, ()) if r["originalTree"] == old["originalTree"]
+                            and len(r["arms"]) == 2 and r["counts"][oid] == old["counts"][oid]
+                            and all(a.get("resultRef") == b.get("resultRef") and a["metrics"].keys() <= b["metrics"].keys()
+                                    for a, b in zip(old["arms"], r["arms"]))), None)
+        if replacement is None:
+            continue
+        guard = {**old, "runIndex": len(runs), "behaviorId": oid, "valid": True, "comparison": "preserved",
+                 "exitCode": 0, "counts": {oid: old["counts"][oid]}}
+        guard["reportCorrection"] = {"difference": guard.pop("differs"), "arms": [arm["key"] for arm in replacement["arms"]]}
+        runs.append(guard)
+        entry["runIndex"] = guard["runIndex"]
+        rebind(oid, old, replacement, guard)
+        repaired = True
+    if repaired:
+        cases = current_cases(items, runs)
     if functional_ok and all(green(case) for case in cases if case.get("measured")):
         for entry in retained.values():
             run, prior = runs[entry["runIndex"]], entry.get("saving")
             if "remaining" not in entry and valid_measured_run(entry, run) and _own_count(entry["id"], run) == "saving" and not (
                     has_saving(entry) and (not _comparable(prior, run, entry["id"]) or run["counts"][entry["id"]][1] >= prior["best"])):
                 earn(entry, run)
-    by_item: dict[str, list[JsonObject]] = {}
-    for entry, run in (*((c, c["comparison"]) for c in cases), *((e, runs[e["runIndex"]]) for e in retained.values())):
-        if valid_measured_run(entry, run):
-            by_item.setdefault(entry["id"], []).append(run)
-    for oid, group in by_item.items():
-        indexed = {run["runIndex"]: run for run in group}
-        by_item[oid] = [indexed[i] for i in sorted(indexed, reverse=True)]
     if functional_ok and evaluate_tree is not None and non_measured:
         passed_on_tree = {(r["command"], r["candidateTree"]) for r in runs if passed_run(r)}
         for older in retained.values():
