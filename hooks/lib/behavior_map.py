@@ -17,6 +17,18 @@ JUDGEMENT_FIELDS = READING_FIELDS | {"kind", "basis", "boundaryInputs", "cases",
 IDENTIFIER = re.compile(r"^[A-Z][A-Z0-9_-]{1,63}$")
 CREATION_SHAPE = '{"authoritativeContract":"text","items":[...]}'
 UPDATE_SHAPE = '{"items":[...],"removed":["BM_X"]}'
+_RULE_FIELDS = ("remaining", "dependsOn", "assert", "assertFiles")
+
+
+def _with_rules(entry: JsonObject, source: JsonObject, *, include_kind: bool = False) -> JsonObject:
+    """Project live rule fields (`remaining`, `dependsOn`, `assert`, `assertFiles`) onto a proof or retained entry."""
+    out = {k: v for k, v in entry.items() if k not in _RULE_FIELDS}
+    if include_kind:
+        out["kind"] = source.get("kind")
+    for field in _RULE_FIELDS:
+        if field in source:
+            out[field] = copy.deepcopy(source[field])
+    return out
 
 
 def parse_input(value: object, *, creation: bool = False) -> JsonObject:
@@ -28,7 +40,7 @@ def parse_input(value: object, *, creation: bool = False) -> JsonObject:
             raise ValueError(f"preflight document has unknown sections: {', '.join(sorted(unknown))}; expected {CREATION_SHAPE}")
         if "items" in value and "behaviorMap" in value:
             raise ValueError(f"ambiguous preflight map: supply items or legacy behaviorMap, not both; expected {CREATION_SHAPE}")
-        return {"authoritativeContract": value.get("authoritativeContract"), "items": value["items"] if "items" in value else value.get("behaviorMap")}
+        return {"authoritativeContract": value.get("authoritativeContract"), "items": value.get("items", value.get("behaviorMap"))}
     if isinstance(value, list):
         return {"items": value}
     if not isinstance(value, dict) or not value or (set(value) - {"items", "behaviorMap", "added", "removed"}):
@@ -36,10 +48,10 @@ def parse_input(value: object, *, creation: bool = False) -> JsonObject:
     if "behaviorMap" in value and ("items" in value or "added" in value):
         raise ValueError(f"ambiguous tdd-map input: use canonical {UPDATE_SHAPE} (not behaviorMap with items/added)")
     parts = [value[key] for key in ("items", "behaviorMap", "added") if key in value]
-    return {
-        **({"items": [e for p in parts for e in p] if all(isinstance(p, list) for p in parts) else next(p for p in parts if not isinstance(p, list))} if parts else {}),
-        **({"removed": value["removed"]} if "removed" in value else {}),
-    }
+    out: JsonObject = {"removed": value["removed"]} if "removed" in value else {}
+    if parts:
+        out["items"] = [e for p in parts for e in p] if all(isinstance(p, list) for p in parts) else next(p for p in parts if not isinstance(p, list))
+    return out
 
 
 def _text(value: object) -> str | None:
@@ -306,38 +318,45 @@ class Issue(NamedTuple):
         return self.message + index + (": " + (command or self.command) if self.command else "")
 
 
+def _assert_run_issue(entry: JsonObject, run: JsonObject, is_measured: bool) -> Issue | None:
+    """Shared prerequisite check before an `assert` command can judge a run."""
+    idx, arms, cmd = run.get("runIndex"), run.get("arms", ()), run.get("command", "")
+    if run.get("bindingError") or run.get("timedOut") or len(arms) != 2 or any(a.get("protocolError") for a in arms):
+        return Issue("no current valid command comparison" + RERUN, "measure", idx, cmd, bool(run.get("measuring")))
+    if arms[-1].get("outcome") != "passed":
+        return Issue(f"candidate command {arms[-1].get('outcome')}; change the code so the case passes", command=cmd)
+    if (entry.get("kind") == "preservation" or is_measured) and arms[0].get("outcome") != "passed":
+        return Issue(f"it fails on the original: fix the case; {CORRECT}", command=cmd)
+    return None
+
+
 def _proof_issue(entry: JsonObject, run: JsonObject, is_measured: bool, *, check_count: bool = True) -> Issue | None:
     """Sole owner of per-requirement proof judgment on a recorded run (excluding map metadata and numeric ceilings)."""
-    idx, arms, guard, protected = run.get("runIndex"), run.get("arms", ()), bool(entry.get("guard")), has_saving(entry)
+    idx, arms, guard, protected, cmd = run.get("runIndex"), run.get("arms", ()), bool(entry.get("guard")), has_saving(entry), run.get("command", "")
     if entry.get("assert") and not guard:
-        if run.get("bindingError") or run.get("timedOut") or len(arms) != 2 or any(a.get("protocolError") for a in arms):
-            return Issue("no current valid command comparison" + RERUN, "measure", idx, run.get("command", ""), bool(run.get("measuring")))
-        if arms[-1].get("outcome") != "passed":
-            return Issue(f"candidate command {arms[-1].get('outcome')}; change the code so the case passes", command=run["command"])
-        if (entry.get("kind") == "preservation" or is_measured) and arms[0].get("outcome") != "passed":
-            return Issue(f"it fails on the original: fix the case; {CORRECT}", command=run["command"])
+        if pre := _assert_run_issue(entry, run, is_measured):
+            return pre
         if is_measured and not _workload_measured(run, entry["id"], require_all_metrics=True):
             if gap := metric_gap(*arms):
                 return Issue(f"results differ at {gap}; print each count on both trees, a zero included", index=idx)
-            return Issue("no current valid command comparison" + RERUN, "measure", idx, run.get("command", ""), bool(run.get("measuring")))
+            return Issue("no current valid command comparison" + RERUN, "measure", idx, cmd, bool(run.get("measuring")))
         if errs := work_errors(run):
-            return Issue("; ".join(errs), index=idx, command=run["command"])
+            return Issue("; ".join(errs), index=idx, command=cmd)
         verdict = assertion_verdict(entry, run)
         if not verdict or verdict.get("fresh") is False:
-            return Issue("assertion needs evaluation" + RERUN, "measure", idx, run["command"], bool(run.get("measuring")))
+            return Issue("assertion needs evaluation" + RERUN, "measure", idx, cmd, bool(run.get("measuring")))
         if verdict.get("error"):
-            return Issue(f"assertion error: {verdict['error']}", index=idx, command=run["command"])
+            return Issue(f"assertion error: {verdict['error']}", index=idx, command=cmd)
         if not verdict.get("passed"):
-            return Issue(f"assertion failed: {verdict.get('detail') or 'non-zero exit'}", index=idx, command=run["command"])
+            return Issue(f"assertion failed: {verdict.get('detail') or 'non-zero exit'}", index=idx, command=cmd)
         if entry.get("kind") == "contract" and not is_measured and arms[0].get("outcome") == "passed" and arms[0].get("resultRef") == arms[-1].get("resultRef"):
-            return Issue("contract assertion passed but original and candidate observations are identical; change the code or case", index=idx, command=run["command"])
+            return Issue("contract assertion passed but original and candidate observations are identical; change the code or case", index=idx, command=cmd)
         return None
     if metric_only(entry, run, is_measured):
         return None
     if guard:
-        if run.get("differs"):
-            return Issue("results differ at " + str(run["differs"]), index=idx)
-        return Issue("retained workload guard did not produce a valid measurement" + RERUN, "measure", idx, run.get("command", ""), bool(run.get("measuring")))
+        return (Issue("results differ at " + str(run["differs"]), index=idx) if run.get("differs")
+                else Issue("retained workload guard did not produce a valid measurement" + RERUN, "measure", idx, cmd, bool(run.get("measuring"))))
     if run.get("differs"):
         refs = run.get("resultRefs", [])
         detail = f" (resultRef expected {refs[0]} vs observed {refs[1]})" if len(refs) == 2 else ""
@@ -421,12 +440,7 @@ def _question(entry: JsonObject, proofs: list[JsonObject], measured: tuple[str, 
     reasons, is_measured = [], (entry["id"] in measured or entry.get("measured") is True)
     for proof in candidates:
         run = proof["comparison"]
-        base = {k: v for k, v in proof.items() if k not in ("dependsOn", "assert", "assertFiles")}
-        issue = _case_issue({**base, "kind": entry.get("kind"),
-                             **({"remaining": entry["remaining"]} if "remaining" in entry else {}),
-                             **({"dependsOn": entry["dependsOn"]} if "dependsOn" in entry else {}),
-                             **({"assert": entry["assert"]} if "assert" in entry else {}),
-                             **({"assertFiles": entry["assertFiles"]} if "assertFiles" in entry else {})}, measured=is_measured)
+        issue = _case_issue(_with_rules(proof, entry, include_kind=True), measured=is_measured)
         if issue:
             reasons.append(issue)
             if issue.runnable or issue.action in {"ceiling", "metric"}:
@@ -437,10 +451,7 @@ def _question(entry: JsonObject, proofs: list[JsonObject], measured: tuple[str, 
     if is_measured and not any(issue.runnable or issue.action in {"ceiling", "metric"} for issue in reasons) and not any(
             _own_count(entry["id"], run, entry.get("remaining"))
             or len(run["arms"]) == 4 and original_outcome(run) == "failed" and run["valid"]
-            for proof in candidates if _proof_issue({**proof, "kind": entry.get("kind"),
-                **({"dependsOn": entry["dependsOn"]} if "dependsOn" in entry else {}),
-                **({"assert": entry["assert"]} if "assert" in entry else {}),
-                **({"assertFiles": entry["assertFiles"]} if "assertFiles" in entry else {})},
+            for proof in candidates if _proof_issue(_with_rules(proof, entry, include_kind=True),
                 run := proof["comparison"], is_measured, check_count=False) is None):
         refs = {proof["comparison"]["command"] for proof in candidates}
         shared = any(other["id"] != entry["id"] and other["id"] in measured
@@ -492,12 +503,12 @@ def open_obligations(items: list[JsonObject], evaluation: list[JsonObject] | Non
     eval_reasons = [(entry, [issue]) for entry in (evaluation or []) if (issue := _case_issue(entry))]
     present_ids = {entry["id"] for entry in items}
     open_ids = {name for name, rs in item_reasons.items() if rs} | {entry["id"] for entry, _ in eval_reasons}
-    while newly := {e["id"] for e in items if e["id"] not in open_ids and any(d not in present_ids or d in open_ids for d in (e.get("dependsOn") or ()))}:
+    unmet = lambda dep: dep not in present_ids or dep in open_ids
+    while newly := {e["id"] for e in items if e["id"] not in open_ids and any(map(unmet, e.get("dependsOn", ())))}:
         open_ids |= newly
     for entry in items:
-        if not item_reasons[entry["id"]] and (deps := entry.get("dependsOn")):
-            item_reasons[entry["id"]] = [Issue(f"prerequisite missing: {d}" if d not in present_ids else f"prerequisite open: {d}")
-                                         for d in deps if d not in present_ids or d in open_ids]
+        if not item_reasons[entry["id"]]:
+            item_reasons[entry["id"]] = [Issue(f"prerequisite {'open' if d in present_ids else 'missing'}: {d}") for d in entry.get("dependsOn", ()) if unmet(d)]
     for group, retained in ((items, False), (evaluation or [], True)):
         rows = [(entry, item_reasons[entry["id"]]) for entry in group] if not retained else eval_reasons
         for entry, reasons in rows:
@@ -583,16 +594,7 @@ def retain_savings(
     live_by_id = {entry["id"]: entry for entry in items}
     for name, entry in list(retained.items()):
         if (live := live_by_id.get(entry["id"])) is not None:
-            entry.update(remaining=live["remaining"]) if "remaining" in live else entry.pop("remaining", None)
-            entry.update(dependsOn=list(live["dependsOn"])) if "dependsOn" in live else entry.pop("dependsOn", None)
-            if "assert" in live:
-                entry["assert"] = live["assert"]
-            else:
-                entry.pop("assert", None)
-            if "assertFiles" in live:
-                entry["assertFiles"] = copy.deepcopy(live["assertFiles"])
-            else:
-                entry.pop("assertFiles", None)
+            retained[name] = (entry := _with_rules(entry, live))
         if not has_saving(entry):
             entry.pop("saving", None)
     cases, loaded = current_cases(items, runs), {}
@@ -917,7 +919,6 @@ def comparison_view(run: JsonObject, *, detail: bool = False, show_output: bool 
     failed = next((arm for arm in arms if arm.get("outcome") != "passed"), None) if detail and show_output else None
     return {"comparison": run.get("comparison", "incomplete"), "valid": run.get("valid", False),
             "runIndex": run.get("runIndex"), "command": run.get("command"),
-            **({"behaviorId": run["behaviorId"]} if detail and run.get("behaviorId") else {}),
             **{key: run[key] for key in ("differs", "counts") if run.get(key)},
             **({"failedOnSameCode": True} if run.get("failedOnSameCode") else {}),
             "probeTree": run.get("probeTree"),
@@ -980,26 +981,17 @@ def settle_finding_proof(
         open_obligations(items, evaluation, cases, measured=measured, work=blocked)
         failed: set[tuple[str, str]] = set()
         for case in cases:
-            if case["id"] not in check_items or case["id"] in blocked:
+            if (cid := case["id"]) not in check_items or cid in blocked:
                 continue
             run = case["comparison"]
-            if not _case_question(case):
-                sources = []
-                if ref := run["arms"][-1].get("resultRef"):
-                    values = (read_doc(ref) or {}).get("values") or ()
-                    if len(values) == 1 and isinstance(values[0], dict):
-                        sources.append(values[0])
-                if isinstance((verdict := assertion_verdict(case, run)), dict) and isinstance(verdict.get("checks"), dict):
-                    sources.append(verdict["checks"])
-                for mapping in sources:
-                    for key, value in mapping.items():
-                        if value is False or value is None or value in ("failed", "error"):
-                            failed.add((case["id"], key))
-                        else:
-                            passed.setdefault(case["id"], set()).add(key)
+            vals = (read_doc(ref) or {}).get("values") or () if (ref := run["arms"][-1].get("resultRef")) else ()
+            verdict = assertion_verdict(case, run) or {}
+            for mapping in (*(vals if len(vals) == 1 and isinstance(vals[0], dict) else ()),
+                            *(m for m in (verdict.get("checks"),) if isinstance(m, dict))):
+                for key, value in mapping.items():
+                    (failed.add((cid, key)) if value is False or value is None or value in ("failed", "error") else passed.setdefault(cid, set()).add(key))
         for name, key in failed:
-            if name in passed:
-                passed[name].discard(key)
+            passed.get(name, set()).discard(key)
     updates: dict[tuple[str, str], JsonObject] = {}
     for orig in owed:
         entry = copy.deepcopy(orig)
@@ -1009,8 +1001,7 @@ def settle_finding_proof(
                 entry.pop("proof", None)
         if required := entry.get("requiredChecks") or entry.get("checks"):
             entry["requiredChecks"] = required
-            left = {n: rem for n, names in required.items() if (rem := [c for c in names if c not in passed.get(n, ())])}
-            if left:
+            if left := {n: rem for n, names in required.items() if (rem := [c for c in names if c not in passed.get(n, ())])}:
                 entry.update(checks=left, status="pending")
                 entry.pop("settledTree", None)
             else:

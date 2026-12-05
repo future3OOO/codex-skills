@@ -55,33 +55,6 @@ def stamp_assertions(identity: RepoIdentity, items: list[JsonObject], scratch: s
             item["assertFiles"] = _assert_digests(identity, str(item["assert"]), scratch)
 
 
-def _assert_reads(trace_path: Path, offset: int, skip_roots: tuple[str, ...], root_pid: str | None = None) -> list[str]:
-    """Non-system files read by an assertion command (and its descendants), excluding anything it wrote."""
-    try:
-        with trace_path.open("rb") as stream:
-            stream.seek(offset)
-            text = stream.read().decode("utf-8", errors="surrogateescape")
-    except OSError:
-        return []
-    reads, written, pids = set(), set(), ({root_pid} if root_pid else None)
-    for line in text.splitlines():
-        if pids is not None:
-            parts = line.split(None, 2)
-            if len(parts) < 3 or parts[0] not in pids:
-                continue
-            if child := re.search(r"(?:clone3?|fork|vfork)\(.*\)\s+=\s+(\d+)$", parts[2]):
-                pids.add(child[1])
-                continue
-        if not (opened := re.search(r"= \d+<(/.*)>$", line)):
-            continue
-        path = opened[1]
-        if any(flag in line for flag in ("O_WRONLY", "O_TRUNC", "O_EXCL")):
-            written.add(path)
-        elif ("O_RDONLY" in line or "O_RDWR" in line) and path not in written and not path.startswith(skip_roots) and os.path.isfile(path):
-            reads.add(path)
-    return cr._read_paths(sorted(reads))
-
-
 def _evaluate_assertions(identity: RepoIdentity, state: JsonObject, items: list[JsonObject], runs: list[JsonObject],
                          evaluation: JsonObject, read_doc, *, approvals=frozenset(), declared=False) -> bool:
     """Run declared `assert` commands against recorded observations without re-running workloads."""
@@ -89,6 +62,15 @@ def _evaluate_assertions(identity: RepoIdentity, state: JsonObject, items: list[
     live_by_id = {entry["id"]: entry for entry in items}
     sys_skip = ("/usr/", "/lib/", "/lib64/", "/etc/", "/proc/", "/sys/", "/dev/",
                 os.path.realpath(sys.prefix) + os.sep, os.path.realpath(sys.base_prefix) + os.sep)
+    def record(run: JsonObject, eid: str, verdict: JsonObject) -> None:
+        nonlocal changed
+        if (run.get("assertions") or {}).get(eid) != verdict:
+            run.setdefault("assertions", {})[eid] = verdict
+            changed = True
+    key_for = lambda cmd_text, digests, arms: hashlib.sha256(json.dumps(
+        [str(cmd_text), sorted(digests.items()), arms[0].get("outcome"), arms[-1].get("outcome"),
+         arms[0].get("resultRef"), arms[-1].get("resultRef"), arms[0].get("metrics"), arms[-1].get("metrics")],
+        sort_keys=True).encode()).hexdigest()[:16]
     cases = ([{**e, "comparison": r} for e in items if e.get("assert") for r in runs if r["command"] in e.get("cases", ())]
              if declared else behavior_map.current_cases(items, runs))
     for entry in (*cases, *({**e, "comparison": runs[e["runIndex"]]} for e in evaluation.values())):
@@ -97,27 +79,20 @@ def _evaluate_assertions(identity: RepoIdentity, state: JsonObject, items: list[
             continue
         seen.add(pair)
         run = runs[bound["runIndex"]]
-        arms = run.get("arms", ())
-        if (run.get("bindingError") or run.get("timedOut") or len(arms) != 2 or any(a.get("protocolError") for a in arms)
-                or arms[-1].get("outcome") != "passed" or ((entry.get("kind") == "preservation" or entry.get("measured")) and arms[0].get("outcome") != "passed")):
+        if behavior_map._assert_run_issue(entry, run, entry.get("measured") is True):
             continue
+        arms = run["arms"]
         _, cmd, assignments, _ = parse_case_command(identity, str(cmd_text), scratch, require=True)
-        digests = _assert_digests(identity, str(cmd_text), scratch)
-        live = live_by_id.get(entry["id"])
+        digests, live = _assert_digests(identity, str(cmd_text), scratch), live_by_id.get(entry["id"])
         expected = live.get("assertFiles") if isinstance(live, dict) and live.get("assert") == cmd_text and isinstance(live.get("assertFiles"), dict) else entry.get("assertFiles")
         if isinstance(expected, dict):
             observed = {**digests, **{p: cr._read_digest(p) for p in expected.keys() - digests.keys()}}
             if observed != expected:
-                verdict = {"command": str(cmd_text), "key": "", "passed": False,
-                           "error": "approved assertion input changed on disk; restore it or ask the advisor via tdd --reject"}
-                if (run.get("assertions") or {}).get(entry["id"]) != verdict:
-                    run.setdefault("assertions", {})[entry["id"]] = verdict
-                    changed = True
+                record(run, entry["id"], {"command": str(cmd_text), "key": "", "passed": False,
+                                          "error": "approved assertion input changed on disk; restore it or ask the advisor via tdd --reject"})
                 continue
             digests = observed
-        key = hashlib.sha256(json.dumps([str(cmd_text), sorted(digests.items()), arms[0].get("outcome"), arms[-1].get("outcome"),
-                                         arms[0].get("resultRef"), arms[-1].get("resultRef"), arms[0].get("metrics"), arms[-1].get("metrics")], sort_keys=True).encode()).hexdigest()[:16]
-        prior = (run.get("assertions") or {}).get(entry["id"])
+        key, prior = key_for(cmd_text, digests, arms), (run.get("assertions") or {}).get(entry["id"])
         if isinstance(prior, dict) and prior.get("command") == str(cmd_text) and prior.get("key") == key and not prior.get("error"):
             continue
         side = lambda arm: {"outcome": arm.get("outcome"), "metrics": arm.get("metrics", {}),
@@ -127,58 +102,36 @@ def _evaluate_assertions(identity: RepoIdentity, state: JsonObject, items: list[
         with tempfile.TemporaryDirectory() as td:
             obs_path = Path(td) / "observation.json"
             obs_path.write_bytes(obs_bytes)
-            inherited = os.environ.get("CODEX_WORKFLOW_EXEC_TRACE")
-            trace_path = Path(inherited) if inherited else Path(td) / "assert.trace"
-            offset = trace_path.stat().st_size if inherited and trace_path.exists() else 0
-            run_cmd = cmd if inherited else ["strace", "-f", "--seccomp-bpf", "-qq", "-e", "trace=open,openat,openat2",
-                                             "-e", "status=successful", "-y", "-s", "0", "-o", str(trace_path), "--", *cmd]
             try:
-                child = subprocess.Popen(run_cmd, cwd=td, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                         env={**os.environ, **assignments, "WORKFLOW_OBSERVATION": str(obs_path)})
-                try:
-                    raw_out, raw_err = child.communicate(obs_bytes, timeout=MAX_CASE_SECONDS)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-                    child.communicate()
-                    raise
+                rc, out, err, read_files = cr.run_traced_reads(
+                    cmd, cwd=Path(td), env={**os.environ, **assignments, "WORKFLOW_OBSERVATION": str(obs_path)},
+                    stdin=obs_bytes, timeout=MAX_CASE_SECONDS, skip_roots=(*sys_skip, os.path.realpath(td) + os.sep))
             except (OSError, subprocess.TimeoutExpired) as exc:
-                verdict = {"command": str(cmd_text), "key": key, "passed": False, "error": str(exc)}
-            else:
-                if isinstance(expected, dict):
-                    skip_roots = (*sys_skip, os.path.realpath(td) + os.sep)
-                    new_reads = {p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
-                                 for p in _assert_reads(trace_path, offset, skip_roots, str(child.pid) if inherited else None)
-                                 if p not in expected and Path(p).is_file()}
-                    if new_reads and entry["id"] not in approvals:
-                        verdict = {"command": str(cmd_text), "key": key, "passed": False,
-                                   "error": "assertion reads input not bound at approval: " + ", ".join(sorted(new_reads))}
-                        if (run.get("assertions") or {}).get(entry["id"]) != verdict:
-                            run.setdefault("assertions", {})[entry["id"]] = verdict
-                            changed = True
-                        continue
-                    if new_reads:
-                        expected.update(new_reads)
-                        digests.update(new_reads)
-                        if isinstance(live, dict) and live.get("assert") == cmd_text and isinstance(live.get("assertFiles"), dict):
-                            live["assertFiles"].update(new_reads)
-                        for ev in evaluation.values():
-                            if ev["id"] == entry["id"] and ev.get("assert") == cmd_text and isinstance(ev.get("assertFiles"), dict):
-                                ev["assertFiles"].update(new_reads)
-                        key = hashlib.sha256(json.dumps([str(cmd_text), sorted(digests.items()), arms[0].get("outcome"), arms[-1].get("outcome"),
-                                                         arms[0].get("resultRef"), arms[-1].get("resultRef"), arms[0].get("metrics"), arms[-1].get("metrics")], sort_keys=True).encode()).hexdigest()[:16]
-                out = raw_out.decode("utf-8", "replace")
-                checks = next((json.loads(line.split("WORKFLOW_RESULT=", 1)[1]) for line in reversed(out.splitlines())
-                               if line.startswith("WORKFLOW_RESULT=")), None) if child.returncode == 0 else None
-                lines = (raw_err.decode("utf-8", "replace") + "\n" + out).strip().splitlines()
-                verdict = {"command": str(cmd_text), "key": key, "passed": child.returncode == 0,
-                           **({"detail": lines[-1][:240]} if child.returncode != 0 and lines else {}),
-                           **({"checks": checks} if isinstance(checks, dict) else {})}
-        run.setdefault("assertions", {})[entry["id"]] = verdict
-        changed = True
+                record(run, entry["id"], {"command": str(cmd_text), "key": key, "passed": False, "error": str(exc)})
+                continue
+            if isinstance(expected, dict):
+                new_reads = {p: hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in read_files if p not in expected and Path(p).is_file()}
+                if new_reads and entry["id"] not in approvals:
+                    record(run, entry["id"], {"command": str(cmd_text), "key": key, "passed": False,
+                                              "error": "assertion reads input not bound at approval: " + ", ".join(sorted(new_reads))})
+                    continue
+                if new_reads:
+                    expected.update(new_reads)
+                    digests.update(new_reads)
+                    for holder in (live, *evaluation.values()):
+                        if isinstance(holder, dict) and holder.get("id") == entry["id"] and holder.get("assert") == cmd_text and isinstance(holder.get("assertFiles"), dict):
+                            holder["assertFiles"].update(new_reads)
+                    key = key_for(cmd_text, digests, arms)
+            checks = next((json.loads(line.split("WORKFLOW_RESULT=", 1)[1]) for line in reversed(out.splitlines())
+                           if line.startswith("WORKFLOW_RESULT=")), None) if rc == 0 else None
+            lines = (err + "\n" + out).strip().splitlines()
+            record(run, entry["id"], {"command": str(cmd_text), "key": key, "passed": rc == 0,
+                                      **({"detail": lines[-1][:240]} if rc != 0 and lines else {}),
+                                      **({"checks": checks} if isinstance(checks, dict) else {})})
     return changed
 
 
-def _settle_document(identity: RepoIdentity, state: JsonObject, document: JsonObject, candidate: str, *, accepted=(), approvals=frozenset()) -> dict[tuple[str, str], JsonObject]:
+def _settle_document(identity: RepoIdentity, state: JsonObject, document: JsonObject, candidate: str, *, accepted=(), approvals=frozenset(), run_asserts: bool = True) -> dict[tuple[str, str], JsonObject]:
     """Run equivalence, replay, proof-check settlement, and input-archiving in TDD outside the ledger write lock."""
     items = behavior_map.recorded_map(document) or []
     retired = behavior_map.retired_keys(state)
@@ -186,7 +139,8 @@ def _settle_document(identity: RepoIdentity, state: JsonObject, document: JsonOb
         document["evaluation"] = behavior_map.evaluation_map(state, evidence_document(identity, state.get("tddEvidence")))
     staged = _EXECUTION.get().setdefault("resultEvidence", {})
     read_doc = lambda ref: (staged[ref].document if ref in staged else evidence_document(identity, ref))
-    _evaluate_assertions(identity, state, items, document["runs"], document["evaluation"], read_doc, approvals=approvals)
+    if run_asserts:
+        _evaluate_assertions(identity, state, items, document["runs"], document["evaluation"], read_doc, approvals=approvals)
     behavior_map.retain_evaluation(items, None, document["evaluation"], document["runs"], retired)
     behavior_map.retain_savings(
         document["evaluation"], items, document["runs"], candidate,
@@ -286,9 +240,13 @@ def _run_change(identity: RepoIdentity, maintained: list[JsonObject], change: ob
     if error:
         return {"kind": "change", "error": error}
     if broken:
+        owners_by_idx: dict[int, list[str]] = {}
+        for entry in maintained:
+            owners_by_idx.setdefault(entry["comparison"]["runIndex"], []).append(entry["id"])
         names = {}
         for run, _ in broken:
-            names.setdefault(run["command"], []).append(behavior_map.case_key(run.get("behaviorId") or "-", run))
+            for owner_id in dict.fromkeys(owners_by_idx.get(run.get("runIndex")) or ["-"]):
+                names.setdefault(run["command"], []).append(behavior_map.case_key(owner_id, run))
         return {"kind": "change", "applied": after == candidate, "candidate": "failed",
                 "failure": "the change breaks bound cases: " + "; ".join(", ".join(keys) + " " + command for command, keys in names.items())
                            + "\n" + str(broken[0][1].get("output") or "")[-800:]}
@@ -741,11 +699,12 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
     parser.add_argument("--retire", action="append", nargs="+", default=[], metavar="CASE [CASE ...] | ITEM COMMAND", help="retire recorded cases by caseKey or item+command")
     parser.add_argument("--as", dest="author", choices=("review", "final"), help="reviewer verdict/withdrawal or final advisor cause recording")
     parser.add_argument("--input", help="with --as review --verdict: verdict JSON file")
-    parser.add_argument("--behavior-id", action="append", default=[], help="map item for trailing command or selective replay")
+    parser.add_argument("--behavior-id", action="append", nargs="+", default=[], metavar="ITEM", help="map item(s) for trailing command or selective replay")
     parser.add_argument("--case", action="append", nargs="+", default=[], metavar="ITEM[,ITEM] COMMAND | ITEM:COMMAND", help="additive case declaration; '-' is unbound")
     parser.add_argument("--support", action="append", default=[], help="in-checkout test file overlaid on candidate bytes")
     parser.add_argument("--correct", action="append", nargs="+", default=[], metavar="ITEM[,ITEM] [DECLARATION] COMMAND", help="replace explicit OLD, exact match, or sole non-holding binding")
     args = parser.parse_args(values[:dash])
+    args.behavior_id = [name for group in args.behavior_id for word in group for name in word.split(",") if name]
     parsed_cases = []
     for words in args.case:
         if len(words) > 2:
@@ -827,7 +786,7 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
             del receipt["phase"]
             unresolved = [entry for entry in state.get("findingStates", []) if entry["stage"] == "code-review" and entry["producer"] == "code-review" and _finding_unresolved(entry)]
             delivered = {finding["id"] for finding in execution["findings"]}
-            waiting = [entry["findingId"] for entry in unresolved if not entry.get("decision") and (candidate in entry.get("bindings", {}).values() or entry.get("proof"))]
+            waiting = [entry["findingId"] for entry in unresolved if not entry.get("decision") and (candidate in entry.get("bindings", {}).values() or ws._finding_owed(entry))]
             owed = [entry["findingId"] for entry in unresolved if entry["findingId"] not in {*waiting, *delivered}]
             if action != "code-review" and not repair:
                 receipt["leadNext"] = step
@@ -867,8 +826,11 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
     prot_keys: set[str] = set()
     correct_filter = None
     if args.correct:
-        correct_ids = args.correct[0].split(",")
-        replaced, corrected = args.correct[1:-1], args.correct[-1]
+        first, replaced, corrected = args.correct[0], args.correct[1:-1], args.correct[-1]
+        if not replaced and ":" in first and behavior_map.IDENTIFIER.fullmatch(first.partition(":")[0]):
+            correct_ids, replaced = [first.partition(":")[0]], [first]
+        else:
+            correct_ids = first.split(",")
         try:
             bound_new = parse_case_command(identity, corrected, scratch)[3]
         except ValueError:
@@ -896,7 +858,8 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
                     refresh_proof(identity, recorded_cases, workflow_id)
                 all_cmds = (*declared, *dict.fromkeys(case["comparison"]["command"] for case in recorded_cases))
                 nonholding = [*declared, *(c["comparison"]["command"] for c in recorded_cases if behavior_map._case_question(c))]
-                chosen = (next((cmd for cmd in all_cmds if _cmd_id(identity, cmd, scratch) == new_id), None)
+                chosen = (nonholding[0] if len(nonholding) == 1 and _cmd_id(identity, nonholding[0], scratch) != new_id else None) or (
+                          next((cmd for cmd in all_cmds if _cmd_id(identity, cmd, scratch) == new_id), None)
                           or (all_cmds[0] if len(all_cmds) == 1 else nonholding[0] if len(nonholding) == 1 else None))
                 decl_match = chosen if chosen in declared else None
                 ret_keys = [behavior_map.case_key(identifier, c["comparison"]) for c in recorded_cases if decl_match is None and c["comparison"]["command"] == chosen]
@@ -926,13 +889,13 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
     if not specs and not args.correct:
         if set(args.behavior_id) - target_ids:
             raise WorkflowError("unknown Behavior Map item")
-        selected = [(entry, {k: v for k, v in case["comparison"].items() if k != "measuring"})
+        selected = [(entry, {k: v for k, v in case["comparison"].items() if k != "measuring"}, True)
                     for entry in target_items for case in behavior_map.current_cases([entry], runs, retired)
                     if due is None or (case["comparison"]["runIndex"], False) in due]
         if args.support:
             names = {_repo_rel(identity, name) for name in args.support}
-            owners = {entry["id"] for entry, _ in selected}
-            targets = {probe["runIndex"] for _, probe in selected} | {entry["runIndex"] for entry in evaluation.values() if entry["id"] in owners}
+            owners = {entry["id"] for entry, _, _ in selected} | {e["id"] for e in evaluation.values() if not args.behavior_id or e["id"] in args.behavior_id}
+            targets = {probe["runIndex"] for _, probe, _ in selected} | {entry["runIndex"] for entry in evaluation.values() if entry["id"] in owners}
             eligible = set()
             for index in targets:
                 probe = runs[index]
@@ -943,7 +906,7 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
                 support_overrides[index] = {**probe, "support": [*support, *sorted((names & inputs) - declared_sup)]}
             if names - eligible:
                 raise WorkflowError("recorded replay support must name a captured test or command input; supply a command to capture new support")
-            selected = [(entry, support_overrides[probe["runIndex"]]) for entry, probe in selected]
+            selected = [(entry, support_overrides[probe["runIndex"]], is_live) for entry, probe, is_live in selected]
     inventory = _probe_files([], identity, args.support or []) if specs or drafted else None
     refused, asked, captures, captured_pairs = [], [], {}, set()
     for identifier, value in dict.fromkeys([*specs, *drafted]):
@@ -964,16 +927,15 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
             entry["cases"] = [other for other in entry["cases"] if other != value]
             if not entry["cases"]:
                 del entry["cases"]
-        if entry is not None:
-            captured["behaviorId"] = entry["id"]
         captured_pairs.add((identifier, value))
-        selected.append((entry, captured))
+        selected.append((entry, captured, entry is not None))
         asked += [captured] if (identifier, value) in specs else []
     verified_correct = [key for key, pair in correct_retire.items() if pair in captured_pairs]
     if plain_correct := [key for key in verified_correct if key not in prot_keys]:
         gone.extend(_retire_keys(items, runs, evaluation, plain_correct)[0])
-    named = {(probe.get("behaviorId"), probe["command"]) for _, probe in selected if "runIndex" not in probe}
-    replayed = {probe["runIndex"]: position for position, (_, probe) in enumerate(selected) if "runIndex" in probe}
+    named = {(owner["id"] if owner else None, probe["command"]) for owner, probe, _ in selected if "runIndex" not in probe}
+    replayed = {(owner["id"], probe["runIndex"]): position for position, (owner, probe, is_live) in enumerate(selected)
+                if is_live and owner is not None and "runIndex" in probe}
     again = set()
     for case in behavior_map.current_cases(target_items, runs):
         run, key = case["comparison"], behavior_map.case_key(case["id"], case["comparison"])
@@ -988,20 +950,19 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
         except (ValueError, RuntimeError, OSError) as exc:
             refused.append({"case": source[1], "refused": str(exc), "item": source[0]})
         if captured:
-            captured["behaviorId"] = entry["id"]
             again.add(source)
-        position = replayed.get(run["runIndex"])
+        position = replayed.get((entry["id"], run["runIndex"]))
         if captured and position is not None:
-            selected[position] = (entry, captured)
+            selected[position] = (entry, captured, True)
         elif captured or position is None and key not in retired:
-            selected.append((entry, captured or {k: v for k, v in run.items() if k != "measuring"}))
-    selected_indexes = {(probe.get("runIndex"), "measuring" in probe) for _, probe in selected}
-    replacing = {(probe.get("behaviorId"), probe["command"]) for _, probe in selected if "runIndex" not in probe and not probe["support"]}
+            selected.append((entry, captured or {k: v for k, v in run.items() if k != "measuring"}, True))
+    selected_keys = {(owner["id"] if owner else None, probe.get("runIndex"), "measuring" in probe) for owner, probe, _ in selected}
+    replacing = {(owner["id"] if owner else None, probe["command"]) for owner, probe, _ in selected if "runIndex" not in probe and not probe["support"]}
     corrected_ids = correct_filter[0] if correct_filter else ()
-    selected.extend((None, dict(support_overrides.get(index, runs[index])))
+    selected.extend((frozen, dict(support_overrides.get(index, runs[index])), False)
                     for frozen in evaluation.values() if (due is None or (frozen["runIndex"], bool(runs[frozen["runIndex"]].get("measuring"))) in due) and (not args.behavior_id or frozen["id"] in args.behavior_id)
                     and ((saved := bool(frozen.get("measured"))) or behavior_map.case_key(frozen["id"], runs[frozen["runIndex"]]) not in retired)
-                    and ((index := frozen["runIndex"]), "measuring" in runs[index]) not in selected_indexes
+                    and (frozen["id"], (index := frozen["runIndex"]), "measuring" in runs[index]) not in selected_keys
                     and (saved or (frozen["id"], runs[index]["command"]) not in again | replacing)
                     and (behavior_map.case_key(frozen["id"], runs[index]) not in verified_correct)
                     and (saved and runs[index]["candidateTree"] != candidate and frozen["id"] not in corrected_ids
@@ -1020,9 +981,9 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
             named_ret += [other for other, alike in live.items()
                           if other not in named_ret and (alike["comparison"]["command"], [a["exitCode"] for a in alike["comparison"]["arms"]],
                                                          _unexpected(alike, alike["comparison"], candidate == original)[0]) == (run["command"], exits, row)]
-    kinds = {entry["id"]: entry.get("kind") for entry in (*evaluation.values(), *items)}
-    for _, probe in selected:
-        probe["failing"] = () if kinds.get(probe.get("behaviorId")) == "preservation" else (original,)
+    pres_runs = {(p["runIndex"], "measuring" in p) for o, p, _ in selected if o is not None and o.get("kind") == "preservation" and "runIndex" in p}
+    for owner, probe, _ in selected:
+        probe["failing"] = () if (owner and owner.get("kind") == "preservation") or (probe.get("runIndex"), "measuring" in probe) in pres_runs else (original,)
     edited = {name for name in _changed_entries(identity, original, candidate) if is_test_path(name)}
     recaptured, leaving = {}, set(retiring.values())
     def retake(position: int, probe: JsonObject, read: list[str], arms: list[JsonObject]) -> JsonObject | None:
@@ -1031,28 +992,28 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
         try:
             recaptured[position] = {**_probe_capture(identity, {"command": probe["command"]}, candidate, min(MAX_CASE_SECONDS, probe["timeout"]),
                                                      [*(probe.get("support") or []), *read], None, original, scratch=scratch),
-                                    "behaviorId": probe["behaviorId"], "failing": ()}
+                                    "failing": ()}
         except (ValueError, RuntimeError, OSError):
             return None
         return recaptured[position]
     recapture = {position: (lambda arms, position=position, probe=probe, read=read: retake(position, probe, read, arms))
-                 for position, (entry, probe) in enumerate(selected)
-                 if entry is not None and entry.get("kind") == "preservation" and probe.get("runIndex") not in leaving
+                 for position, (owner, probe, is_live) in enumerate(selected)
+                 if is_live and owner is not None and owner.get("kind") == "preservation" and probe.get("runIndex") not in leaving
                  and not (probe.get("support") and set(probe["support"]).issuperset(edited))
                  and (read := sorted(edited & (set(_command_files(identity, probe)) or set(probe["probeFiles"]))))}
-    compared = _compare_many(identity, original, candidate, [probe for _, probe in selected], runs, recapture=recapture) if selected else []
+    compared = _compare_many(identity, original, candidate, [probe for _, probe, _ in selected], runs, recapture=recapture) if selected else []
     moved = {id(selected[position][1]): probe for position, probe in recaptured.items()}
     asked = [moved.get(id(probe), probe) for probe in asked]
     for position, run in zip(recaptured, compared[len(selected):]):
-        selected[position], compared[position] = (selected[position][0], recaptured[position]), run
+        selected[position], compared[position] = (selected[position][0], recaptured[position], selected[position][2]), run
     del compared[len(selected):]
-    indexes = {(probe["runIndex"], "measuring" in probe): run["runIndex"] for (_, probe), run in zip(selected, compared) if "runIndex" in probe}
+    indexes = {(probe["runIndex"], "measuring" in probe): run["runIndex"] for (_, probe, _), run in zip(selected, compared) if "runIndex" in probe}
     released = []
     asked_ids = set(map(id, asked))
-    keep_named = {*((entry["id"] if entry else None, probe["command"]) for entry, probe in selected if id(probe) in asked_ids),
+    keep_named = {*((owner["id"] if owner else None, probe["command"]) for owner, probe, _ in selected if id(probe) in asked_ids),
                   *((name, case) for name, entry in approved_items(identity, state).items() for case in entry.get("cases", ()))}
-    for (entry, probe), run in zip(selected, compared):
-        if entry is None:
+    for (entry, probe, is_live), run in zip(selected, compared):
+        if not is_live or entry is None:
             continue
         prior = entry.get("comparison", {})
         earlier = runs[prior.get("caseRuns", {}).get(run["command"], run["runIndex"])]
@@ -1109,7 +1070,7 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
                     "candidateTree": candidate, "updatedAt": utc_timestamp(),
                     **({"retired": lapsed} if (lapsed := [*((current or {}).get("retired") or []), *gone]) else {})}
         if finding_updates is None:
-            finding_updates = _settle_document(identity, state, document, candidate)
+            finding_updates = _settle_document(identity, state, document, candidate, run_asserts=False)
         items, evaluation, runs = document["behaviorMap"], document["evaluation"], document["runs"]
         cases = behavior_map.current_cases(items, runs, retired)
         state, _, readiness = commit_tdd(identity, slug, workflow_id, document,
@@ -1124,16 +1085,20 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
         settled_items = settled_doc.get("behaviorMap") or []
         protected_retire.extend(_retire_keys(settled_items, settled_runs, settled_eval, [k for k in verified_correct if k in prot_keys])[1])
     rows, baseline = [], candidate == original
-    bound = {case["comparison"]["runIndex"] for case in cases}
-    reported = {run["runIndex"]: (entry, run) for (entry, probe), run in zip(selected, compared) if entry is None or run["runIndex"] in bound}
-    called = {run["runIndex"] for (_, probe), run in zip(selected, compared) if args.behavior_id or id(probe) in asked_ids or update is not None}
-    recorded_runs = {frozen["runIndex"]: (frozen, runs[frozen["runIndex"]]) for frozen in evaluation.values()
+    live_owners = {owner["id"] for owner, _, is_live in selected if is_live and owner is not None}
+    called = {(owner["id"] if owner else "-", run["runIndex"])
+              for (owner, probe, is_live), run in zip(selected, compared)
+              if (args.behavior_id or id(probe) in asked_ids or update is not None)
+              and (owner is None or is_live or owner["id"] not in live_owners)}
+    recorded_runs = {(frozen["id"], frozen["runIndex"]): (frozen, runs[frozen["runIndex"]]) for frozen in evaluation.values()
                      if behavior_map.case_key(frozen["id"], runs[frozen["runIndex"]]) not in retired}
-    recorded_runs.update((case["comparison"]["runIndex"], (case, case["comparison"])) for case in cases)
+    recorded_runs.update(((case["id"], case["comparison"]["runIndex"]), (case, case["comparison"])) for case in cases)
+    shown_runs = {**{k: pair for k, pair in recorded_runs.items() if pair[1]["candidateTree"] == candidate},
+                  **{("-", run["runIndex"]): (None, run) for (owner, probe, _), run in zip(selected, compared) if owner is None and id(probe) in asked_ids}}
     listed, failing, merged = set(), False, {}
     diagnostic = True
-    for index, (entry, run) in {**{idx: pair for idx, pair in recorded_runs.items() if pair[1]["candidateTree"] == candidate}, **reported}.items():
-        owner_id = (entry or {}).get("id") or run.get("behaviorId") or "-"
+    for pair_key, (entry, run) in shown_runs.items():
+        owner_id = entry["id"] if entry is not None else "-"
         key, source = behavior_map.case_key(owner_id, run), run["command"]
         row = {"caseKey": key, "exits": [arm["exitCode"] for arm in run["arms"]]}
         if run.get("counts"):
@@ -1145,7 +1110,7 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
             row["unexpected"] = errors
             if (first := merged.setdefault((source, json.dumps([row["exits"], errors])), row)) is not row:
                 first.setdefault("items", [first["caseKey"].rpartition(":")[0]]).append(owner_id)
-                listed.add(index)
+                listed.add(pair_key)
                 continue
             if failure and diagnostic:
                 position, failed_arm = failure
@@ -1154,16 +1119,16 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
                 diagnostic = False
             failing = True
             rows.append((row, run))
-            listed.add(index)
-        elif run.get("bindingError") or index in called:
+            listed.add(pair_key)
+        elif run.get("bindingError") or pair_key in called:
             rows.append((row, run))
-            listed.add(index)
+            listed.add(pair_key)
     receipt = operation_receipt(state, identity, kind="tdd", readiness=readiness, obligations=not selected_only,
                                 otherCases=len(recorded_runs.keys() - listed),
                                 **({"retired": [done["caseKey"] for done in gone]} if gone else {}),
                                 **({"protected": list(dict.fromkeys(protected_retire))} if protected_retire else {}),
                                 **({"unmatched": missing} if (missing := [key for key in dict.fromkeys(args.retire) if key not in retiring]) else {}))
-    code = 2 if refused or any(run.get("bindingError") for _, run in reported.values()) else 1 if failing else 0
+    code = 2 if refused or any(run.get("bindingError") for _, run in shown_runs.values()) else 1 if failing else 0
     if update is None and not any((code, receipt.get("open"), specs, args.behavior_id, args.retire, args.correct, args.support)):
         receipt["cases"] = []
     else:
@@ -1245,6 +1210,13 @@ def qualify_cases(
     for entry in active:
         declared = [c for c in entry.get("cases") or () if isinstance(c, str) and c.strip()]
         if entry.get("measured") is True:
+            if not declared:
+                shared = list(dict.fromkeys(cmd for (cmd, _), res in compared_by_key.items()
+                                            if isinstance(res, dict) and res["arms"][0]["outcome"] == "passed"
+                                            and not res["arms"][0].get("protocolError") and entry["id"] in (res.get("counts") or {})))
+                if len(shared) == 1:
+                    entry["cases"] = shared
+                    continue
             for cmd in declared or ["-"]:
                 if why := (issue(entry, cmd) if declared else "a measured item requires a runnable case command"):
                     errors.append(f"{entry.get('id')}: its case {cmd}: {why}")

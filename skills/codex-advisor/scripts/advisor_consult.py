@@ -211,12 +211,11 @@ _PREFLIGHT = (
     "Verify deletion-scope and reuse claims against original deciding source. "
     "Bind preservation items to exact original results—even apparent defects (report as findings, never alter); approved drafts never authorize changing kept behavior. "
     "Use scratch probes only for deciding assumptions; never write competing production code.\n"
-    "Bind the user-visible objective, a representative runnable frozen workload, and correctness/resource constraints. "
-    "Profile setup/build and repeated reuse first and ask: Would this case catch an implementation that still does the dominant avoidable work we measured? "
-    "Bind dominant avoidable work (not resource footprint alone) plus setup and resource ceilings on one shared single-tree scratch command per cost family: "
-    "print WORKFLOW_RESULT=<deterministic JSON> and WORKFLOW_METRICS=<flat JSON counts keyed by UPPERCASE item id>; use dependsOn ([] for independent resource ceilings, [\"BM_KEEP\"] for dependent performance items) and optional assert (executable command judging WORKFLOW_OBSERVATION JSON) so the map owns what must hold. "
-    "Run cheap real benchmarks directly; when using a proxy, verify at milestones that proxy gains track end-to-end improvement above noise (a falling counter with flat end-to-end work requires revisiting the optimization). "
-    "Derive each inclusive remaining target from the operation's lower bound or a measured alternative accounting for setup and realistic reuse; if retaining work is cheaper, record that evidence in findings. Unmapped keys are diagnostics only. "
+    "Profile setup and repeated reuse on a frozen caller workload first. "
+    "Bind dominant avoidable work plus setup/resource ceilings on one shared single-tree scratch command per cost family: "
+    "print WORKFLOW_RESULT=<deterministic JSON> and WORKFLOW_METRICS=<flat JSON counts keyed by UPPERCASE item id>; set dependsOn ([] for independent ceilings, [\"BM_KEEP\"] for dependent costs) and optional assert (command judging WORKFLOW_OBSERVATION JSON). "
+    "Prefer direct real benchmarks; when using a proxy, check that proxy gains track end-to-end improvement above noise. "
+    "Derive inclusive remaining ceilings from the lower bound or measured alternative accounting for setup/reuse; record cheaper retained work in findings. Unmapped keys are diagnostics only. "
     "Apply all edits directly in draft (changed authoritativeContract, changed items by id with changed fields only or null to drop optional fields, new items, removed ids), state cost model and deciding evidence in findings, and return verdict=approved in checkpoint JSON only."
 )
 _PREFLIGHT_DECLINE = (
@@ -233,8 +232,8 @@ _FINAL_BASE = (
     "Group failures by root cause and repair each in its owning module (codebase-design); never add code per finding. "
     "Record each cause via the call below: its statement, one test naming what decides each input (fails on reviewed tree and passes with repair, or passes on both printing WORKFLOW_METRICS=<JSON counts> with no threshold), and one cumulative diff outside the checkout; add --retire for disproved frozen cases. "
     "The workflow runs tests and recorded cases on the diff—do not run comparisons yourself; keep total tests under 1 minute and note cut bounds. "
-    "Identify all known missing coverage together: bind deterministic coverage findings via items + checks (named keys each passing WORKFLOW_RESULT must report) so TDD closes passing repairs mechanically. "
-    "Return only verdict and report lines (never recorded causes; findings nothing independent decides are report lines); reserve decision for semantic blockers with no deterministic check, and on return reviews address only changed evidence and remaining open questions (omit unchanged passing constraints). "
+    "Report all missing coverage together via items + checks (named WORKFLOW_RESULT keys that close mechanically on pass). "
+    "Return only verdict and report lines (never recorded causes); reserve decision for semantic blockers, and on return reviews address only changed evidence and open questions. "
     "commit-ready only when every material obligation is settled; context-mismatch only for mismatched identities."
 )
 
@@ -569,7 +568,7 @@ def main(argv: list[str] | None = None) -> int:
                     else:
                         call = _final_recording_call(provider, repo_root, producer_slug, active_wid)
                         hdr = f"{_FINAL_BASE}\n{call}\n\n=== This consult: " + (
-                            "a return review\nJudge only the changed evidence and remaining open findings/disputes from the diff since your tested tree and the lead's evidence in the ledger. Omit unchanged passing constraints; reuse current proof."
+                            "a return review\nJudge only changed evidence and open findings/disputes from the diff since your tested tree. Reuse current proof."
                             if cur_mode == "resume" else "the first final review\nJudge the whole change.")
                     parts = [
                         f"=== {hdr}\n\n=== Advisor checkpoint binding\nworkflowId: {active_wid}\nphase: {phase}\nnextAction: {cur_cp.get('nextAction')}\npassStartOid: {cur_cp.get('passStartOid')}\nactiveCandidateTree: {cur_cp.get('activeCandidateTree')}\n",

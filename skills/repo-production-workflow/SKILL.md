@@ -73,8 +73,7 @@ Related corrections stay in this pass; reuse untouched proof.
 
 ### 6. Exercise the first decisive slice
 
-Invoke `tdd --behavior-id ITEM [ITEM ...]` (or `tdd`) on the smallest decisive public behavior before editing under
-AGENTS.md's Real-Seam proof and Attack probes first invariants. Record its original baseline once and reuse it as the first edit takes shape; one slice can cover several requirements in one execution.
+Run `tdd --behavior-id ITEM [ITEM ...]` (or `tdd`) on the smallest decisive public behavior before editing (AGENTS.md Real-Seam proof / Attack probes first), reusing its recorded baseline across edits.
 
 ### 7. Production code
 
@@ -82,7 +81,7 @@ Invoke `production-code` for its standards and baseline gate. Reuse the existing
 
 ### 8. Implement and compare
 
-Continue TDD's [required probe loop](../tdd/SKILL.md#required-probe-loop): edit code or its executable test and re-run the active slice against the cached baseline, letting each result guide the next edit; run bare `tdd` for the full affected set before review. The runner executes bound workloads once per source and supplies observations to every requirement; TDD owns one verdict per requirement (including dependencies) and settles passes automatically while returning deterministic failures to code, reusing recorded observations when inputs are unchanged, and existing verification confirms gains on the full workload. Local probes may aid iteration but never authorize dropping a required field or job.
+Continue TDD's [required probe loop](../tdd/SKILL.md#required-probe-loop): edit code or its test, re-run the active slice against the cached baseline, and run bare `tdd` for full affected verification before review. TDD owns per-requirement verdicts (including dependencies) and settles passes automatically; local probes never authorize dropping a required field or job.
 
 The lead resolves named-case obligations against the original and request, then verifies and obtains the existing independent review. After final review starts, targeted repair returns to that final advisor.
 
@@ -119,10 +118,7 @@ Required behavior stays fixed. The runtime owns acceptance and rechecks retained
 repair, including reopening when waste returns. For a missing request promise,
 reconcile the requirement and extend affected coverage before implementing it.
 After an incomplete verdict, finish the code fixes and proof corrections together.
-Use TDD as needed during repair. While a named check still fails, readiness returns
-it to the lead to repair and rerun with zero extra consultations; when all named checks
-pass, TDD closes that finding mechanically. Reconsult only on a semantic dispute or
-materially new evidence for an open decision finding. Every map item closes before review.
+Use TDD during repair. Failed checks stay with the lead and close mechanically on pass; reconsult only for a semantic dispute or open decision finding. Every map item closes before review.
 
 ### 11. Final Codex Advisor review
 

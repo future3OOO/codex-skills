@@ -91,7 +91,7 @@ def _executable(identity: RepoIdentity, command: str, environment: dict[str, str
     )
     executable = _sample_input(("which", command, search), lambda: shutil.which(command, path=search))
     if executable is None:
-        raise Unstartable("probe executable is unavailable: " + (f"{case.get('behaviorId') or '-'}: {case['command']}" if case else command))
+        raise Unstartable("probe executable is unavailable: " + (str(case["command"]) if case else command))
     return executable
 
 
@@ -475,6 +475,41 @@ def _observed_inputs(identity: RepoIdentity, root: Path, temporary: Path, trace:
         if not owned:
             tools.add(str(target))
     return {"tools": sorted(tools), "lookups": lookups, "work": work, **({"reads": _read_paths(sorted(reads))} if reads else {})}
+
+
+def run_traced_reads(
+    cmd: list[str], *, cwd: Path, env: dict[str, str], stdin: bytes, timeout: float, skip_roots: tuple[str, ...],
+) -> tuple[int, str, str, list[str]]:
+    """Run `cmd` under strace (or inherited CODEX_WORKFLOW_EXEC_TRACE) and return `(rc, stdout, stderr, read_paths)`."""
+    inherited = os.environ.get("CODEX_WORKFLOW_EXEC_TRACE")
+    trace_path = Path(inherited) if inherited else cwd / ".read.trace"
+    offset = trace_path.stat().st_size if inherited and trace_path.exists() else 0
+    argv = cmd if inherited else ["strace", "-f", "--seccomp-bpf", "-qq", "-e", "trace=open,openat,openat2",
+                                  "-e", "status=successful", "-y", "-s", "0", "-o", str(trace_path), "--", *cmd]
+    child = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    try:
+        raw_out, raw_err = child.communicate(input=stdin, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.communicate()
+        raise
+    reads, written, pids = set(), set(), ({str(child.pid)} if inherited else None)
+    with suppress(OSError):
+        with trace_path.open("rb") as stream:
+            stream.seek(offset)
+            for line in stream.read().decode("utf-8", errors="surrogateescape").splitlines():
+                if pids is not None:
+                    if (parts := line.split(None, 2))[0] not in pids:
+                        continue
+                    if moved := re.search(r"(?:clone3?|fork|vfork)\(.*\)\s+=\s+(\d+)$", parts[-1]):
+                        pids.add(moved[1])
+                        continue
+                if opened := re.search(r"= \d+<(/.*)>$", line):
+                    if re.search(r"O_(?:WRONLY|TRUNC|EXCL)", line):
+                        written.add(opened[1])
+                    elif re.search(r"O_(?:RDONLY|RDWR)", line) and opened[1] not in written and not opened[1].startswith(skip_roots) and os.path.isfile(opened[1]):
+                        reads.add(opened[1])
+    return child.returncode, raw_out.decode("utf-8", "replace"), raw_err.decode("utf-8", "replace"), _read_paths(sorted(reads))
 
 
 def _stamp(path: Path):
@@ -1115,102 +1150,68 @@ def replay_workload(identity: RepoIdentity, state: JsonObject, run: JsonObject, 
         source = Path(scratch_path(identity, state)) / "workload-observer"
         if not source.is_file() or not os.access(source, os.X_OK):
             return None
-        try:
+        with suppress(OSError):
             data = source.read_bytes()
-        except OSError:
-            return None
-        write = evidence_write(state["workflowId"], "measuring-input", {"octets": data.decode("latin1")})
-        scope.setdefault("resultEvidence", {})[write.evidence_id] = write
-        obs_root = scope.get("cache_root") or (repo_state_dir(identity) / "execution-trees" / state["workflowId"])
-        frozen = secure_dir(obs_root / "observer") / write.evidence_id
-        if not frozen.is_file() or frozen.read_bytes() != data:
-            atomic_write_bytes(frozen, data)
-            frozen.chmod(0o500)
-        return frozen
+            write = evidence_write(state["workflowId"], "measuring-input", {"octets": data.decode("latin1")})
+            scope.setdefault("resultEvidence", {})[write.evidence_id] = write
+            obs_root = scope.get("cache_root") or (repo_state_dir(identity) / "execution-trees" / state["workflowId"])
+            frozen = secure_dir(obs_root / "observer") / write.evidence_id
+            if not frozen.is_file() or frozen.read_bytes() != data:
+                atomic_write_bytes(frozen, data)
+                frozen.chmod(0o500)
+            return frozen
+        return None
     observer = _sample_input(("workload-observer", identity.key, state["workflowId"]), freeze)
-    receipt = run.get("workloadReplay")
+    receipt, arms = run.get("workloadReplay"), run["arms"]
     if observer is None and not receipt:
         return None
     archived = _bound(identity, run, state["workflowId"])
-    arms = run["arms"]
-    if any(_input_identity(identity, run["execution"], arm, recorded=True, archived=archived) != arm.get("inputs")
-           for arm in arms):
+    if any(_input_identity(identity, run["execution"], arm, recorded=True, archived=archived) != arm.get("inputs") for arm in arms):
         return None
     obs_name = observer.name if observer is not None else receipt["observer"]
     arm_cache = scope.setdefault("workloadReplayArms", {})
-    # Seed arm-level observed receipts from this run and prior runs in the pass so identical original arms never rerun.
     for source_run in (*runs, run):
-        rec = source_run.get("workloadReplay")
-        if not isinstance(rec, dict) or rec.get("observer") != obs_name:
-            continue
-        for akey, entry in (rec.get("arms") or {}).items():
-            if isinstance(entry, dict) and entry.get("resultRef"):
+        rec = source_run.get("workloadReplay") or {}
+        if rec.get("observer") == obs_name:
+            for akey, entry in rec.get("arms", {}).items():
                 arm_cache.setdefault((obs_name, akey), entry)
-        if isinstance(rec.get("results"), list) and len(rec["results"]) == len(source_run.get("arms", ())):
-            rec_unproved = set(rec.get("unproved", ()))
-            for raw_arm, ref in zip(source_run["arms"], rec["results"]):
-                if raw_arm.get("key") and ref:
-                    arm_cache.setdefault((obs_name, raw_arm["key"]), {
-                        "resultRef": ref, "metrics": raw_arm.get("metrics", {}), "unproved": sorted(rec_unproved),
-                    })
     target_arms = arms[:max(1, len(arms) // 2)] if original_only else arms
-    missing = [arm for arm in target_arms if (obs_name, arm.get("key")) not in arm_cache]
-    if missing:
+    if missing := [arm for arm in target_arms if (obs_name, arm.get("key")) not in arm_cache]:
         if observer is None:
             return None
-        # Observe only the unique tree(s) that still have uncached arms so an observed original arm never reruns.
         by_tree: dict[str, list[JsonObject]] = {}
         for raw_arm in missing:
             by_tree.setdefault(str(raw_arm.get("requestedTree") or run["candidateTree"]), []).append(raw_arm)
         for tree, tree_arms in by_tree.items():
             checked = evaluate_tree_meter(identity, {**run, "originalTree": tree}, tree, runs, observer=observer)
-            if not checked:
-                return None
-            obs_arms = checked["arms"][:len(tree_arms)]
-            if len(obs_arms) != len(tree_arms):
+            if not checked or len(obs_arms := checked["arms"][:len(tree_arms)]) != len(tree_arms):
                 return None
             for raw_arm, replay_arm in zip(tree_arms, obs_arms):
                 if replay_arm["outcome"] != "passed" or replay_arm.get("protocolError") or not replay_arm.get("resultRef"):
                     return None
-                if raw_arm.get("key"):
-                    arm_cache[(obs_name, raw_arm["key"])] = {
-                        "resultRef": replay_arm["resultRef"],
-                        "metrics": replay_arm.get("metrics", {}),
-                    }
+                arm_cache[(obs_name, raw_arm.get("key"))] = {"resultRef": replay_arm["resultRef"], "metrics": replay_arm.get("metrics", {})}
     reports, unproved = [], set()
-    stored_arms: dict[str, JsonObject] = dict((receipt or {}).get("arms") or {}) if (receipt or {}).get("observer") == obs_name else {}
+    stored_arms: dict[str, JsonObject] = dict(receipt.get("arms", {})) if (receipt or {}).get("observer") == obs_name else {}
     for raw in target_arms:
-        if raw["outcome"] != "passed":
+        if raw["outcome"] != "passed" or not (entry := arm_cache.get((obs_name, akey := raw.get("key")))):
             return None
-        entry = arm_cache.get((obs_name, raw.get("key")))
-        if not entry or not (ref := entry.get("resultRef")):
-            return None
+        ref = entry["resultRef"]
         staged = scope.get("resultEvidence", {}).get(ref)
-        doc = staged.document if staged else (read_evidence(identity, ref) or {}).get("document", {})
-        values = doc.get("values") or ()
-        report = values[0] if len(values) == 1 else None
+        values = (staged.document if staged else (read_evidence(identity, ref) or {}).get("document", {})).get("values") or ()
+        report = values[0] if len(values) == 1 else {}
         if not isinstance(report, dict) or not isinstance(report.get("units"), dict):
             return None
-        raw_ref = evidence_write(state["workflowId"], "case-result", {"values": [report["result"]]}).evidence_id if "result" in report else None
-        if raw_ref != raw.get("resultRef"):
+        if (evidence_write(state["workflowId"], "case-result", {"values": [report["result"]]}).evidence_id if "result" in report else None) != raw.get("resultRef"):
             return None
-        units, measured = report["units"], raw.get("metrics", {})
-        replay_metrics = entry.get("metrics", {})
-        arm_unproved = set(entry.get("unproved", ()))
-        arm_unproved.update(key for key in units if key not in measured or measured[key] != replay_metrics.get(key))
+        units, measured, replay_metrics = report["units"], raw.get("metrics", {}), entry.get("metrics", {})
+        arm_unproved = set(entry.get("unproved", ())) | {key for key in units if key not in measured or measured[key] != replay_metrics.get(key)}
         unproved.update(arm_unproved)
-        if raw.get("key"):
-            stored_arms[raw["key"]] = {"resultRef": ref, "metrics": replay_metrics, **({"unproved": sorted(arm_unproved)} if arm_unproved else {})}
+        if akey:
+            stored_arms[akey] = {"resultRef": ref, "metrics": replay_metrics, **({"unproved": sorted(arm_unproved)} if arm_unproved else {})}
         reports.append(units)
     if unproved:
         reports = [{key: units for key, units in report.items() if key not in unproved} for report in reports]
-    new_receipt: JsonObject = {"observer": obs_name, "arms": stored_arms}
-    if all(arm.get("key") in stored_arms for arm in arms):
-        new_receipt["results"] = [stored_arms[arm["key"]]["resultRef"] for arm in arms]
-        all_unproved = sorted({k for arm in arms for k in stored_arms[arm["key"]].get("unproved", ())})
-        if all_unproved:
-            new_receipt["unproved"] = all_unproved
-    run["workloadReplay"] = new_receipt
+    run["workloadReplay"] = {"observer": obs_name, "arms": stored_arms}
     return obs_name, reports
 
 

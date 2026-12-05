@@ -1383,7 +1383,7 @@ def _review_entries(
                 expected = run.get("comparison") == "changed" and item.get("kind") != "preservation"
                 view, arms = behavior_map.comparison_view(run, detail=True, show_output=not expected), run.get("arms", ())
                 recorded = [*(arm.get("key", "") for arm in arms[:(len(arms) + 1) // 2]), *(arm.get("inputs", "") for arm in arms)]
-                shown = {**{key: value for key, value in view.items() if key not in {"runIndex", "probeTree", "behaviorId"} and value is not None
+                shown = {**{key: value for key, value in view.items() if key not in {"runIndex", "probeTree"} and value is not None
                             and (key, value) not in (("valid", True), ("sensitive", False))},
                          "command": compact_case_command(identity, str(view["command"]), scratch) if view.get("command") else None,
                          **({"assertion": av} if (av := behavior_map.assertion_verdict(item, run)) else {}),
