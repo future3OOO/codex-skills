@@ -148,7 +148,8 @@ def _settle_document(identity: RepoIdentity, state: JsonObject, document: JsonOb
     )
     staged.update((write.evidence_id, write) for write in archive_savings(identity, state["workflowId"], document))
     document["behaviorMap"] = items
-    return behavior_map.settle_finding_proof(state.get("findingStates", []), items, document["runs"])
+    return behavior_map.settle_finding_proof(state.get("findingStates", []), items, document["runs"],
+                                             evaluation=document["evaluation"], measured=tuple(state.get("measuredItems", ())), retired=retired, candidate=candidate)
 
 
 def _probe_outcome(arm: JsonObject) -> str:
@@ -1048,7 +1049,8 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
                      and frozen_signature == json.dumps(evaluation, sort_keys=True) and not gone)
     finding_updates = None
     if unchanged_doc:
-        finding_updates = behavior_map.settle_finding_proof(state.get("findingStates", []), items, runs)
+        finding_updates = behavior_map.settle_finding_proof(state.get("findingStates", []), items, runs,
+                                                            evaluation=evaluation, measured=tuple(state.get("measuredItems", ())), retired=retired, candidate=candidate)
     if unchanged_doc and not finding_updates:
         readiness = None if selected_only else _readiness_lines(identity, state, items,
                     documents=(current, None), candidate=active_candidate_tree(identity), keys=True)

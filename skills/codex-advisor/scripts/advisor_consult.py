@@ -211,11 +211,10 @@ _PREFLIGHT = (
     "Verify deletion-scope and reuse claims against original deciding source. "
     "Bind preservation items to exact original results—even apparent defects (report as findings, never alter); approved drafts never authorize changing kept behavior. "
     "Use scratch probes only for deciding assumptions; never write competing production code.\n"
-    "Profile setup and repeated reuse on a frozen caller workload first. "
-    "Bind dominant avoidable work plus setup/resource ceilings on one shared single-tree scratch command per cost family: "
+    "Start from the cheapest credible design that delivers the behavior. "
+    "Profile setup and repeated reuse on a frozen caller workload first, trace every material avoidable cost across callers and sibling loops, and bind each removable cost (remaining < original; 0 for avoidable scans or the necessary lower bound) alongside setup/footprint guards on one shared single-tree scratch command per cost family: "
     "print WORKFLOW_RESULT=<deterministic JSON> and WORKFLOW_METRICS=<flat JSON counts keyed by UPPERCASE item id>; set dependsOn ([] for independent ceilings, [\"BM_KEEP\"] for dependent costs) and optional assert (command judging WORKFLOW_OBSERVATION JSON). "
-    "Prefer direct real benchmarks; when using a proxy, check that proxy gains track end-to-end improvement above noise. "
-    "Derive inclusive remaining ceilings from the lower bound or measured alternative accounting for setup/reuse; record cheaper retained work in findings. Unmapped keys are diagnostics only. "
+    "Let the lead implement against that target first; appeal only when a measurement later exposes a conflict. Unmapped keys are diagnostics only. "
     "Apply all edits directly in draft (changed authoritativeContract, changed items by id with changed fields only or null to drop optional fields, new items, removed ids), state cost model and deciding evidence in findings, and return verdict=approved in checkpoint JSON only."
 )
 _PREFLIGHT_DECLINE = (

@@ -855,10 +855,17 @@ def _comparable(saving: JsonObject, run: JsonObject, identifier: str) -> bool:
     return bool(counts) and counts[0] == saving["original"] and run["arms"][0].get("resultRef") == saving.get("originalRef")
 
 
-def item_keys(items: list[JsonObject], runs: list[JsonObject], named: set[str], valid: bool = False) -> dict[str, list[str]]:
-    """Project the named items' bindings once, keeping only valid captures on settlement."""
-    return {entry["id"]: sorted(case_key(entry["id"], runs[i]) for i in set(entry.get("comparison", {}).get("caseRuns", {}).values())
-                                if not valid or runs[i].get("valid")) for entry in items if entry["id"] in named} if named else {}
+def item_keys(items: list[JsonObject], runs: list[JsonObject], named: set[str], valid: bool = False,
+              measured: tuple[str, ...] = ()) -> dict[str, list[str]]:
+    """Project the named items' bindings once, keeping only TDD-proved captures on settlement."""
+    if not named:
+        return {}
+    return {
+        entry["id"]: sorted(
+            case_key(entry["id"], runs[i]) for i in set(entry.get("comparison", {}).get("caseRuns", {}).values())
+            if not valid or _case_issue({**entry, "comparison": runs[i]}, measured=entry["id"] in measured or entry.get("measured") is True or "remaining" in entry) is None
+        ) for entry in items if entry["id"] in named
+    }
 
 
 def case_key(identifier: str, run: JsonObject) -> str:
@@ -966,16 +973,33 @@ def proof_signature(document: JsonObject | None) -> str:
 
 def settle_finding_proof(
     finding_states: list[JsonObject], items: list[JsonObject], runs: list[JsonObject],
+    *, evaluation: JsonObject | None = None, measured: tuple[str, ...] = (), retired: set[str] | None = None,
+    candidate: str | None = None,
 ) -> dict[tuple[str, str], JsonObject]:
-    """Compute mechanical `proof` settlements from current passing cases without mutating state."""
+    """Compute mechanical `proof` settlements from TDD's authoritative obligations without mutating state."""
     owed = [e for e in finding_states if e.get("material") is not False and e.get("status") == "pending" and e.get("proof")]
     if not owed:
         return {}
-    current = item_keys(items, runs, {n for e in owed for n in e["proof"]}, True)
+    retired_set = retired or set()
+    fresh = lambda run: {**run, "fresh": False} if candidate is not None and run.get("candidateTree") != candidate else run
+    eval_entries = [
+        {**entry, "caseKey": case_key(entry["id"], runs[entry["runIndex"]]), "comparison": fresh(runs[entry["runIndex"]])}
+        for entry in (evaluation or {}).values()
+        if isinstance(entry.get("runIndex"), int) and 0 <= entry["runIndex"] < len(runs)
+        and case_key(entry["id"], runs[entry["runIndex"]]) not in retired_set
+    ]
+    observations = [{**case, "comparison": fresh(case["comparison"])} for case in current_cases(items, runs, retired_set)]
+    work: dict[str, list[Issue]] = {}
+    open_obligations(items, eval_entries, observations, measured=measured, work=work)
+    current = item_keys(items, runs, {n for e in owed for n in e["proof"]}, True, measured=measured)
+    by_id = {entry["id"]: entry for entry in items}
     updates: dict[tuple[str, str], JsonObject] = {}
     for orig in owed:
         entry = copy.deepcopy(orig)
-        entry["proof"] = {n: seen for n, seen in entry["proof"].items() if n in current and set(seen).issuperset(current[n])}
+        entry["proof"] = {
+            n: seen for n, seen in entry["proof"].items()
+            if n not in by_id or n in work or (not (n in measured or by_id[n].get("measured") is True or "remaining" in by_id[n]) and set(seen).issuperset(current.get(n, ())))
+        }
         if not entry["proof"]:
             entry.pop("proof", None)
             entry["status"] = "pending" if entry.get("decision") or entry.get("bindings") else "resolved"

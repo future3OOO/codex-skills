@@ -470,8 +470,8 @@ def commit_tdd(identity: RepoIdentity, slug: str, workflow_id: str | None, summa
         held = [entry for entry in state.get("findingStates", ()) if entry["stage"] == "final" and _finding_unresolved(entry)]
         if pending and (not selected_only or transaction.manifest(state.get("reviewManifestId")) != tree_before):
             _reset_reviews(state)
-        elif state.get("finalReview", {}).get("status") == "fix-before-commit" and held and all(entry.get("decision") for entry in held):
-            if behavior_map.proof_signature(summary_doc) != behavior_map.proof_signature(previous_doc or transaction.evidence(expected_evidence_id)):
+        elif state.get("finalReview", {}).get("status") == "fix-before-commit" and held and all(entry.get("decision") and not entry.get("proof") and not entry.get("bindings") for entry in held):
+            if finding_updates or behavior_map.proof_signature(summary_doc) != behavior_map.proof_signature(previous_doc or transaction.evidence(expected_evidence_id)):
                 _reset_reviews(state)
         elif readiness and readiness["reviewCurrent"]:
             state["codeReview"] = {"status": "passed", "findings": "none"}
@@ -1367,19 +1367,22 @@ def _review_entries(
                 own = (run.get("counts") or {}).get(eid)
                 if own is not None and earned.get(eid, float("inf")) < own[1]:
                     entry["earnedBest"] = earned[eid]
+                metric_proved = behavior_map.metric_only(item, run, item.get("measured") is True or "remaining" in item)
                 expected = run.get("comparison") == "changed" and item.get("kind") != "preservation"
                 view, arms = behavior_map.comparison_view(run, detail=True, show_output=not expected), run.get("arms", ())
                 recorded = [*(arm.get("key", "") for arm in arms[:(len(arms) + 1) // 2]), *(arm.get("inputs", "") for arm in arms)]
                 shown = {**{key: value for key, value in view.items() if key not in {"runIndex", "probeTree"} and value is not None
-                            and (key, value) not in (("valid", True), ("sensitive", False))},
+                            and (key, value) not in (("valid", True), ("sensitive", False))
+                            and not (metric_proved and key in {"valid", "differs"})},
+                         **({"comparison": "measured"} if metric_proved and view["comparison"] != "preserved" else {}),
                          "command": compact_case_command(identity, str(view["command"]), scratch) if view.get("command") else None,
                          **({"assertion": av} if (av := behavior_map.assertion_verdict(item, run)) else {}),
                          "proof": hashlib.sha256("".join(recorded).encode()).hexdigest()[:12],
-                         "arms": "passed" if view["comparison"] == "preserved" else [f"{arm['outcome']}:{arm['exitCode']}" for arm in view["arms"]] if expected
+                         "arms": "passed" if view["comparison"] == "preserved" or metric_proved else [f"{arm['outcome']}:{arm['exitCode']}" for arm in view["arms"]] if expected
                          else [{key: value for key, value in arm.items() if key != "tree" and value is not False and (key != "resultRef" or "differs" in view)}
                                for arm in view["arms"]]}
                 owner = proofs.setdefault(_canonical(shown), eid)
-                if owner == eid and run.get("counts") and view["comparison"] == "preserved" and not pending:
+                if owner == eid and run.get("counts") and (view["comparison"] == "preserved" or metric_proved) and not pending:
                     cpu = (arms[-1].get("work") or {}).get("cpuSeconds")
                     if cpu is not None and (hottest is None or cpu > hottest[0]):
                         hottest = cpu, shown, arms
@@ -1796,7 +1799,10 @@ def next_operation(identity: RepoIdentity, state: JsonObject, readiness: JsonObj
         consult = [sys.executable, str(scripts / "codex-advisor/scripts/advisor_consult.py"), "--quiet", "--slug", state["slug"],
                    "--phase", "preflight-advice" if preflight else "final-review", "--cwd", identity.root]
         if not preflight:
-            return {"command": shlex.join(consult if declaration else [*cli, "paths", "--repo", identity.root, "--workflow-id", state["workflowId"]])}
+            reply = {"command": shlex.join(consult if declaration else [*cli, "paths", "--repo", identity.root, "--workflow-id", state["workflowId"]])}
+            if action == "re-consult-final-review" and (pending := open_findings(identity, state)):
+                reply["findings"] = pending
+            return reply
         advice = state.get("advisorPreflight", {})
         intake = evidence_document(identity, advice.get("intakeEvidence")) or {}
         draft = intake.get("preflightDraft")
@@ -1892,6 +1898,8 @@ def open_findings(identity: RepoIdentity, state: JsonObject) -> list[JsonObject]
         row = {"findingId": entry["findingId"], "claim": finding["claim"]}
         if entry.get("proof"):
             row["proof"] = sorted(entry["proof"])
+        if entry.get("decision") and finding.get("decision"):
+            row["decision"] = finding["decision"]
         if run := finding.get("execution", {}).get("comparison"):
             row["probe"] = display_case_command(identity, run["command"], scratch)
             sides = ("candidate", "with the diff") if "change" in finding else ("original", "candidate")
