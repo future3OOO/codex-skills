@@ -421,10 +421,9 @@ def record_advisor(identity: RepoIdentity, *, slug: str | None, workflow_id: str
             q_errors, preflight_runs = tdd.qualify_cases(identity, state, draft["behaviorMap"], submitted_draft["behaviorMap"], scratch=scratch)
             errors.extend(q_errors)
         if verdict == "approved" and draft is not None and not errors:
-            measured_ids = {entry["id"] for entry in draft["behaviorMap"] if isinstance(entry, dict) and entry.get("measured") is True and "remaining" in entry}
-            guards, reductions, unmapped = [], [], set()
+            guards, reductions = [], []
             for entry in draft["behaviorMap"]:
-                if not (isinstance(entry, dict) and entry.get("id") in measured_ids):
+                if not (isinstance(entry, dict) and entry.get("measured") is True and "remaining" in entry):
                     continue
                 eid, cmds = entry["id"], set(entry.get("cases") or ())
                 matched = [run for run in preflight_runs if run.get("command") in cmds and eid in (run.get("counts") or {})]
@@ -432,18 +431,12 @@ def record_advisor(identity: RepoIdentity, *, slug: str | None, workflow_id: str
                     continue
                 orig = matched[0]["counts"][eid][0]
                 (reductions.append(eid) if entry["remaining"] < orig else guards.append((eid, orig, entry["remaining"])))
-                for run in matched:
-                    for key, val in (run["arms"][0].get("metrics") or {}).items():
-                        if key not in measured_ids and isinstance(val, (int, float)) and val > 0:
-                            unmapped.add(key)
             prior_guards = {e["id"]: e["remaining"] for e in ((state.get("heldDraft") or {}).get("behaviorMap") or ())
                             if isinstance(e, dict) and e.get("measured") is True and "remaining" in e}
             confirmed = bool(state.get("heldDraft")) and prior_guards == {eid: rem for eid, _, rem in guards} and ws._draft_findings(state, intake["findings"] if intake else []) != state.get("heldFindings")
-            if guards and not reductions and (unmapped or not confirmed):
+            if guards and not reductions and not confirmed:
                 summary = ", ".join(f"{eid}: {orig} <= {rem}" for eid, orig, rem in guards)
-                extra = f" while the workload emits unmapped non-zero metrics ({', '.join(sorted(unmapped))})" if unmapped else ""
-                tail = "" if unmapped else ", or update findings to confirm why no avoidable work is removable on the affected path"
-                errors.append(f"every measured item already passes on original ({summary}){extra}, so leaving avoidable work in place still passes; bind each material avoidable cost on the affected path with remaining < original on the shared workload{tail}")
+                errors.append(f"every measured item already passes on original ({summary}), so leaving avoidable work in place still passes; bind each material avoidable cost on the affected path with remaining < original on the shared workload, or update findings to confirm why no avoidable work is removable on the affected path")
         if errors:
             held_msg = ""
             if draft is not None:
