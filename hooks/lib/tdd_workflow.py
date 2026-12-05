@@ -531,7 +531,7 @@ def _retire_keys(items: list[JsonObject], runs: list[JsonObject], evaluation: Js
 @interruptible()
 @comparison_scope()
 def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
-             superseded: dict[str, str | None] | None = None, tree_before=None, emit=_emit_json) -> int | JsonObject:
+             superseded: dict[str, str | None] | None = None, tree_before=None, emit=_emit_json, due: set[tuple[int | None, bool]] | None = None) -> int | JsonObject:
     dash = values.index("--") if "--" in values else len(values)
     class Forms(argparse.HelpFormatter):
         def _format_args(self, action, default_metavar):
@@ -734,7 +734,8 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
         if set(args.behavior_id) - target_ids:
             raise WorkflowError("unknown Behavior Map item")
         selected = [(entry, {k: v for k, v in case["comparison"].items() if k != "measuring"})
-                    for entry in target_items for case in behavior_map.current_cases([entry], runs, retired)]
+                    for entry in target_items for case in behavior_map.current_cases([entry], runs, retired)
+                    if due is None or (case["comparison"]["runIndex"], False) in due]
         if args.support:
             names = {_repo_rel(identity, name) for name in args.support}
             owners = {entry["id"] for entry, _ in selected}
@@ -784,11 +785,13 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
     for case in behavior_map.current_cases(target_items, runs):
         run, key = case["comparison"], behavior_map.case_key(case["id"], case["comparison"])
         source = (case["id"], run["command"])
+        if due is not None and (run["runIndex"], False) not in due:
+            continue
         if source in named or key in args.retire or key in verified_correct or not (key in retired or behavior_map._case_question(case)):
             continue
         entry, captured = behavior_map.item(items, case["id"]), None
         try:
-            captured = cr._revised(identity, run, candidate, original if case.get("kind") == "preservation" else None)
+            captured = cr.revised_probe(identity, run, candidate, original if case.get("kind") == "preservation" else None)
         except (ValueError, RuntimeError, OSError) as exc:
             refused.append({"case": source[1], "refused": str(exc), "item": source[0]})
         if captured:
@@ -803,7 +806,7 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
     replacing = {(probe.get("behaviorId"), probe["command"]) for _, probe in selected if "runIndex" not in probe and not probe["support"]}
     corrected_ids = correct_filter[0] if correct_filter else ()
     selected.extend((None, dict(support_overrides.get(index, runs[index])))
-                    for frozen in evaluation.values() if (not args.behavior_id or frozen["id"] in args.behavior_id)
+                    for frozen in evaluation.values() if (due is None or (frozen["runIndex"], bool(runs[frozen["runIndex"]].get("measuring"))) in due) and (not args.behavior_id or frozen["id"] in args.behavior_id)
                     and ((saved := bool(frozen.get("measured"))) or behavior_map.case_key(frozen["id"], runs[frozen["runIndex"]]) not in retired)
                     and ((index := frozen["runIndex"]), "measuring" in runs[index]) not in selected_indexes
                     and (saved or (frozen["id"], runs[index]["command"]) not in again | replacing)
@@ -1208,10 +1211,13 @@ def _reject(identity: RepoIdentity, state: JsonObject, requests: list[list[str]]
     advice_id = next((r["advice"] for r in reversed(settled) if r.get("advice")), None)
     if len(released_ids) == 1 and not any((decided_ids, kept_ids, pending_ids, finding_ids, rows, summary)):
         return {"released": released_ids[0], "evidenceId": advice_id, "nextAction": state.get("nextAction")}
-    if advice_id and not summary:
+    fields = {k: v for k, v in (("released", released_ids), ("decided", decided_ids), ("kept", kept_ids), ("pending", pending_ids), ("rejected", finding_ids),
+                                ("evidenceId", advice_id), ("refused", [{"target": r["target"], "open": r["open"]} for r in rows])) if v}
+    receipt = _lead_reply(identity, state, **fields)
+    if advice_id and not summary and advice_id not in receipt.get("next", {}).get("evidence", ()):
         doc = evidence_document(identity, advice_id, restore_runs=False) or {}
         claims = "; ".join(f"{f['id']}: {f['claim']}" for f in doc.get("findings", ()) if f.get("claim"))
-        summary = behavior_map.bounded_excerpt(claims, limit=240) if claims else None
-    fields = {k: v for k, v in (("released", released_ids), ("decided", decided_ids), ("kept", kept_ids), ("pending", pending_ids), ("rejected", finding_ids),
-                                ("evidenceId", advice_id), ("summary", summary), ("refused", [{"target": r["target"], "open": r["open"]} for r in rows])) if v}
-    return _lead_reply(identity, state, **fields)
+        summary = claims if kept_ids else behavior_map.bounded_excerpt(claims, limit=240)
+    if summary:
+        receipt["summary"] = summary
+    return receipt

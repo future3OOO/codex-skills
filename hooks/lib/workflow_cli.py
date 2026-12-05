@@ -183,7 +183,8 @@ def _verify(args: argparse.Namespace, identity: RepoIdentity, *, review: bool = 
     cases = {}
     if not review:
         replies = []
-        result = _run_tdd(["--repo", identity.root, "--slug", slug, "--workflow-id", workflow_id], emit=replies.append)
+        due = ws._readiness_lines(identity, state, keys=True)["due"] if continuation else None
+        result = _run_tdd(["--repo", identity.root, "--slug", slug, "--workflow-id", workflow_id], emit=replies.append, due=due)
         if result or replies[0]["open"]:  # the cases stop the call: their receipt is its reply
             _emit_json(replies[0])
             return result & 2 if continuation else 2
@@ -545,9 +546,14 @@ def main(argv: list[str] | None = None, *, replace: bool = True, evidence_file: 
             with comparison_scope():
                 identity = resolve_repo_identity(".")
                 state = _require_state(read_workflow(identity))
-                bound = ws.next_operation(identity, state).get("command")
+                tdd_phase = state.get("nextAction") in {"tdd", "address-review-findings"}
+                explicit = tdd_phase and len(values) > 1 and bool(_repo(argparse.ArgumentParser(add_help=False, allow_abbrev=False),
+                                                                      instance=True).parse_known_args(values[1:])[1])
+                readiness = ws._readiness_lines(identity, state, keys=True) if tdd_phase and not explicit else None
+                operation = ws.next_operation(identity, state, readiness, explicit_tdd=explicit)
+                bound = operation.get("command")
                 if not bound:  # the step is a judgment or a delegation: say what it needs
-                    _emit_json(_receipt(state, identity))
+                    _emit_json(_receipt(state, identity, readiness=readiness, selected=operation))
                     return 0
                 step = shlex.split(bound)
                 options = next(index for index, word in enumerate(step) if word.startswith("-"))

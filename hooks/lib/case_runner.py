@@ -1009,16 +1009,19 @@ def _probe_capture(identity: RepoIdentity, probe: object, candidate: str, timeou
             "probeFiles": files, "support": support or [], "timeout": timeout, "captureKey": os.urandom(16).hex()}
 
 
-def _revised(identity: RepoIdentity, run: JsonObject, candidate: str, preserved: str | None) -> JsonObject | None:
+def revised_probe(identity: RepoIdentity, run: JsonObject, candidate: str, preserved: str | None) -> JsonObject | None:
     moved = _sample_input(("moved", run["candidateTree"]), lambda: _changed_entries(identity, run["candidateTree"], candidate)) if run["candidateTree"] != candidate else ()
     if not any(name in moved for name in (run["support"] if preserved else _comparison_files(identity, run))):
         return None
-    captured = _probe_capture(identity, {"command": run["command"]}, candidate, run["timeout"], run["support"],
-                              _sample_input(("inventory", *run["support"]), lambda: _probe_files([], identity, run["support"])), preserved)
-    def frozen(probe):
-        entries = _tree_entries(identity, probe["probeTree"])
-        return {(name, entries[name][1]) for name in _comparison_files(identity, probe)}
-    return captured if frozen(captured) - frozen(run) else None
+    def capture():
+        captured = _probe_capture(identity, {"command": run["command"]}, candidate, run["timeout"], run["support"],
+                                  _sample_input(("inventory", *run["support"]), lambda: _probe_files([], identity, run["support"])), preserved)
+        def frozen(probe):
+            entries = _tree_entries(identity, probe["probeTree"])
+            return {(name, entries[name][1]) for name in _comparison_files(identity, probe)}
+        return captured if frozen(captured) - frozen(run) else None
+    revised = _sample_input(("revised", identity.root, run["captureKey"], candidate, preserved), capture)
+    return dict(revised) if revised else None
 
 
 def _arm_commands(command, execution, original, candidate):
@@ -1152,7 +1155,11 @@ def _bound(identity: RepoIdentity, probe: JsonObject, workflow_id: str, *, mount
             digest = memo.read_text()
             if not mount_root or (mount_root / "measuring" / digest).is_file():
                 return digest
-        raw = read_evidence(identity, ref)["document"]["octets"].encode("latin1")
+        staged = (scope or {}).get("resultEvidence", {}).get(ref)
+        document = staged.document if staged else (read_evidence(identity, ref) or {}).get("document", {})
+        if "octets" not in document:
+            raise WorkflowError(f"missing archived measurement input {ref}")
+        raw = document["octets"].encode("latin1")
         digest = hashlib.sha256(raw).hexdigest()
         if mount_root and not (file := secure_dir(mount_root / "measuring") / digest).is_file():
             file.write_bytes(raw)
@@ -1166,7 +1173,7 @@ def refresh_proof(identity: RepoIdentity, items: list[JsonObject], workflow_id: 
     """Judge current inputs against recorded frozen probe files without re-lexing bound commands."""
     freshness = {}
     def fresh(proof, target):
-        key = (proof["candidateKey"], target)
+        key = (proof["candidateKey"], target, frozenset(proof.get("measuring", {}).items()))
         if key not in freshness:
             try:
                 execution = proof["execution"]

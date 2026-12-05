@@ -5,6 +5,7 @@ from collections import Counter
 import copy
 import json
 import re
+from typing import Callable, Literal, NamedTuple
 
 
 JsonObject = dict[str, object]
@@ -230,43 +231,58 @@ def _one_sided_report(run: JsonObject, identifier: str) -> bool:
             and arms[0].get("resultRef") == arms[1].get("resultRef") and run["differs"] == metric_gap(*arms))
 
 
-def _case_question(entry: JsonObject, *, measured: bool | None = None) -> list[str]:
-    """Why a case does not yet hold, each reason with its one fix; a reason that names the case ends with its command."""
+class Issue(NamedTuple):
+    message: str
+    action: Literal["lead", "declare", "measure", "stale", "ceiling", "metric"] = "lead"
+    index: int | None = None
+    command: str = ""
+    archived: bool = False
+
+    @property
+    def runnable(self) -> bool:
+        return self.action in {"declare", "stale", "measure"}
+
+    def line(self, command: str = "") -> str:
+        index = f" (runIndex {self.index})" if self.index is not None else ""
+        return self.message + index + (": " + (command or self.command) if self.command else "")
+
+
+def _case_issue(entry: JsonObject, *, measured: bool | None = None) -> Issue | None:
+    """Judge the frozen case once, keeping the action separate from its display references."""
     is_measured = (entry.get("measured") is True) if measured is None else measured
     protected = has_saving(entry)
     if entry.get("kind") not in KINDS:
-        return [f"no kind: record tdd-map --input '{{\"items\":[{{\"id\":\"{entry['id']}\",\"kind\":\"contract\"}}]}}' declares conformance, contract or preservation"]
+        return Issue(f"no kind: record tdd-map --input '{{\"items\":[{{\"id\":\"{entry['id']}\",\"kind\":\"contract\"}}]}}' declares conformance, contract or preservation")
     if readings_unsettled(entry):
-        return ["readings unsettled: " + " | ".join(entry["interpretations"]) + " - record interpretation and authority through record tdd-map"]
+        return Issue("readings unsettled: " + " | ".join(entry["interpretations"]) + " - record interpretation and authority through record tdd-map")
     run = entry.get("comparison", {})
     idx = run.get("runIndex")
-    idx_tag = f"runIndex {idx}" if idx is not None else "unrecorded run"
-    if "remaining" in entry and run.get("fresh", True) and (run.get("valid") or _one_sided_report(run, entry["id"])):
+    if run.get("fresh") is False:
+        return Issue(run.get("freshnessReason", "comparison inputs changed") + RERUN, "stale", idx, run["command"], bool(run.get("measuring")))
+    if "remaining" in entry and (run.get("valid") or _one_sided_report(run, entry["id"])):
         counts, name = run.get("counts", {}), entry["id"]
         if (own := counts.get(name)) is None:
-            return [f"{name} remaining work unmeasured ({idx_tag}): its case reports {', '.join(counts) or 'no counts'}, none keyed {name}; print "
-                    f"WORKFLOW_METRICS={{\"{name}\": COUNT}}" + RERUN]
+            return Issue(f"{name} remaining work unmeasured: its case reports {', '.join(counts) or 'no counts'}, none keyed {name}; print "
+                         f"WORKFLOW_METRICS={{\"{name}\": COUNT}}" + RERUN, "metric", idx)
         if own[1] > entry["remaining"]:
-            return [f"{name} remaining work is {own[1]} ({idx_tag}, original {own[0]}, approved maximum {entry['remaining']}): "
-                    f"reduce in code, or tdd --reject {name} --report 'REASON'"]
-    if protected and run.get("fresh", True) and original_outcome(run) == "passed":
+            return Issue(f"{name} remaining work is {own[1]} (original {own[0]}, approved maximum {entry['remaining']}); "
+                         "reduce that work in the implementation", "ceiling", idx)
+    if protected and original_outcome(run) == "passed":
         saving = entry["saving"]
         own = run.get("counts", {}).get(entry["id"])
         if not _comparable(saving, run, entry["id"]):
             obs_ref, exp_ref = run["arms"][0].get("resultRef"), saving.get("originalRef")
             parts = [*([] if own and own[0] == saving["original"] else [f"expected original {saving['original']} vs observed original {own[0] if own else 'none'}"]),
                      *([] if obs_ref == exp_ref else [f"resultRef expected {exp_ref or 'none'} vs observed {obs_ref or 'none'}"])]
-            return [f"the earned {entry['id']} saving on {saving['tree'][:12]} needs a comparable measurement ({idx_tag}: {', '.join(parts)}): {CORRECT}"]
+            return Issue(f"the earned {entry['id']} saving on {saving['tree'][:12]} needs a comparable measurement ({', '.join(parts)}): {CORRECT}", index=idx)
         if (best := own[1]) > saving["best"]:
-            return [f"the earned {entry['id']} saving on {saving['tree'][:12]} regressed ({idx_tag}): {saving['best']} -> {best} (original {own[0]}); restore that removal in the code"]
+            return Issue(f"the earned {entry['id']} saving on {saving['tree'][:12]} regressed: {saving['best']} -> {best} (original {own[0]}); restore that removal in the code", index=idx)
     if run.get("differs"):
         refs = run.get("resultRefs", [])
-        detail = (f"{idx_tag}, resultRef expected {refs[0]} vs observed {refs[1]}" if len(refs) == 2 else idx_tag)
-        return [f"results differ ({detail}) at " + run["differs"] + ("; print each count on both trees, a zero included" if run["differs"].startswith("WORKFLOW_METRICS")
-                                                          else "; change the code until the candidate's result there is the original's")]
+        detail = f" (resultRef expected {refs[0]} vs observed {refs[1]})" if len(refs) == 2 else ""
+        return Issue(f"results differ{detail} at " + run["differs"] + ("; print each count on both trees, a zero included" if run["differs"].startswith("WORKFLOW_METRICS")
+                                                                      else "; change the code until the candidate's result there is the original's"), index=idx)
     if not producer_proved(entry):
-        if run.get("fresh") is False:
-            return [run.get("freshnessReason", "comparison inputs changed") + RERUN]
         if run.get("valid") is False and run.get("arms") and run.get("obligation", obligation(entry))[1:4] == obligation(entry)[1:4]:
             outcomes = [arm["outcome"] for arm in run["arms"]]
             fix = ("restore the protected saving in production code" if protected else
@@ -274,17 +290,21 @@ def _case_question(entry: JsonObject, *, measured: bool | None = None) -> list[s
                    if (entry.get("kind") == "preservation" or is_measured) and outcomes[0] != "passed" else
                    "change the code so the case passes" if outcomes[0] == "passed" and outcomes[-1] == "failed" else
                    "narrow it to finish within 30 s; " + CORRECT if "incomplete" in outcomes else CORRECT)
-            return [f"comparison not valid ({', '.join(outcomes)}); {fix}: " + run["command"]]
-        return ["no current valid command comparison" + RERUN]
+            return Issue(f"comparison not valid ({', '.join(outcomes)}); {fix}", command=run["command"])
+        return Issue("no current valid command comparison" + RERUN, "measure", idx, run.get("command", ""), bool(run.get("measuring")))
     original, current = original_outcome(run), run["arms"][-1]["outcome"]
     if current != "passed":
-        return [f"candidate command {current}; change the code so the case passes: " + run["command"]]
+        return Issue(f"candidate command {current}; change the code so the case passes", command=run["command"])
     expected = "passed" if entry["kind"] == "preservation" else "failed"
-    # two passing runs prove a saving, or an approved allowance, by the item's own count
     if original != expected and not (is_measured and original == "passed" and _own_count(entry["id"], run, entry.get("remaining"))):
         fix = "restore the protected saving in production code" if protected else CORRECT
-        return [f"{entry['kind']} needs original {expected}, candidate passed" + ("" if entry["kind"] == "preservation" or not is_measured else f", or both passed with the count {entry['id']} lower on the candidate") + f"; original {original}; {fix}: " + run["command"]]
-    return []
+        return Issue(f"{entry['kind']} needs original {expected}, candidate passed" + ("" if entry["kind"] == "preservation" or not is_measured else f", or both passed with the count {entry['id']} lower on the candidate") + f"; original {original}; {fix}", command=run["command"])
+    return None
+
+
+def _case_question(entry: JsonObject, *, measured: bool | None = None) -> list[str]:
+    issue = _case_issue(entry, measured=measured)
+    return [issue.line()] if issue else []
 
 
 def _own_count(identifier: str, run: JsonObject, remaining: int | None = None) -> str | None:
@@ -295,35 +315,36 @@ def _own_count(identifier: str, run: JsonObject, remaining: int | None = None) -
     return "saving" if candidate < original else "allowed" if remaining is not None and original <= remaining else None
 
 
-def _question(entry: JsonObject, proofs: list[JsonObject], keys: bool = False, measured: tuple[str, ...] = ()) -> list[str]:
+def _question(entry: JsonObject, proofs: list[JsonObject], measured: tuple[str, ...]) -> list[Issue]:
     if readings_unsettled(entry):
-        return _case_question(entry)
-    if entry.get("cases"):
-        return [f"unexecuted declarations: {len(entry['cases'])}" + RERUN] if keys else ["unexecuted declaration" + RERUN + ": " + command for command in entry["cases"]]
+        return [_case_issue(entry)]
+    declarations = [Issue("unexecuted declaration" + RERUN, "declare", command=command) for command in entry.get("cases", ())]
     candidates = [proof for proof in proofs if proof["id"] == entry["id"] and proof.get("comparison")
                   and obligation(proof)[1:] == obligation(entry)[1:]]
     if not candidates:
-        return [f"no case is bound: tdd --case {entry['id']} 'COMMAND' declares one"]
+        return declarations or [Issue(f"no case is bound: tdd --case {entry['id']} 'COMMAND' declares one")]
     reasons, is_measured = [], (entry["id"] in measured or entry.get("measured") is True)
     for proof in candidates:
-        reasons.extend(_case_question({**proof, "kind": entry.get("kind"),
-                                      **({"remaining": entry["remaining"]} if "remaining" in entry else {})}, measured=is_measured))
-        own = proof["comparison"].get("counts", {}).get(entry["id"])  # a measured cost's own count is its claimed saving, whatever its kind
-        if (own and (is_measured or entry.get("kind") != "preservation") and " remaining work " not in "; ".join(reasons)
-                and not _own_count(entry["id"], proof["comparison"], entry.get("remaining"))):
-            ridx = proof["comparison"].get("runIndex")
-            tag = f" (runIndex {ridx})" if ridx is not None else ""
-            reasons.append(f"its count must fall on the candidate{tag}: {entry['id']} {own[0]} -> {own[1]}; remove that work in the code")
-    if is_measured and " remaining work " not in "; ".join(reasons) and not any(
+        run = proof["comparison"]
+        issue = _case_issue({**proof, "kind": entry.get("kind"),
+                             **({"remaining": entry["remaining"]} if "remaining" in entry else {})}, measured=is_measured)
+        if issue:
+            reasons.append(issue)
+            if issue.runnable or issue.action in {"ceiling", "metric"}:
+                continue
+        own = run.get("counts", {}).get(entry["id"])
+        if own and (is_measured or entry.get("kind") != "preservation") and not _own_count(entry["id"], run, entry.get("remaining")):
+            reasons.append(Issue(f"its count must fall on the candidate: {entry['id']} {own[0]} -> {own[1]}; remove that work in the code", index=run.get("runIndex")))
+    if is_measured and not any(issue.runnable or issue.action in {"ceiling", "metric"} for issue in reasons) and not any(
             _own_count(entry["id"], run, entry.get("remaining"))
             or len(run["arms"]) == 4 and original_outcome(run) == "failed" and run["valid"]
             for proof in candidates if (run := proof["comparison"]).get("valid")):
         refs = {proof["comparison"]["command"] for proof in candidates}
         shared = any(other["id"] != entry["id"] and other["id"] in measured
                      and (other.get("comparison") or {}).get("command") in refs for other in proofs)
-        reasons.append(("shares its case with another measured cost and prints no falling count of its own" if shared
-                        else "measure its own work on both trees") + f': WORKFLOW_METRICS={{"{entry["id"]}": COUNT, ...}}')
-    return list(dict.fromkeys(reasons))
+        reasons.append(Issue(("shares its case with another measured cost and prints no falling count of its own" if shared
+                              else "measure its own work on both trees") + f': WORKFLOW_METRICS={{"{entry["id"]}": COUNT, ...}}'))
+    return list(dict.fromkeys([*declarations, *reasons]))
 
 
 def binding(proof: JsonObject, run: JsonObject, references: JsonObject, recorded: list[object] | None = None) -> JsonObject:
@@ -359,23 +380,34 @@ def current_cases(items: list[JsonObject], runs: list[JsonObject], retired: set[
 
 
 def open_obligations(items: list[JsonObject], evaluation: list[JsonObject] | None = None, current: list[JsonObject] | None = None,
-                     keys: bool = False, measured: tuple[str, ...] = ()) -> list[str]:
-    """One command is one case. Output and framework names never determine readiness. `keys`: a testing reply's lines, whose
-    case rows carry the commands: a declaration is counted, not quoted."""
-    retained = evaluation or []
+                     keys: bool = False, measured: tuple[str, ...] = (), *, work: dict[str, list[Issue]] | None = None,
+                     display: Callable[[str, str], str] | None = None) -> list[str]:
+    """Project each adjudicated case into receipt lines and, for dispatch, the work still owed by item."""
     lines, rerun_items, rerun_cases = [], 0, 0
-    proofs = [*(current or items), *retained]
-    for group, retained_item in ((items, False), (retained, True)):
+    proofs = [*(current if current is not None else items), *(evaluation or [])]
+    for group, retained in ((items, False), (evaluation or [], True)):
         for entry in group:
-            reasons = _case_question(entry) if retained_item else _question(entry, proofs, keys, measured)
+            name = entry["id"]
+            if retained:
+                issue = _case_issue(entry)
+                reasons = [issue] if issue else []
+            else:
+                reasons = _question(entry, proofs, measured)
             if not reasons:
                 continue
-            if reasons == ["execution inputs changed or unrecorded" + RERUN]:
-                rerun_items += not retained_item
-                rerun_cases += retained_item
+            if work is not None:
+                work[name] = list(dict.fromkeys([*work.get(name, ()), *reasons]))
+            if all(issue.action == "stale" for issue in reasons):
+                rerun_items += not retained
+                rerun_cases += retained
                 continue
-            label = ("retained " if retained_item else "") + f"{entry.get('caseKey', entry['id'])} ({entry.get('kind') or 'kind?'})"
-            lines.append(label + ": " + "; ".join(reasons))
+            label = ("retained " if retained else "") + f"{entry.get('caseKey', name)} ({entry.get('kind') or 'kind?'})"
+            details = []
+            if keys and (declared := sum(issue.action == "declare" for issue in reasons)):
+                details.append(f"unexecuted declarations: {declared}" + RERUN)
+            details.extend(issue.line(display(name, issue.command) if display and issue.command else "") for issue in reasons
+                           if not keys or issue.action != "declare")
+            lines.append(label + ": " + "; ".join(details))
     if rerun_items or rerun_cases:
         lines.append(f"{rerun_items} items and {rerun_cases} cases need a rerun{RERUN}")
     return lines
