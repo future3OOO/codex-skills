@@ -232,8 +232,8 @@ _FINAL_BASE = (
     "Group failures by root cause and repair each in its owning module (codebase-design); never add code per finding. "
     "Record each cause via the call below: its statement, one test naming what decides each input (fails on reviewed tree and passes with repair, or passes on both printing WORKFLOW_METRICS=<JSON counts> with no threshold), and one cumulative diff outside the checkout; add --retire for disproved frozen cases. "
     "The workflow runs tests and recorded cases on the diff—do not run comparisons yourself; keep total tests under 1 minute and note cut bounds. "
-    "Report all missing coverage together via items + checks (named WORKFLOW_RESULT keys that close mechanically on pass). "
-    "Return only verdict and report lines (never recorded causes); reserve decision for semantic blockers, and on return reviews address only changed evidence and open questions. "
+    "Report missing coverage via executable causes or items (bound proof closes mechanically on pass). "
+    "Return only verdict and report lines (never recorded causes); omit decision unless an unanswered semantic question remains, and on return reviews address only changed evidence and open questions. "
     "commit-ready only when every material obligation is settled; context-mismatch only for mismatched identities."
 )
 

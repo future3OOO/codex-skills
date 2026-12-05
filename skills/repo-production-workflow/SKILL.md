@@ -118,7 +118,7 @@ Required behavior stays fixed. The runtime owns acceptance and rechecks retained
 repair, including reopening when waste returns. For a missing request promise,
 reconcile the requirement and extend affected coverage before implementing it.
 After an incomplete verdict, finish the code fixes and proof corrections together.
-Use TDD during repair. Failed checks stay with the lead and close mechanically on pass; reconsult only for a semantic dispute or open decision finding. Every map item closes before review.
+Use TDD during repair. Bound finding tests and owed item proof stay with the lead and close mechanically on pass; reconsult only for a semantic dispute or open decision finding. Every map item closes before review.
 
 ### 11. Final Codex Advisor review
 

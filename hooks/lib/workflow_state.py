@@ -375,10 +375,6 @@ def set_phase(
         )
 
 
-def _finding_owed(entry: JsonObject) -> bool:
-    return bool(entry.get("proof") or entry.get("checks"))
-
-
 def _record_stage_settlement(identity: RepoIdentity, state: JsonObject, candidate: str) -> ManifestWrite | None:
     """Close a review stage mechanically once TDD and verification pass and a pending finding closed on this tree."""
     if state.get("tdd") != "passed" or state.get("verification") != "passed":
@@ -392,10 +388,10 @@ def _record_stage_settlement(identity: RepoIdentity, state: JsonObject, candidat
             reviewed = manifest_write(state["workflowId"], kind, tree_manifest(identity))
             state["reviewManifestId"] = reviewed.manifest_id
             if stage == "final":
-                state.update(judgedTree=candidate, finalReview={"source": source, "status": "commit-ready", "findings": "none", "checked": True,
+                state.update(phase="final-review", judgedTree=candidate, finalReview={"source": source, "status": "commit-ready", "findings": "none", "checked": True,
                                                                  **({"intakeEvidence": final["intakeEvidence"]} if final.get("intakeEvidence") else {})})
             else:
-                state["codeReview"] = {"status": "passed", "findings": "none"}
+                state.update(phase="code-review", codeReview={"status": "passed", "findings": "none"})
             return reviewed
     return None
 
@@ -458,15 +454,13 @@ def commit_tdd(identity: RepoIdentity, slug: str, workflow_id: str | None, summa
             state["measuredItems"] = [name for name in state["measuredItems"] if name not in release["released"]]
         write = evidence_write(state["workflowId"], "tdd", summary_doc)
         state["tddEvidence"] = write.evidence_id
-        reopened = False
         if finding_updates and not drift:
             for idx, entry in enumerate(state.get("findingStates", [])):
                 key = (str(entry.get("intakeEvidenceId", "")), str(entry.get("findingId", "")))
                 if entry.get("status") in {"pending", "resolved"} and (settled := finding_updates.get(key)) is not None:
-                    reopened |= entry.get("status") == "resolved" and settled.get("status") == "pending"
                     state["findingStates"][idx] = {
                         **settled,
-                        **({"dispositionEvidenceId": write.evidence_id} if not _finding_owed(settled) else {}),
+                        **({"dispositionEvidenceId": write.evidence_id} if not settled.get("proof") else {}),
                         **({"settledTree": candidate} if settled.get("status") == "resolved" else {}),
                     }
         state["activeCandidateTree"] = candidate
@@ -474,7 +468,7 @@ def commit_tdd(identity: RepoIdentity, slug: str, workflow_id: str | None, summa
         state["phase"] = "tdd"
         state.pop("paused", None)
         held = [entry for entry in state.get("findingStates", ()) if entry["stage"] == "final" and _finding_unresolved(entry)]
-        if reopened or pending and (not selected_only or transaction.manifest(state.get("reviewManifestId")) != tree_before):
+        if pending and (not selected_only or transaction.manifest(state.get("reviewManifestId")) != tree_before):
             _reset_reviews(state)
         elif state.get("finalReview", {}).get("status") == "fix-before-commit" and held and all(entry.get("decision") for entry in held):
             if behavior_map.proof_signature(summary_doc) != behavior_map.proof_signature(previous_doc or transaction.evidence(expected_evidence_id)):
@@ -506,7 +500,7 @@ def _settle_executed(state: JsonObject, execution: JsonObject, evidence_id: str)
     for entry, _ in outcomes:  # a finding settles only when every binding case it holds does
         if entry is not None:
             was_pending = entry.get("status") == "pending"
-            new_status = "resolved" if not _finding_owed(entry) and all(done for other, done in outcomes if other is entry) else "pending"
+            new_status = "resolved" if not entry.get("proof") and all(done for other, done in outcomes if other is entry) else "pending"
             entry.update(status=new_status, dispositionEvidenceId=evidence_id)
             if new_status == "resolved" and was_pending:
                 entry["settledTree"] = execution["measuredTree"]
@@ -533,11 +527,9 @@ def _settle_accepted(
             if stage == "code-review" and verdict == "complete" and not entry.get("bindings"):
                 entry.pop("decision", None)
                 entry.pop("proof", None)
-                entry.pop("checks", None)
-                entry.pop("requiredChecks", None)
                 entry.update(status="resolved", dispositionEvidenceId=evidence_id)
             elif entry.get("decision"):
-                if _finding_owed(entry):
+                if entry.get("proof"):
                     del entry["decision"]  # the verdict accepts the decision alone
                 else:
                     entry.update(status="resolved", dispositionEvidenceId=evidence_id)
@@ -546,9 +538,9 @@ def _settle_accepted(
 def _review_proof_owed(state: JsonObject) -> list[str]:
     """Open code-review findings that still owe bound TDD cases (`FINDING (ITEM, ...)`)."""
     return [
-        f"{entry['findingId']} ({'; '.join(f'{k}: ' + ', '.join(v) for k, v in sorted(entry['checks'].items())) if entry.get('checks') else ', '.join(sorted(entry['proof']))})"
+        f"{entry['findingId']} ({', '.join(sorted(entry['proof']))})"
         for entry in state.get("findingStates", ())
-        if entry.get("stage") == "code-review" and entry.get("producer") == "code-review" and _finding_unresolved(entry) and _finding_owed(entry)
+        if entry.get("stage") == "code-review" and entry.get("producer") == "code-review" and _finding_unresolved(entry) and entry.get("proof")
     ]
 
 
@@ -556,7 +548,7 @@ def _stage_unresolved(state: JsonObject, stage: str, source: str, *, decisions: 
     """Whether any registered finding of this stage and producer is still open."""
     return any(_finding_unresolved(entry) and any(ref.get("stage") == stage and ref.get("producer") == source
                                                   for ref in (entry, *entry.get("observations", [])))
-               for entry in state.get("findingStates", []) if decisions or not entry.get("decision") or _finding_owed(entry))
+               for entry in state.get("findingStates", []) if decisions or not entry.get("decision") or entry.get("proof"))
 
 
 def _review_current(state: JsonObject, review: JsonObject | None, candidate: str) -> bool:
@@ -683,7 +675,7 @@ def commit_rejections(identity: RepoIdentity, slug: str, workflow_id: str, recor
         state["rejections"] = [*state.get("rejections", []), *stored]
         findings = {record["target"] for record in records if record["kind"] == "finding"}
         for entry in state.get("findingStates", []):
-            if (entry["stage"] == "final" or entry.get("decision") or entry.get("checks")) and entry["findingId"] in findings:
+            if (entry["stage"] == "final" or entry.get("decision")) and entry["findingId"] in findings:
                 entry["status"] = "rejected"
         final = state.get("finalReview", {})
         if final.get("status") in {"commit-ready", "fix-before-commit"} and not _stage_unresolved(state, "final", final["source"]):
@@ -1034,17 +1026,12 @@ def _register_finding_intake(
             current["decision"] = True
         if item.get("proof"):  # a repeated item keeps the cases its first observation saw
             current["proof"] = {**item["proof"], **current.get("proof", {})}
-        if item.get("checks"):
-            prior_checks = current.get("requiredChecks") or current.get("checks") or {}
-            merged = {**prior_checks, **{name: list(dict.fromkeys([*prior_checks.get(name, ()), *names])) for name, names in item["checks"].items()}}
-            current["checks"] = {k: list(v) for k, v in merged.items()}
-            current["requiredChecks"] = merged
         if item.get("rejected"):  # a withdrawal names one executable observation, not its whole finding
             binding_key = f'{item["priorFinding"]["evidenceId"]}:{item["priorFinding"]["id"]}'
             for target in finding_states:
                 if binding_key in (target.get("bindings") or ()):
                     target["bindings"].pop(binding_key, None)
-                    if not target["bindings"] and not _finding_owed(target) and not target.get("decision"):
+                    if not target["bindings"] and not target.get("proof") and not target.get("decision"):
                         target.update(status="resolved", dispositionEvidenceId=intake_id)
         elif item["material"] and "probe" in item:  # where it binds; only a code-review finding's reviewer waits on it
             current.setdefault("bindings", {})[f'{intake_id}:{item["id"]}'] = intake["candidateTree"]
@@ -1868,12 +1855,7 @@ def next_operation(identity: RepoIdentity, state: JsonObject, readiness: JsonObj
                 if owed and state.get("verification") == "passed":
                     operation["proofOwed"] = owed
             else:
-                check_parts = [f"{row['findingId']} ({'; '.join(f'{k}: ' + ', '.join(v) for k, v in sorted(row['checks'].items()))})" for row in pending if row.get("checks")]
-                operation["input"] = (
-                    f"Bind passing case(s) reporting each named check in WORKFLOW_RESULT ({'; '.join(check_parts)}) via tdd --case ITEM 'COMMAND' to close mechanically; tdd --reject ID --report 'REASON' disputes the requirement."
-                    if check_parts else
-                    "A final finding closes when its repair passes, or at its advisor's return review; tdd --reject ID 'COMMAND' disproves its premise, --report 'REASON' gives a user rule or decision."
-                )
+                operation["input"] = "A final finding closes when its repair passes, or at its advisor's return review; tdd --reject ID 'COMMAND' disproves its premise, --report 'REASON' gives a user rule or decision."
         if instructions:
             if operation.get("input"):
                 instructions.append(operation["input"])
@@ -1910,8 +1892,6 @@ def open_findings(identity: RepoIdentity, state: JsonObject) -> list[JsonObject]
         row = {"findingId": entry["findingId"], "claim": finding["claim"]}
         if entry.get("proof"):
             row["proof"] = sorted(entry["proof"])
-        if entry.get("checks"):
-            row["checks"] = {k: list(v) for k, v in sorted(entry["checks"].items())}
         if run := finding.get("execution", {}).get("comparison"):
             row["probe"] = display_case_command(identity, run["command"], scratch)
             sides = ("candidate", "with the diff") if "change" in finding else ("original", "candidate")

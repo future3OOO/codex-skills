@@ -88,21 +88,25 @@ def _recorded_fields(raw: JsonObject) -> JsonObject:
 
 
 def default_expected(entry: JsonObject) -> str | None:
-    """Synthesized ceiling expectation when an item omits `expected`."""
+    """Default `expected` from `behavior` (with ceiling suffix when `remaining` is a nonnegative int)."""
+    if not (text := _text(entry.get("behavior"))):
+        return None
     remaining = entry.get("remaining")
-    return f"{text} (remaining <= {remaining})" if type(remaining) is int and remaining >= 0 and (text := _text(entry.get("behavior"))) else None
+    return f"{text} (remaining <= {remaining})" if type(remaining) is int and remaining >= 0 else text
 
 
 def _normalize_raw(raw: object) -> object:
-    """Normalize cost ceilings and drop redundant measured=True on unceilinged preservation items."""
+    """Normalize omitted `expected`, infer `measured=True` for cost ceilings, and drop redundant `measured=True` on unceilinged preservation."""
     if not isinstance(raw, dict):
         return raw
-    if raw.get("kind") == "preservation" and raw.get("measured") is True and "remaining" not in raw:
-        return {key: value for key, value in raw.items() if key != "measured"}
-    if type(raw.get("remaining")) is not int or raw["remaining"] < 0:
-        return raw
-    synthesized = default_expected(raw)
-    return {**raw, **({"measured": True} if "measured" not in raw else {}), **({"expected": synthesized} if synthesized and not _text(raw.get("expected")) else {})}
+    out = dict(raw)
+    if not _text(out.get("expected")) and (synthesized := default_expected(out)):
+        out["expected"] = synthesized
+    if out.get("kind") == "preservation" and out.get("measured") is True and "remaining" not in out:
+        out.pop("measured", None)
+    elif type(out.get("remaining")) is int and out["remaining"] >= 0 and out.get("measured") is None:
+        out["measured"] = True
+    return out
 
 
 def map_errors(value: object, *, allow_runtime: bool) -> list[str]:
@@ -259,7 +263,7 @@ def original_outcome(run: JsonObject) -> str:
 
 
 RERUN = "; tdd reruns it"  # the fix of a reason the next bare tdd settles
-CORRECT = "edit the case and rerun tdd (or replace it with tdd --correct)"
+CORRECT = "edit the case and rerun tdd (or tdd --correct ITEM 'NEW')"
 
 
 def has_saving(entry: JsonObject) -> bool:
@@ -962,51 +966,18 @@ def proof_signature(document: JsonObject | None) -> str:
 
 def settle_finding_proof(
     finding_states: list[JsonObject], items: list[JsonObject], runs: list[JsonObject],
-    retired: set[str], read_doc: Callable[[str], JsonObject | None],
-    *, candidate: str | None = None, evaluation: list[JsonObject] | None = None, measured: tuple[str, ...] = (),
 ) -> dict[tuple[str, str], JsonObject]:
-    """Compute mechanical `proof` and named `checks` settlements from current passing cases without mutating state."""
-    owed = [e for e in finding_states
-            if e.get("material") is not False and (e.get("status") == "pending" and (e.get("proof") or e.get("checks"))
-                or e.get("status") == "resolved" and e.get("requiredChecks"))]
+    """Compute mechanical `proof` settlements from current passing cases without mutating state."""
+    owed = [e for e in finding_states if e.get("material") is not False and e.get("status") == "pending" and e.get("proof")]
     if not owed:
         return {}
-    current = item_keys(items, runs, {n for e in owed for n in (e.get("proof") or ())}, True)
-    check_items = {n for e in owed for n in (e.get("requiredChecks") or e.get("checks") or ())}
-    passed: dict[str, set[str]] = {}
-    if check_items:
-        check_runs = [{**r, "fresh": False} if candidate is not None and r.get("candidateTree") != candidate else r for r in runs]
-        blocked: dict[str, list[Issue]] = {}
-        cases = current_cases(items, check_runs, retired)
-        open_obligations(items, evaluation, cases, measured=measured, work=blocked)
-        failed: set[tuple[str, str]] = set()
-        for case in cases:
-            if (cid := case["id"]) not in check_items or cid in blocked:
-                continue
-            run = case["comparison"]
-            vals = (read_doc(ref) or {}).get("values") or () if (ref := run["arms"][-1].get("resultRef")) else ()
-            verdict = assertion_verdict(case, run) or {}
-            for mapping in (*(vals if len(vals) == 1 and isinstance(vals[0], dict) else ()),
-                            *(m for m in (verdict.get("checks"),) if isinstance(m, dict))):
-                for key, value in mapping.items():
-                    (failed.add((cid, key)) if value is False or value is None or value in ("failed", "error") else passed.setdefault(cid, set()).add(key))
-        for name, key in failed:
-            passed.get(name, set()).discard(key)
+    current = item_keys(items, runs, {n for e in owed for n in e["proof"]}, True)
     updates: dict[tuple[str, str], JsonObject] = {}
     for orig in owed:
         entry = copy.deepcopy(orig)
-        if entry.get("proof"):
-            entry["proof"] = {n: seen for n, seen in entry["proof"].items() if n in current and set(seen).issuperset(current[n])}
-            if not entry["proof"]:
-                entry.pop("proof", None)
-        if required := entry.get("requiredChecks") or entry.get("checks"):
-            entry["requiredChecks"] = required
-            if left := {n: rem for n, names in required.items() if (rem := [c for c in names if c not in passed.get(n, ())])}:
-                entry.update(checks=left, status="pending")
-                entry.pop("settledTree", None)
-            else:
-                entry.pop("checks", None)
-        if not entry.get("proof") and not entry.get("checks"):
+        entry["proof"] = {n: seen for n, seen in entry["proof"].items() if n in current and set(seen).issuperset(current[n])}
+        if not entry["proof"]:
+            entry.pop("proof", None)
             entry["status"] = "pending" if entry.get("decision") or entry.get("bindings") else "resolved"
         if entry != orig:
             updates[(str(orig.get("intakeEvidenceId", "")), str(orig.get("findingId", "")))] = entry

@@ -122,12 +122,9 @@ def _evaluate_assertions(identity: RepoIdentity, state: JsonObject, items: list[
                         if isinstance(holder, dict) and holder.get("id") == entry["id"] and holder.get("assert") == cmd_text and isinstance(holder.get("assertFiles"), dict):
                             holder["assertFiles"].update(new_reads)
                     key = key_for(cmd_text, digests, arms)
-            checks = next((json.loads(line.split("WORKFLOW_RESULT=", 1)[1]) for line in reversed(out.splitlines())
-                           if line.startswith("WORKFLOW_RESULT=")), None) if rc == 0 else None
             lines = (err + "\n" + out).strip().splitlines()
             record(run, entry["id"], {"command": str(cmd_text), "key": key, "passed": rc == 0,
-                                      **({"detail": lines[-1][:240]} if rc != 0 and lines else {}),
-                                      **({"checks": checks} if isinstance(checks, dict) else {})})
+                                      **({"detail": lines[-1][:240]} if rc != 0 and lines else {})})
     return changed
 
 
@@ -151,10 +148,7 @@ def _settle_document(identity: RepoIdentity, state: JsonObject, document: JsonOb
     )
     staged.update((write.evidence_id, write) for write in archive_savings(identity, state["workflowId"], document))
     document["behaviorMap"] = items
-    eval_cases = [{**e, "comparison": document["runs"][e["runIndex"]]} for e in document["evaluation"].values()
-                  if behavior_map.case_key(e["id"], document["runs"][e["runIndex"]]) not in retired]
-    return behavior_map.settle_finding_proof(state.get("findingStates", []), items, document["runs"], retired, read_doc,
-                                             candidate=candidate, evaluation=eval_cases, measured=tuple(state.get("measuredItems", ())))
+    return behavior_map.settle_finding_proof(state.get("findingStates", []), items, document["runs"])
 
 
 def _probe_outcome(arm: JsonObject) -> str:
@@ -477,10 +471,7 @@ def execute_verdict(identity: RepoIdentity, state: JsonObject, verdict: JsonObje
         elif missing := [name for name in item.get("items", ()) if name not in proved]:
             report(item, "it names no recorded map item: " + ", ".join(missing))
         elif "items" in item:
-            if item.get("checks"):
-                lines.append({**item, "execution": {"kind": "claim"}, "material": True, "checks": {name: list(item["checks"]) for name in item["items"]}})
-            else:
-                lines.append({**item, "execution": {"kind": "claim"}, "material": True, "proof": {name: proved[name] for name in item["items"]}})
+            lines.append({**item, "execution": {"kind": "claim"}, "material": True, "proof": {name: proved[name] for name in item["items"]}})
         elif item["id"] not in covered and item.get("decides") and not item.get("decision"):
             report(item, "a finding its input decides needs a cause and the repair, or the user's decision")
         elif item["id"] not in covered:
@@ -514,7 +505,7 @@ def check_retained(identity: RepoIdentity, slug: str | None, workflow_id: str | 
              and entry.get("status") != "rejected"}
     restore = any(_finding_state(state, *key).get("dispositionEvidenceId") != checked for key in known)
     reports = [{"evidenceId": entry["intakeEvidenceId"], "id": entry["findingId"], "execution": {"kind": "claim"}}
-               for entry in state.get("findingStates", []) if _finding_unresolved(entry) and not entry.get("decision") and not entry.get("proof") and not entry.get("checks")
+               for entry in state.get("findingStates", []) if _finding_unresolved(entry) and not entry.get("decision") and not entry.get("proof")
                and (entry["intakeEvidenceId"], entry["findingId"]) not in known]
     execution = {"measuredTree": tree, "measuredEvidence": state.get("tddEvidence"), "findings": [], "reexecuted": list(known.values()), "runs": []}
     if "results" in cached and cached["findingRefs"] == references and not reports:
@@ -786,7 +777,7 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
             del receipt["phase"]
             unresolved = [entry for entry in state.get("findingStates", []) if entry["stage"] == "code-review" and entry["producer"] == "code-review" and _finding_unresolved(entry)]
             delivered = {finding["id"] for finding in execution["findings"]}
-            waiting = [entry["findingId"] for entry in unresolved if not entry.get("decision") and (candidate in entry.get("bindings", {}).values() or ws._finding_owed(entry))]
+            waiting = [entry["findingId"] for entry in unresolved if not entry.get("decision") and (candidate in entry.get("bindings", {}).values() or entry.get("proof"))]
             owed = [entry["findingId"] for entry in unresolved if entry["findingId"] not in {*waiting, *delivered}]
             if action != "code-review" and not repair:
                 receipt["leadNext"] = step
@@ -1057,10 +1048,7 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
                      and frozen_signature == json.dumps(evaluation, sort_keys=True) and not gone)
     finding_updates = None
     if unchanged_doc:
-        finding_updates = behavior_map.settle_finding_proof(
-            state.get("findingStates", []), items, runs, retired, read_doc, candidate=candidate,
-            evaluation=[{**e, "comparison": runs[e["runIndex"]]} for e in evaluation.values() if behavior_map.case_key(e["id"], runs[e["runIndex"]]) not in retired],
-            measured=tuple(state.get("measuredItems", ())))
+        finding_updates = behavior_map.settle_finding_proof(state.get("findingStates", []), items, runs)
     if unchanged_doc and not finding_updates:
         readiness = None if selected_only else _readiness_lines(identity, state, items,
                     documents=(current, None), candidate=active_candidate_tree(identity), keys=True)
@@ -1194,6 +1182,8 @@ def qualify_cases(
         arm = result["arms"][0]
         if arm["outcome"] == "incomplete":
             return arm.get("error") or behavior_map.failure_line(arm)
+        if arm.get("exitCode") in (126, 127):
+            return f"the command could not run (exit {arm['exitCode']}): " + behavior_map.failure_line(arm)
         if entry.get("measured") is True:
             if arm["outcome"] != "passed":
                 return f"the command exited {arm['exitCode']}: " + behavior_map.failure_line(arm)
@@ -1349,7 +1339,7 @@ def _reject(identity: RepoIdentity, state: JsonObject, requests: list[list[str]]
     items = {entry["id"]: entry for entry in all_items or [] if entry["id"] in state.get("measuredItems", [])}
     known_cases = _known_cases(all_items or [], (current or {}).get("runs", []), behavior_map.evaluation_map(state, current))
     keyed, by_item_cmd = {key: run["command"] for _, key, run, _ in known_cases}, {eid: run["command"] for eid, _, run, _ in known_cases}
-    findings = {ref["id"]: entry for entry in state.get("findingStates", []) if entry["stage"] == "final" or entry.get("decision") or entry.get("checks")
+    findings = {ref["id"]: entry for entry in state.get("findingStates", []) if entry["stage"] == "final" or entry.get("decision")
                 for ref in ({"id": entry["findingId"]}, *entry.get("observations", []))}
     scratch = scratch_path(identity, state)
     records, rows = [], []

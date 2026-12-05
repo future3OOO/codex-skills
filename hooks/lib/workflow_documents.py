@@ -11,6 +11,7 @@ from .behavior_map import CREATION_SHAPE, _strings, map_errors, merge, parse_inp
 from .state_store import utc_timestamp
 
 JsonObject = dict[str, object]
+_NO_DECISION = frozenset({"none", "n/a", "na", "null", "no"})
 
 
 def load_json(path: str, *, label: str, unique: bool = False, allow_list: bool = False):
@@ -108,12 +109,13 @@ def advisor_envelope(
         if kind not in ("behavioral", "nonbehavioral"):
             kind = "behavioral"
         identifiers.add(identifier)
-        if (stage != "preflight" and any(key in item and not _text(item[key]) for key in ("decides", "quote", "decision"))
-                or "items" in item and (stage == "preflight" or (_strings(item["items"]) or ()) != item["items"])
-                or "checks" in item and (stage == "preflight" or (_strings(item["checks"]) or ()) != item["checks"])):
-            raise ValueError(f"advisor finding {identifier}: decides, quote and decision are text when given; items and checks are non-empty string lists")
-        if "checks" in item and "items" not in item:
-            raise ValueError(f"advisor finding {identifier}: checks requires items naming the map item(s) they verify")
+        if (stage != "preflight" and any(key in item and not _text(item[key]) for key in ("decides", "quote"))
+                or stage != "preflight" and item.get("decision") is not None and not isinstance(item["decision"], str)
+                or "items" in item and (stage == "preflight" or (_strings(item["items"]) or ()) != item["items"])):
+            raise ValueError(f"advisor finding {identifier}: decides, quote and decision are text when given; items is a non-empty string list")
+        decision = item["decision"].strip() if stage != "preflight" and _text(item.get("decision")) else None
+        if decision and decision.rstrip(".").lower() in _NO_DECISION:
+            decision = None
         prior, withdrawn = item.get("priorFinding"), stage == "review" and item.get("rejected") is True  # its author's withdrawal
         valid_prior = (
             isinstance(prior, dict) and set(prior) == {"evidenceId", "id"} and all(map(_text, prior.values()))
@@ -124,15 +126,17 @@ def advisor_envelope(
         prior = prior.strip() if isinstance(prior, str) else prior
         # a verdict's finding binds through its cause, or stays open with the user's decision; a preflight finding says itself
         finding = {"id": identifier, "claim": item["claim"], "kind": kind,
-                   "material": item.get("material") is True if stage == "preflight" else _text(item.get("decision"))}
+                   "material": item.get("material") is True if stage == "preflight" else bool(decision)}
         if prior is not None:
             finding["priorFinding"] = prior
         if withdrawn:
             finding["rejected"] = True
         if stage != "preflight":
-            for key in ("decides", "quote", "decision", "items", "checks"):
+            for key in ("decides", "quote", "items"):
                 if key in item:
                     finding[key] = item[key]
+            if decision:
+                finding["decision"] = decision
         typed.append(finding)
     causes, repair = value.get("causes", []), value.get("repair") or None  # a blank repair names none
     if not isinstance(causes, list) or not all(isinstance(cause, dict) and _text(cause.get("id")) and _text(cause.get("test"))
@@ -170,12 +174,12 @@ CASE = "A case is one command the workflow runs on both trees, printing WORKFLOW
 ADVISOR_SHAPES = {
     "preflight": '{"schemaVersion":1,"findings":[{"id":"SPEC-1","claim":"..."}],"verdict":"approved","draft":{"authoritativeContract":"text","items":[' + ITEM_SHAPE + '],"removed":["BM_Y"]}}',
     "final": ('{"schemaVersion":1,"verdict":"commit-ready|fix-before-commit|context-mismatch","findings":[{"id":"F1","claim":"...",'
-              '"items":["BM_X"],"checks":["named_check"],'
-              '"decision":"only when semantic judgment is required with no deterministic check: the evidence and exact question"}]}'),
+              '"items":["BM_X"],'
+              '"decision":"omit unless an unanswered semantic question requires reconsultation: evidence and exact question"}]}'),
     # the reviewer's verdict file: its command carries the verdict
     "review": ('{"schemaVersion":1,"findings":[{"id":"F1","claim":"...",'
                '"decides":"what decides its input","quote":"request words it relies on","decision":"evidence and the exact user decision needed",'
-               '"items":["BM_X"],"checks":["named_check"]}],'
+               '"items":["BM_X"]}],'
                '"causes":[{"id":"C1","findings":["F1"],"cause":"where it starts, what else it breaks",'
                '"test":"COMMAND","lines":{"added":0,"removed":0},"functions":{"name":"why the owner could not hold it"},"retires":[["ITEM","COMMAND"]]}],'
                '"repair":"/scratch/repair.diff"}'),
