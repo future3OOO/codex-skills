@@ -31,7 +31,7 @@ from ._workflow_db import (
     read_evidence,
     read_manifest,
 )
-from .case_runner import archive_savings, evaluate_tree_meter, refresh_proof, revised_probe, remove_execution_tree, replay_workload, scratch_path as scratch_path
+from .case_runner import refresh_proof, revised_probe, remove_execution_tree, scratch_path as scratch_path
 from .command_runner import compact_case_command, display_case_command
 from .repo_identity import RepoIdentity
 from .workflow_documents import ADVISOR_SHAPES, CASE, RECORD_SHAPES, validate_advisor_projection, validate_design_declaration, quality_candidates
@@ -193,6 +193,8 @@ def _derive_next_action(state: JsonObject) -> str:
         return "tdd"
     if phase == "final-review":
         review = state.get("finalReview", {})
+        if _stage_unresolved(state, "final", review.get("source") or "codex-advisor", decisions=False):
+            return "address-review-findings"
         if state.get("finalStarted") and (review.get("status") == "pending" or review.get("findings") == "addressed"):
             return "re-consult-final-review"
         if isinstance(review, dict) and review.get("status") not in {None, "pending"}:
@@ -373,11 +375,36 @@ def set_phase(
         )
 
 
+def _finding_owed(entry: JsonObject) -> bool:
+    return bool(entry.get("proof") or entry.get("checks"))
+
+
+def _record_stage_settlement(identity: RepoIdentity, state: JsonObject, candidate: str) -> ManifestWrite | None:
+    """Close a review stage mechanically once TDD and verification pass and a pending finding closed on this tree."""
+    if state.get("tdd") != "passed" or state.get("verification") != "passed":
+        return None
+    final = state.get("finalReview") or {}
+    specs = ((("final", final.get("source") or "codex-advisor", "final-review-tree"),) if state.get("finalStarted") and not state.get("finalReviewContextMismatchEvidence") and final.get("status") != "commit-ready"
+             else (("code-review", "code-review", "lead-review-tree"),) if state.get("codeReviewEvidence") and (state.get("codeReview") or {}).get("status") == "pending" else ())
+    for stage, source, kind in specs:
+        rows = [e for e in state.get("findingStates", ()) if e.get("stage") == stage]
+        if rows and not _stage_unresolved(state, stage, source) and not any(e.get("status") == "rejected" for e in rows) and any(e.get("status") == "resolved" and e.get("settledTree") == candidate for e in rows):
+            reviewed = manifest_write(state["workflowId"], kind, tree_manifest(identity))
+            state["reviewManifestId"] = reviewed.manifest_id
+            if stage == "final":
+                state.update(judgedTree=candidate, finalReview={"source": source, "status": "commit-ready", "findings": "none", "checked": True,
+                                                                 **({"intakeEvidence": final["intakeEvidence"]} if final.get("intakeEvidence") else {})})
+            else:
+                state["codeReview"] = {"status": "passed", "findings": "none"}
+            return reviewed
+    return None
+
+
 @comparison_scope()
 def commit_tdd(identity: RepoIdentity, slug: str, workflow_id: str | None, summary_doc: JsonObject, *, expected_evidence_id=None,
-               tree_before=None, selected_only=False, release: JsonObject | None = None) -> tuple[JsonObject, str, JsonObject | None]:
-    """Publish comparisons; full calls also judge readiness. `release`: the declines the advisor that bound them released
-    and kept, settled with the map that no longer holds the released items."""
+               tree_before=None, selected_only=False, release: JsonObject | None = None,
+               finding_updates: dict[tuple[str, str], JsonObject] | None = None) -> tuple[JsonObject, str, JsonObject | None]:
+    """Atomically persist settled comparisons, judgments and evidence references; no workload replay runs inside the ledger lock."""
     with _ledger_mutation(identity, expected_candidate_tree=release and release["intake"]["candidateTree"]) as transaction:
         state = _bound_instance_state(transaction.state, slug, workflow_id)
         if state.get("revalidation") and tree_before is None:
@@ -387,8 +414,10 @@ def commit_tdd(identity: RepoIdentity, slug: str, workflow_id: str | None, summa
             raise WorkflowError("comparison requires this workflow's recorded preflight")
         if state.get("tddEvidence") != expected_evidence_id:
             raise WorkflowError("probe obligations changed during execution; retry against current evidence")
+        previous_doc = None
         items = behavior_map.recorded_map(summary_doc) or []
         candidate = active_candidate_tree(identity)
+        drift = None
         # The latest run on the measured tree; none when every case of the call was refused after an edit.
         if tree_before is not None and (run := next((run for run in reversed(summary_doc["runs"])
                                                      if run["candidateTree"] == summary_doc.get("candidateTree", run["candidateTree"])), None)):
@@ -401,15 +430,8 @@ def commit_tdd(identity: RepoIdentity, slug: str, workflow_id: str | None, summa
                     if entry.get("comparison", {}).get("candidateTree") == run["candidateTree"]:
                         entry["comparison"].update(valid=False, bindingError=drift)
         if "evaluation" not in summary_doc:
-            summary_doc["evaluation"] = behavior_map.evaluation_map(state, transaction.evidence(state.get("tddEvidence")))
-        behavior_map.retain_evaluation(items, items, summary_doc["evaluation"], summary_doc["runs"], behavior_map.retired_keys(state))
-        staged = _EXECUTION.get().setdefault("resultEvidence", {})  # this call's results publish with this commit
-        behavior_map.retain_savings(summary_doc["evaluation"], items, summary_doc["runs"], candidate, lambda reference: (
-            (staged[reference].document if reference in staged else transaction.evidence(reference)) or {}).get("values", [None])[0],
-            evaluate_tree=lambda run, tree: evaluate_tree_meter(identity, run, tree, summary_doc["runs"]),
-            accepted=release.get("decided", ()) if release else (),
-            replay_units=lambda run: replay_workload(identity, state, run, summary_doc["runs"]))
-        staged.update((write.evidence_id, write) for write in archive_savings(identity, state["workflowId"], summary_doc))
+            previous_doc = transaction.evidence(expected_evidence_id)
+            summary_doc["evaluation"] = behavior_map.evaluation_map(state, previous_doc)
         runs = summary_doc["runs"]
         used = {case["comparison"]["runIndex"] for case in behavior_map.current_cases(items, runs)}
         used.update(entry["comparison"]["runIndex"] for entry in items if entry.get("comparison"))
@@ -436,26 +458,32 @@ def commit_tdd(identity: RepoIdentity, slug: str, workflow_id: str | None, summa
             state["measuredItems"] = [name for name in state["measuredItems"] if name not in release["released"]]
         write = evidence_write(state["workflowId"], "tdd", summary_doc)
         state["tddEvidence"] = write.evidence_id
-        owed = [entry for entry in state.get("findingStates", []) if entry.get("proof") and _finding_unresolved(entry)]
-        current = behavior_map.item_keys(items, runs, {name for entry in owed for name in entry["proof"]}, True)
-        for entry in owed:
-            entry["proof"] = {name: seen for name, seen in entry["proof"].items() if name in current and set(seen).issuperset(current[name])}
-            if not entry["proof"]:
-                entry.update(status="pending" if entry.get("decision") or entry.get("bindings") else "resolved",
-                             dispositionEvidenceId=write.evidence_id)
+        reopened = False
+        if finding_updates and not drift:
+            for idx, entry in enumerate(state.get("findingStates", [])):
+                key = (str(entry.get("intakeEvidenceId", "")), str(entry.get("findingId", "")))
+                if entry.get("status") in {"pending", "resolved"} and (settled := finding_updates.get(key)) is not None:
+                    reopened |= entry.get("status") == "resolved" and settled.get("status") == "pending"
+                    state["findingStates"][idx] = {
+                        **settled,
+                        **({"dispositionEvidenceId": write.evidence_id} if not _finding_owed(settled) else {}),
+                        **({"settledTree": candidate} if settled.get("status") == "resolved" else {}),
+                    }
         state["activeCandidateTree"] = candidate
         state["tdd"] = "in-progress" if pending else "passed"
         state["phase"] = "tdd"
         state.pop("paused", None)
         held = [entry for entry in state.get("findingStates", ()) if entry["stage"] == "final" and _finding_unresolved(entry)]
-        if pending and (not selected_only or transaction.manifest(state.get("reviewManifestId")) != tree_before):
+        if reopened or pending and (not selected_only or transaction.manifest(state.get("reviewManifestId")) != tree_before):
             _reset_reviews(state)
         elif state.get("finalReview", {}).get("status") == "fix-before-commit" and held and all(entry.get("decision") for entry in held):
-            _reset_reviews(state)  # this comparison differs from the one its advisor judged, and the open findings hold no test: its return review decides them
+            if behavior_map.proof_signature(summary_doc) != behavior_map.proof_signature(previous_doc or transaction.evidence(expected_evidence_id)):
+                _reset_reviews(state)
         elif readiness and readiness["reviewCurrent"]:
             state["codeReview"] = {"status": "passed", "findings": "none"}
+        manifests = [m] if (m := _record_stage_settlement(identity, state, candidate)) else []
         state["nextAction"] = _derive_next_action(state)
-        return _commit(transaction, state, "tdd-comparison", evidence=[*advice, write]), write.evidence_id, readiness
+        return _commit(transaction, state, "tdd-comparison", evidence=[*advice, write], manifests=manifests), write.evidence_id, readiness
 
 
 def _finding_unresolved(entry: JsonObject) -> bool:
@@ -477,8 +505,13 @@ def _settle_executed(state: JsonObject, execution: JsonObject, evidence_id: str)
         outcomes.append((entry, settled))
     for entry, _ in outcomes:  # a finding settles only when every binding case it holds does
         if entry is not None:
-            entry.update(status="resolved" if not entry.get("proof") and all(done for other, done in outcomes if other is entry) else "pending",
-                         dispositionEvidenceId=evidence_id)
+            was_pending = entry.get("status") == "pending"
+            new_status = "resolved" if not _finding_owed(entry) and all(done for other, done in outcomes if other is entry) else "pending"
+            entry.update(status=new_status, dispositionEvidenceId=evidence_id)
+            if new_status == "resolved" and was_pending:
+                entry["settledTree"] = execution["measuredTree"]
+            elif new_status == "pending":
+                entry.pop("settledTree", None)
 
 
 def _settle_accepted(
@@ -500,9 +533,11 @@ def _settle_accepted(
             if stage == "code-review" and verdict == "complete" and not entry.get("bindings"):
                 entry.pop("decision", None)
                 entry.pop("proof", None)
+                entry.pop("checks", None)
+                entry.pop("requiredChecks", None)
                 entry.update(status="resolved", dispositionEvidenceId=evidence_id)
             elif entry.get("decision"):
-                if entry.get("proof"):
+                if _finding_owed(entry):
                     del entry["decision"]  # the verdict accepts the decision alone
                 else:
                     entry.update(status="resolved", dispositionEvidenceId=evidence_id)
@@ -511,9 +546,9 @@ def _settle_accepted(
 def _review_proof_owed(state: JsonObject) -> list[str]:
     """Open code-review findings that still owe bound TDD cases (`FINDING (ITEM, ...)`)."""
     return [
-        f"{entry['findingId']} ({', '.join(sorted(entry['proof']))})"
+        f"{entry['findingId']} ({'; '.join(f'{k}: ' + ', '.join(v) for k, v in sorted(entry['checks'].items())) if entry.get('checks') else ', '.join(sorted(entry['proof']))})"
         for entry in state.get("findingStates", ())
-        if entry.get("stage") == "code-review" and entry.get("producer") == "code-review" and _finding_unresolved(entry) and entry.get("proof")
+        if entry.get("stage") == "code-review" and entry.get("producer") == "code-review" and _finding_unresolved(entry) and _finding_owed(entry)
     ]
 
 
@@ -521,7 +556,7 @@ def _stage_unresolved(state: JsonObject, stage: str, source: str, *, decisions: 
     """Whether any registered finding of this stage and producer is still open."""
     return any(_finding_unresolved(entry) and any(ref.get("stage") == stage and ref.get("producer") == source
                                                   for ref in (entry, *entry.get("observations", [])))
-               for entry in state.get("findingStates", []) if decisions or not entry.get("decision") or entry.get("proof"))
+               for entry in state.get("findingStates", []) if decisions or not entry.get("decision") or _finding_owed(entry))
 
 
 def _review_current(state: JsonObject, review: JsonObject | None, candidate: str) -> bool:
@@ -603,9 +638,10 @@ def commit_retained_checks(identity: RepoIdentity, slug: str, workflow_id: str, 
         if final.get("status") == "commit-ready" and final.get("findings") == "pending" and state.get("judgedTree") == execution["measuredTree"]:
             # the ready verdict's open findings ran on the tree it judged: settled, or left for the lead to fix or reject
             final.update(findings="pending" if _stage_unresolved(state, "final", final["source"]) else "none", checked=True)
+        manifests = [m] if (m := _record_stage_settlement(identity, state, execution["measuredTree"])) else []
         state["nextAction"] = _derive_next_action(state)
         state.setdefault("retainedChecks", {})[execution["measuredTree"]] = write.evidence_id
-        return _commit(transaction, state, "retained-checks", evidence=[write])
+        return _commit(transaction, state, "retained-checks", evidence=[write], manifests=manifests)
 
 
 def _draft_findings(state: JsonObject, findings: list[JsonObject]) -> list[JsonObject]:
@@ -647,7 +683,7 @@ def commit_rejections(identity: RepoIdentity, slug: str, workflow_id: str, recor
         state["rejections"] = [*state.get("rejections", []), *stored]
         findings = {record["target"] for record in records if record["kind"] == "finding"}
         for entry in state.get("findingStates", []):
-            if (entry["stage"] == "final" or entry.get("decision")) and entry["findingId"] in findings:
+            if (entry["stage"] == "final" or entry.get("decision") or entry.get("checks")) and entry["findingId"] in findings:
                 entry["status"] = "rejected"
         final = state.get("finalReview", {})
         if final.get("status") in {"commit-ready", "fix-before-commit"} and not _stage_unresolved(state, "final", final["source"]):
@@ -828,6 +864,8 @@ def commit_verification(
         if status == "passed":
             state["qualityGateEvidence"] = write.evidence_id
             state["verificationEvidence"] = write.evidence_id
+            if m := _record_stage_settlement(identity, state, active_candidate_tree(identity)):
+                manifests.append(m)
             state["nextAction"] = _derive_next_action(state)
         return _commit(
             transaction,
@@ -996,8 +1034,18 @@ def _register_finding_intake(
             current["decision"] = True
         if item.get("proof"):  # a repeated item keeps the cases its first observation saw
             current["proof"] = {**item["proof"], **current.get("proof", {})}
+        if item.get("checks"):
+            prior_checks = current.get("requiredChecks") or current.get("checks") or {}
+            merged = {**prior_checks, **{name: list(dict.fromkeys([*prior_checks.get(name, ()), *names])) for name, names in item["checks"].items()}}
+            current["checks"] = {k: list(v) for k, v in merged.items()}
+            current["requiredChecks"] = merged
         if item.get("rejected"):  # a withdrawal names one executable observation, not its whole finding
-            current.get("bindings", {}).pop(f'{item["priorFinding"]["evidenceId"]}:{item["priorFinding"]["id"]}', None)
+            binding_key = f'{item["priorFinding"]["evidenceId"]}:{item["priorFinding"]["id"]}'
+            for target in finding_states:
+                if binding_key in (target.get("bindings") or ()):
+                    target["bindings"].pop(binding_key, None)
+                    if not target["bindings"] and not _finding_owed(target) and not target.get("decision"):
+                        target.update(status="resolved", dispositionEvidenceId=intake_id)
         elif item["material"] and "probe" in item:  # where it binds; only a code-review finding's reviewer waits on it
             current.setdefault("bindings", {})[f'{intake_id}:{item["id"]}'] = intake["candidateTree"]
         root = root_of(current)
@@ -1293,6 +1341,7 @@ CHANNELS = (
 def _review_entries(
     identity: RepoIdentity, scratch: str | None, items: list[JsonObject],
     rejected: dict[str, JsonObject], earned: dict[str, float],
+    runs: list[JsonObject] | None = None, retired: set[str] = frozenset(),
 ) -> list[JsonObject]:
     """Each map item as a reviewer or advisor reads it: its obligation, its comparison's results, command and failure
     output, and its decline, a settled one without its output and command (retaining bounded reason). Successful
@@ -1323,26 +1372,32 @@ def _review_entries(
                 shown["command"] = compact_case_command(identity, str(shown["command"]), scratch)
             owner = declines.setdefault(_canonical(key_fields), eid)
             entry["rejection"] = shown if owner == eid else {"sameRejectionAs": owner}
-        if run := item.get("comparison"):
-            own = (run.get("counts") or {}).get(eid)
-            if own is not None and earned.get(eid, float("inf")) < own[1]:
-                entry["earnedBest"] = earned[eid]
-            expected = run.get("comparison") == "changed" and item.get("kind") != "preservation"  # its original failure is the expected one
-            view, arms = behavior_map.comparison_view(run, detail=True, show_output=not expected), run.get("arms", ())
-            recorded = [*(arm.get("key", "") for arm in arms[:(len(arms) + 1) // 2]), *(arm.get("inputs", "") for arm in arms)]
-            shown = {**{key: value for key, value in view.items() if key not in {"runIndex", "probeTree", "behaviorId"} and value is not None
-                        and (key, value) not in (("valid", True), ("sensitive", False))},
-                     "command": compact_case_command(identity, str(view["command"]), scratch) if view.get("command") else None,
-                     "proof": hashlib.sha256("".join(recorded).encode()).hexdigest()[:12],
-                     "arms": "passed" if view["comparison"] == "preserved" else [f"{arm['outcome']}:{arm['exitCode']}" for arm in view["arms"]] if expected
-                     else [{key: value for key, value in arm.items() if key != "tree" and value is not False and (key != "resultRef" or "differs" in view)}
-                           for arm in view["arms"]]}
-            owner = proofs.setdefault(_canonical(shown), eid)
-            if owner == eid and run.get("counts") and view["comparison"] == "preserved" and not pending:
-                cpu = (arms[-1].get("work") or {}).get("cpuSeconds")
-                if cpu is not None and (hottest is None or cpu > hottest[0]):
-                    hottest = cpu, shown, arms
-            entry["comparison"] = shown if owner == eid else {"sameProofAs": owner}
+        bound_runs = ([c["comparison"] for c in behavior_map.current_cases([item], runs, retired)]
+                      if runs is not None else ([item["comparison"]] if item.get("comparison") else []))
+        if bound_runs:
+            rendered = []
+            for run in bound_runs:
+                own = (run.get("counts") or {}).get(eid)
+                if own is not None and earned.get(eid, float("inf")) < own[1]:
+                    entry["earnedBest"] = earned[eid]
+                expected = run.get("comparison") == "changed" and item.get("kind") != "preservation"
+                view, arms = behavior_map.comparison_view(run, detail=True, show_output=not expected), run.get("arms", ())
+                recorded = [*(arm.get("key", "") for arm in arms[:(len(arms) + 1) // 2]), *(arm.get("inputs", "") for arm in arms)]
+                shown = {**{key: value for key, value in view.items() if key not in {"runIndex", "probeTree", "behaviorId"} and value is not None
+                            and (key, value) not in (("valid", True), ("sensitive", False))},
+                         "command": compact_case_command(identity, str(view["command"]), scratch) if view.get("command") else None,
+                         **({"assertion": av} if (av := behavior_map.assertion_verdict(item, run)) else {}),
+                         "proof": hashlib.sha256("".join(recorded).encode()).hexdigest()[:12],
+                         "arms": "passed" if view["comparison"] == "preserved" else [f"{arm['outcome']}:{arm['exitCode']}" for arm in view["arms"]] if expected
+                         else [{key: value for key, value in arm.items() if key != "tree" and value is not False and (key != "resultRef" or "differs" in view)}
+                               for arm in view["arms"]]}
+                owner = proofs.setdefault(_canonical(shown), eid)
+                if owner == eid and run.get("counts") and view["comparison"] == "preserved" and not pending:
+                    cpu = (arms[-1].get("work") or {}).get("cpuSeconds")
+                    if cpu is not None and (hottest is None or cpu > hottest[0]):
+                        hottest = cpu, shown, arms
+                rendered.append(shown if owner == eid else {"sameProofAs": owner})
+            entry["comparison" if len(rendered) == 1 else "comparisons"] = rendered[0] if len(rendered) == 1 else rendered
         entries.append(entry)
     if hottest:
         _, shown, arms = hottest
@@ -1470,7 +1525,8 @@ def checkpoint(identity: RepoIdentity, phase: str, *, reconsult: bool = False,
                 cid, best = case["id"], case["saving"]["best"]
                 earned[cid] = min(earned.get(cid, best), best)
         map_items = [item for item in items if item["id"] in declining] if declining else items
-        shared = _review_entries(identity, result["scratchPath"], map_items, rejections(state, "item"), earned)
+        shared = _review_entries(identity, result["scratchPath"], map_items, rejections(state, "item"), earned,
+                                 runs=(document or {}).get("runs", []), retired=behavior_map.retired_keys(state))
         readiness = readiness or _readiness_lines(identity, state)
         map_content = (_canonical({"preflightInterpretation": contract, "preflightFindings": state.get("advisorPreflight", {}).get("intakeEvidence"),
                                    "open": readiness["open"], "reviewCurrent": readiness["reviewCurrent"]})[:-1]
@@ -1812,7 +1868,12 @@ def next_operation(identity: RepoIdentity, state: JsonObject, readiness: JsonObj
                 if owed and state.get("verification") == "passed":
                     operation["proofOwed"] = owed
             else:
-                operation["input"] = "A final finding closes when its repair passes, or at its advisor's return review; tdd --reject ID 'COMMAND' disproves its premise, --report 'REASON' gives a user rule or decision."
+                check_parts = [f"{row['findingId']} ({'; '.join(f'{k}: ' + ', '.join(v) for k, v in sorted(row['checks'].items()))})" for row in pending if row.get("checks")]
+                operation["input"] = (
+                    f"Bind passing case(s) reporting each named check in WORKFLOW_RESULT ({'; '.join(check_parts)}) via tdd --case ITEM 'COMMAND' to close mechanically; tdd --reject ID --report 'REASON' disputes the requirement."
+                    if check_parts else
+                    "A final finding closes when its repair passes, or at its advisor's return review; tdd --reject ID 'COMMAND' disproves its premise, --report 'REASON' gives a user rule or decision."
+                )
         if instructions:
             if operation.get("input"):
                 instructions.append(operation["input"])
@@ -1849,6 +1910,8 @@ def open_findings(identity: RepoIdentity, state: JsonObject) -> list[JsonObject]
         row = {"findingId": entry["findingId"], "claim": finding["claim"]}
         if entry.get("proof"):
             row["proof"] = sorted(entry["proof"])
+        if entry.get("checks"):
+            row["checks"] = {k: list(v) for k, v in sorted(entry["checks"].items())}
         if run := finding.get("execution", {}).get("comparison"):
             row["probe"] = display_case_command(identity, run["command"], scratch)
             sides = ("candidate", "with the diff") if "change" in finding else ("original", "candidate")

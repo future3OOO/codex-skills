@@ -13,8 +13,33 @@ REQUIRED_FIELDS = frozenset({"id", "basis", "behavior", "seam", "expected"})
 KINDS = frozenset({"conformance", "contract", "preservation"})
 READING_FIELDS = frozenset({"interpretations", "interpretation", "authority"})
 # Optional map fields; witness and reading updates re-judge retained proof. `cases` holds declared commands not yet captured.
-JUDGEMENT_FIELDS = READING_FIELDS | {"kind", "basis", "boundaryInputs", "cases", "measured", "remaining"}
+JUDGEMENT_FIELDS = READING_FIELDS | {"kind", "basis", "boundaryInputs", "cases", "dependsOn", "assert", "measured", "remaining"}
 IDENTIFIER = re.compile(r"^[A-Z][A-Z0-9_-]{1,63}$")
+CREATION_SHAPE = '{"authoritativeContract":"text","items":[...]}'
+UPDATE_SHAPE = '{"items":[...],"removed":["BM_X"]}'
+
+
+def parse_input(value: object, *, creation: bool = False) -> JsonObject:
+    """Canonical map input boundary: `items` for creation and amendment, translating unambiguous legacy forms."""
+    if creation:
+        if not isinstance(value, dict):
+            raise ValueError(f"preflight input must be a JSON object shaped as {CREATION_SHAPE}")
+        if unknown := set(value) - {"authoritativeContract", "items", "behaviorMap"}:
+            raise ValueError(f"preflight document has unknown sections: {', '.join(sorted(unknown))}; expected {CREATION_SHAPE}")
+        if "items" in value and "behaviorMap" in value:
+            raise ValueError(f"ambiguous preflight map: supply items or legacy behaviorMap, not both; expected {CREATION_SHAPE}")
+        return {"authoritativeContract": value.get("authoritativeContract"), "items": value["items"] if "items" in value else value.get("behaviorMap")}
+    if isinstance(value, list):
+        return {"items": value}
+    if not isinstance(value, dict) or not value or (set(value) - {"items", "behaviorMap", "added", "removed"}):
+        raise ValueError(f"tdd-map expects {UPDATE_SHAPE}; statuses and dispositions are runner-owned")
+    if "behaviorMap" in value and ("items" in value or "added" in value):
+        raise ValueError(f"ambiguous tdd-map input: use canonical {UPDATE_SHAPE} (not behaviorMap with items/added)")
+    parts = [value[key] for key in ("items", "behaviorMap", "added") if key in value]
+    return {
+        **({"items": [e for p in parts for e in p] if all(isinstance(p, list) for p in parts) else next(p for p in parts if not isinstance(p, list))} if parts else {}),
+        **({"removed": value["removed"]} if "removed" in value else {}),
+    }
 
 
 def _text(value: object) -> str | None:
@@ -37,6 +62,12 @@ def _recorded_fields(raw: JsonObject) -> JsonObject:
         fields["boundaryInputs"] = copy.deepcopy(raw["boundaryInputs"])
     if values := _strings(raw.get("cases")):
         fields["cases"] = values
+    if cmd := _text(raw.get("assert")):
+        fields["assert"] = cmd
+    if isinstance(raw.get("dependsOn"), list):
+        deps = _strings(raw["dependsOn"]) if raw["dependsOn"] else []
+        if deps is not None:
+            fields["dependsOn"] = list(dict.fromkeys(deps))
     if (values := _strings(raw.get("interpretations"))) and len(values) >= 2:
         fields["interpretations"] = values
         if _text(raw.get("interpretation")) and _text(raw.get("authority")):
@@ -64,7 +95,7 @@ def _normalize_raw(raw: object) -> object:
 
 def map_errors(value: object, *, allow_runtime: bool) -> list[str]:
     if not isinstance(value, list):
-        return ["behaviorMap must be an array"]
+        return ["items must be an array"]
     errors, seen = [], set()
     for raw in map(_normalize_raw, value):
         if not isinstance(raw, dict):
@@ -77,6 +108,10 @@ def map_errors(value: object, *, allow_runtime: bool) -> list[str]:
         errors.extend(f"probe {identifier} requires {field}" for field in REQUIRED_FIELDS if not _text(raw.get(field)))
         if raw.get("cases") not in (None, []) and _strings(raw["cases"]) is None:
             errors.append(f"probe {identifier} cases must be a list of commands")
+        if raw.get("dependsOn") is not None and (not isinstance(raw["dependsOn"], list) or (raw["dependsOn"] and ((deps := _strings(raw["dependsOn"])) is None or any(not IDENTIFIER.fullmatch(dep) for dep in deps)))):
+            errors.append(f"probe {identifier} dependsOn must be a list of item ids")
+        if "assert" in raw and raw["assert"] is not None and not _text(raw["assert"]):
+            errors.append(f"probe {identifier} assert must be a non-empty command")
         if "remaining" in raw and (type(raw["remaining"]) is not int or raw["remaining"] < 0 or raw.get("measured") is not True):
             errors.append(f"probe {identifier} remaining requires measured=true and a nonnegative integer ceiling")
         if "measured" in raw and type(raw["measured"]) is not bool:
@@ -97,6 +132,8 @@ def validate_items(value: object, *, allow_runtime: bool) -> list[JsonObject]:
         item = {**{key: _text(raw[key]) for key in REQUIRED_FIELDS}, **_recorded_fields(raw)}
         if allow_runtime and "comparison" in raw:
             item["comparison"] = copy.deepcopy(raw["comparison"])
+        if allow_runtime and isinstance(raw.get("assertFiles"), dict):
+            item["assertFiles"] = copy.deepcopy(raw["assertFiles"])
         items.append(item)
     return items
 
@@ -126,8 +163,8 @@ def merge(
         for entry in folded.values():
             if isinstance(entry, dict):
                 prior = recorded.get(str(entry.get("id")).strip(), {})
-                kept = {key: prior[key] for key in fields if prior.get(key) not in (None, [])
-                        and not ("interpretations" in entry and key in ("interpretation", "authority"))
+                kept = {key: prior[key] for key in fields if (prior.get(key) not in (None, []) or (key == "dependsOn" and prior.get(key) == []))
+                        and not ("interpretations" in entry and entry["interpretations"] != prior.get("interpretations") and key in ("interpretation", "authority"))
                         and not (key == "expected" and prior.get("expected") == default_expected(prior))}
                 # An item's executable case is its seam unless it names another.
                 cases = entry.get("cases")
@@ -137,6 +174,10 @@ def merge(
     if errors and not collect:
         raise ValueError("; ".join(errors))
     updates = [e for e in merged if isinstance(e, dict)] if errors and isinstance(merged, list) else [] if errors else validate_items(merged, allow_runtime=False)
+    for e in updates:
+        prior = recorded.get(str(e.get("id") or "").strip(), {}) if isinstance(e, dict) else {}
+        if isinstance(e, dict) and e.get("assert") and e.get("assert") == prior.get("assert") and isinstance(prior.get("assertFiles"), dict):
+            e["assertFiles"] = copy.deepcopy(prior["assertFiles"])
     full = [entry for key, entry in {**recorded, **{str(e.get("id") or id(e)).strip(): e for e in updates}}.items() if key not in removed or key in keep]
     return (errors, full) if collect else (updates, full)
 
@@ -206,7 +247,7 @@ def original_outcome(run: JsonObject) -> str:
 
 
 RERUN = "; tdd reruns it"  # the fix of a reason the next bare tdd settles
-CORRECT = "tdd --correct ID[,ID] 'CASE' 'NEW' replaces the case for each item named, tdd --retire 'CASE' drops it"
+CORRECT = "edit the case and rerun tdd (or replace it with tdd --correct)"
 
 
 def has_saving(entry: JsonObject) -> bool:
@@ -221,14 +262,32 @@ def metric_gap(left: JsonObject, right: JsonObject) -> str | None:
     return None
 
 
-def _one_sided_report(run: JsonObject, identifier: str) -> bool:
-    """Only the diagnostic schema failed; the original workload measured this item on both trees."""
+def _workload_measured(run: JsonObject, identifier: str, *, require_all_metrics: bool = False) -> bool:
+    """Both arms ran cleanly and observed this item's metric on both trees (regardless of reporting/projection diffs)."""
     arms = run.get("arms", ())
-    return (not run.get("valid") and not run.get("bindingError") and not run.get("timedOut")
-            and len(arms) == 2 and bool(run.get("differs"))
+    return (not run.get("bindingError") and not run.get("timedOut") and len(arms) == 2
             and all(arm["outcome"] == "passed" and not arm.get("protocolError") and identifier in arm.get("metrics", {}) for arm in arms)
             and run.get("counts", {}).get(identifier) == [arm["metrics"][identifier] for arm in arms]
-            and arms[0].get("resultRef") == arms[1].get("resultRef") and run["differs"] == metric_gap(*arms))
+            and (not require_all_metrics or metric_gap(*arms) is None)
+            and not work_errors(run))
+
+
+def assertion_verdict(entry: JsonObject, run: JsonObject) -> JsonObject | None:
+    """Recorded TDD assertion verdict matching this item's declared `assert` command, if any."""
+    cmd = entry.get("assert")
+    if not cmd or not isinstance(run, dict):
+        return None
+    verdict = (run.get("assertions") or {}).get(entry["id"])
+    return verdict if isinstance(verdict, dict) and verdict.get("command") == cmd else None
+
+
+def metric_only(entry: JsonObject, run: JsonObject, is_measured: bool) -> bool:
+    """True when this item judges only its bound metric (a retained workload guard, or a measured item with explicit `dependsOn`)."""
+    if entry.get("guard"):
+        return _workload_measured(run, entry["id"])
+    if entry.get("assert"):
+        return False
+    return is_measured and "dependsOn" in entry and _workload_measured(run, entry["id"], require_all_metrics=True)
 
 
 class Issue(NamedTuple):
@@ -247,6 +306,64 @@ class Issue(NamedTuple):
         return self.message + index + (": " + (command or self.command) if self.command else "")
 
 
+def _proof_issue(entry: JsonObject, run: JsonObject, is_measured: bool, *, check_count: bool = True) -> Issue | None:
+    """Sole owner of per-requirement proof judgment on a recorded run (excluding map metadata and numeric ceilings)."""
+    idx, arms, guard, protected = run.get("runIndex"), run.get("arms", ()), bool(entry.get("guard")), has_saving(entry)
+    if entry.get("assert") and not guard:
+        if run.get("bindingError") or run.get("timedOut") or len(arms) != 2 or any(a.get("protocolError") for a in arms):
+            return Issue("no current valid command comparison" + RERUN, "measure", idx, run.get("command", ""), bool(run.get("measuring")))
+        if arms[-1].get("outcome") != "passed":
+            return Issue(f"candidate command {arms[-1].get('outcome')}; change the code so the case passes", command=run["command"])
+        if (entry.get("kind") == "preservation" or is_measured) and arms[0].get("outcome") != "passed":
+            return Issue(f"it fails on the original: fix the case; {CORRECT}", command=run["command"])
+        if is_measured and not _workload_measured(run, entry["id"], require_all_metrics=True):
+            if gap := metric_gap(*arms):
+                return Issue(f"results differ at {gap}; print each count on both trees, a zero included", index=idx)
+            return Issue("no current valid command comparison" + RERUN, "measure", idx, run.get("command", ""), bool(run.get("measuring")))
+        if errs := work_errors(run):
+            return Issue("; ".join(errs), index=idx, command=run["command"])
+        verdict = assertion_verdict(entry, run)
+        if not verdict or verdict.get("fresh") is False:
+            return Issue("assertion needs evaluation" + RERUN, "measure", idx, run["command"], bool(run.get("measuring")))
+        if verdict.get("error"):
+            return Issue(f"assertion error: {verdict['error']}", index=idx, command=run["command"])
+        if not verdict.get("passed"):
+            return Issue(f"assertion failed: {verdict.get('detail') or 'non-zero exit'}", index=idx, command=run["command"])
+        if entry.get("kind") == "contract" and not is_measured and arms[0].get("outcome") == "passed" and arms[0].get("resultRef") == arms[-1].get("resultRef"):
+            return Issue("contract assertion passed but original and candidate observations are identical; change the code or case", index=idx, command=run["command"])
+        return None
+    if metric_only(entry, run, is_measured):
+        return None
+    if guard:
+        if run.get("differs"):
+            return Issue("results differ at " + str(run["differs"]), index=idx)
+        return Issue("retained workload guard did not produce a valid measurement" + RERUN, "measure", idx, run.get("command", ""), bool(run.get("measuring")))
+    if run.get("differs"):
+        refs = run.get("resultRefs", [])
+        detail = f" (resultRef expected {refs[0]} vs observed {refs[1]})" if len(refs) == 2 else ""
+        return Issue(f"results differ{detail} at " + run["differs"] + ("; print each count on both trees, a zero included" if run["differs"].startswith("WORKFLOW_METRICS")
+                                                                      else "; change the code until the candidate's result there is the original's"), index=idx)
+    bound = entry if entry.get("comparison") is run else {**entry, "comparison": run}
+    if not producer_proved(bound):
+        if run.get("valid") is False and arms and run.get("obligation", obligation(entry))[1:4] == obligation(entry)[1:4]:
+            outcomes = [arm["outcome"] for arm in arms]
+            fix = ("restore the protected saving in production code" if protected else
+                   "it fails on the original: fix the case; " + CORRECT
+                   if (entry.get("kind") == "preservation" or is_measured) and outcomes[0] != "passed" else
+                   "change the code so the case passes" if outcomes[0] == "passed" and outcomes[-1] == "failed" else
+                   "narrow it to finish within 30 s; " + CORRECT if "incomplete" in outcomes else CORRECT)
+            return Issue(f"comparison not valid ({', '.join(outcomes)}); {fix}", command=run["command"])
+        return Issue("no current valid command comparison" + RERUN, "measure", idx, run.get("command", ""), bool(run.get("measuring")))
+    original, current = original_outcome(run), arms[-1]["outcome"]
+    if current != "passed":
+        return Issue(f"candidate command {current}; change the code so the case passes", command=run["command"])
+    expected = "passed" if entry.get("kind") == "preservation" else "failed"
+    if original != expected and not (is_measured and original == "passed" and (not check_count or _own_count(entry["id"], run, entry.get("remaining")))):
+        fix = "restore the protected saving in production code" if protected else CORRECT
+        return Issue(f"{entry['kind']} needs original {expected}, candidate passed" + ("" if entry.get("kind") == "preservation" or not is_measured else f", or both passed with the count {entry['id']} lower on the candidate") + f"; original {original}; {fix}", command=run["command"])
+    return None
+
+
 def _case_issue(entry: JsonObject, *, measured: bool | None = None) -> Issue | None:
     """Judge the frozen case once, keeping the action separate from its display references."""
     is_measured = (entry.get("measured") is True) if measured is None else measured
@@ -259,7 +376,7 @@ def _case_issue(entry: JsonObject, *, measured: bool | None = None) -> Issue | N
     idx = run.get("runIndex")
     if run.get("fresh") is False:
         return Issue(run.get("freshnessReason", "comparison inputs changed") + RERUN, "stale", idx, run["command"], bool(run.get("measuring")))
-    if "remaining" in entry and (run.get("valid") or _one_sided_report(run, entry["id"])):
+    if "remaining" in entry and (run.get("valid") or _workload_measured(run, entry["id"])):
         counts, name = run.get("counts", {}), entry["id"]
         if (own := counts.get(name)) is None:
             return Issue(f"{name} remaining work unmeasured: its case reports {', '.join(counts) or 'no counts'}, none keyed {name}; print "
@@ -277,29 +394,7 @@ def _case_issue(entry: JsonObject, *, measured: bool | None = None) -> Issue | N
             return Issue(f"the earned {entry['id']} saving on {saving['tree'][:12]} needs a comparable measurement ({', '.join(parts)}): {CORRECT}", index=idx)
         if (best := own[1]) > saving["best"]:
             return Issue(f"the earned {entry['id']} saving on {saving['tree'][:12]} regressed: {saving['best']} -> {best} (original {own[0]}); restore that removal in the code", index=idx)
-    if run.get("differs"):
-        refs = run.get("resultRefs", [])
-        detail = f" (resultRef expected {refs[0]} vs observed {refs[1]})" if len(refs) == 2 else ""
-        return Issue(f"results differ{detail} at " + run["differs"] + ("; print each count on both trees, a zero included" if run["differs"].startswith("WORKFLOW_METRICS")
-                                                                      else "; change the code until the candidate's result there is the original's"), index=idx)
-    if not producer_proved(entry):
-        if run.get("valid") is False and run.get("arms") and run.get("obligation", obligation(entry))[1:4] == obligation(entry)[1:4]:
-            outcomes = [arm["outcome"] for arm in run["arms"]]
-            fix = ("restore the protected saving in production code" if protected else
-                   "it fails on the original: fix the case; " + CORRECT
-                   if (entry.get("kind") == "preservation" or is_measured) and outcomes[0] != "passed" else
-                   "change the code so the case passes" if outcomes[0] == "passed" and outcomes[-1] == "failed" else
-                   "narrow it to finish within 30 s; " + CORRECT if "incomplete" in outcomes else CORRECT)
-            return Issue(f"comparison not valid ({', '.join(outcomes)}); {fix}", command=run["command"])
-        return Issue("no current valid command comparison" + RERUN, "measure", idx, run.get("command", ""), bool(run.get("measuring")))
-    original, current = original_outcome(run), run["arms"][-1]["outcome"]
-    if current != "passed":
-        return Issue(f"candidate command {current}; change the code so the case passes", command=run["command"])
-    expected = "passed" if entry["kind"] == "preservation" else "failed"
-    if original != expected and not (is_measured and original == "passed" and _own_count(entry["id"], run, entry.get("remaining"))):
-        fix = "restore the protected saving in production code" if protected else CORRECT
-        return Issue(f"{entry['kind']} needs original {expected}, candidate passed" + ("" if entry["kind"] == "preservation" or not is_measured else f", or both passed with the count {entry['id']} lower on the candidate") + f"; original {original}; {fix}", command=run["command"])
-    return None
+    return _proof_issue(entry, run, is_measured)
 
 
 def _case_question(entry: JsonObject, *, measured: bool | None = None) -> list[str]:
@@ -326,8 +421,12 @@ def _question(entry: JsonObject, proofs: list[JsonObject], measured: tuple[str, 
     reasons, is_measured = [], (entry["id"] in measured or entry.get("measured") is True)
     for proof in candidates:
         run = proof["comparison"]
-        issue = _case_issue({**proof, "kind": entry.get("kind"),
-                             **({"remaining": entry["remaining"]} if "remaining" in entry else {})}, measured=is_measured)
+        base = {k: v for k, v in proof.items() if k not in ("dependsOn", "assert", "assertFiles")}
+        issue = _case_issue({**base, "kind": entry.get("kind"),
+                             **({"remaining": entry["remaining"]} if "remaining" in entry else {}),
+                             **({"dependsOn": entry["dependsOn"]} if "dependsOn" in entry else {}),
+                             **({"assert": entry["assert"]} if "assert" in entry else {}),
+                             **({"assertFiles": entry["assertFiles"]} if "assertFiles" in entry else {})}, measured=is_measured)
         if issue:
             reasons.append(issue)
             if issue.runnable or issue.action in {"ceiling", "metric"}:
@@ -338,7 +437,11 @@ def _question(entry: JsonObject, proofs: list[JsonObject], measured: tuple[str, 
     if is_measured and not any(issue.runnable or issue.action in {"ceiling", "metric"} for issue in reasons) and not any(
             _own_count(entry["id"], run, entry.get("remaining"))
             or len(run["arms"]) == 4 and original_outcome(run) == "failed" and run["valid"]
-            for proof in candidates if (run := proof["comparison"]).get("valid")):
+            for proof in candidates if _proof_issue({**proof, "kind": entry.get("kind"),
+                **({"dependsOn": entry["dependsOn"]} if "dependsOn" in entry else {}),
+                **({"assert": entry["assert"]} if "assert" in entry else {}),
+                **({"assertFiles": entry["assertFiles"]} if "assertFiles" in entry else {})},
+                run := proof["comparison"], is_measured, check_count=False) is None):
         refs = {proof["comparison"]["command"] for proof in candidates}
         shared = any(other["id"] != entry["id"] and other["id"] in measured
                      and (other.get("comparison") or {}).get("command") in refs for other in proofs)
@@ -385,14 +488,20 @@ def open_obligations(items: list[JsonObject], evaluation: list[JsonObject] | Non
     """Project each adjudicated case into receipt lines and, for dispatch, the work still owed by item."""
     lines, rerun_items, rerun_cases = [], 0, 0
     proofs = [*(current if current is not None else items), *(evaluation or [])]
+    item_reasons = {entry["id"]: _question(entry, proofs, measured) for entry in items}
+    eval_reasons = [(entry, [issue]) for entry in (evaluation or []) if (issue := _case_issue(entry))]
+    present_ids = {entry["id"] for entry in items}
+    open_ids = {name for name, rs in item_reasons.items() if rs} | {entry["id"] for entry, _ in eval_reasons}
+    while newly := {e["id"] for e in items if e["id"] not in open_ids and any(d not in present_ids or d in open_ids for d in (e.get("dependsOn") or ()))}:
+        open_ids |= newly
+    for entry in items:
+        if not item_reasons[entry["id"]] and (deps := entry.get("dependsOn")):
+            item_reasons[entry["id"]] = [Issue(f"prerequisite missing: {d}" if d not in present_ids else f"prerequisite open: {d}")
+                                         for d in deps if d not in present_ids or d in open_ids]
     for group, retained in ((items, False), (evaluation or [], True)):
-        for entry in group:
+        rows = [(entry, item_reasons[entry["id"]]) for entry in group] if not retained else eval_reasons
+        for entry, reasons in rows:
             name = entry["id"]
-            if retained:
-                issue = _case_issue(entry)
-                reasons = [issue] if issue else []
-            else:
-                reasons = _question(entry, proofs, measured)
             if not reasons:
                 continue
             if work is not None:
@@ -417,6 +526,17 @@ def release(items: list[JsonObject], owner: JsonObject, run: JsonObject, runs: l
     """A command proved under `owner` leaves every other item it does not satisfy; an item it proves keeps it, and a
     kept-behaviour item keeps one that passes on the original, and one `named` for it (item, command): each its own verdict."""
     source = run["command"]
+    if owner.get("measured") is not True and (proof := owner.get("comparison")) and len(proof.get("caseRuns") or {}) > 1:
+        kept_own = {
+            cmd: idx for cmd, idx in proof["caseRuns"].items()
+            if cmd == source or not (
+                (old := runs[idx]).get("timedOut") or old.get("bindingError")
+                or any(a.get("protocolError") for a in old.get("arms", ()))
+                or owner.get("kind") == "preservation" and original_outcome(old) != "passed"
+            )
+        }
+        if len(kept_own) < len(proof["caseRuns"]):
+            owner["comparison"] = binding(proof, run, kept_own)
     for entry in items:
         cases = current_cases([entry], runs) if entry is not owner and (entry.get("comparison") or {}).get("caseRuns") else []
         kept = {case["comparison"]["command"]: case["comparison"]["runIndex"] for case in cases
@@ -429,17 +549,18 @@ def release(items: list[JsonObject], owner: JsonObject, run: JsonObject, runs: l
                 entry["comparison"] = binding(proof, runs[max(kept.values())], kept)
 
 
-def retain_evaluation(items: list[JsonObject], required: list[JsonObject], retained: JsonObject, runs: list[JsonObject], retired: set[str]) -> None:
+def retain_evaluation(items: list[JsonObject], required: list[JsonObject] | None, retained: JsonObject, runs: list[JsonObject], retired: set[str]) -> None:
     """Retain each first proved command and every later distinct one. A proved recapture of a command replaces its earlier captures
     under its item and under map items no longer bound to the command, except a retired one and except when it names support:
     candidate bytes of a pass-start test file never displace a frozen capture."""
     binders = {}  # per command, the map items bound to it
-    for case in current_cases(items, runs):
+    cases = current_cases(items, runs)
+    for case in cases:
         binders.setdefault(case["comparison"]["command"], set()).add(case["id"])
     present = {entry["id"] for entry in items}
-    for entry in required:
+    for entry in cases if required is None else required:
         run = entry.get("comparison", {})
-        if _case_question(entry) and not (entry.get("measured") and _one_sided_report(run, entry["id"])):
+        if _case_question(entry) and not (entry.get("measured") and _workload_measured(run, entry["id"])):
             continue
         command, key = run["command"], case_key(entry["id"], run)
         related = {name: case_key(old["id"], prior) for name, old in retained.items()
@@ -460,23 +581,29 @@ def retain_savings(
 ) -> None:
     """Single mechanical settlement seam: ceilinged items enforce `<= remaining`; open-ended items protect earned best."""
     live_by_id = {entry["id"]: entry for entry in items}
-    for entry in items:
-        if isinstance(comp := entry.get("comparison"), dict):
-            comp.pop("credited", None)
     for name, entry in list(retained.items()):
         if (live := live_by_id.get(entry["id"])) is not None:
             entry.update(remaining=live["remaining"]) if "remaining" in live else entry.pop("remaining", None)
+            entry.update(dependsOn=list(live["dependsOn"])) if "dependsOn" in live else entry.pop("dependsOn", None)
+            if "assert" in live:
+                entry["assert"] = live["assert"]
+            else:
+                entry.pop("assert", None)
+            if "assertFiles" in live:
+                entry["assertFiles"] = copy.deepcopy(live["assertFiles"])
+            else:
+                entry.pop("assertFiles", None)
         if not has_saving(entry):
             entry.pop("saving", None)
     cases, loaded = current_cases(items, runs), {}
     once = lambda key, load: loaded[key] if key in loaded else loaded.setdefault(key, load())
     passed_run = lambda run: bool(run and run.get("valid") and run["arms"][-1]["outcome"] == "passed" and not run.get("differs"))
-    green = lambda case: producer_proved(case) and (r := case["comparison"])["candidateTree"] == candidate and r["arms"][-1]["outcome"] == "passed"
     def valid_measured_run(entry: JsonObject, run: JsonObject) -> bool:
         live = live_by_id.get(entry["id"], entry)
         return all((entry.get("measured") is True, live.get("measured") is True, entry.get("kind") in KINDS,
-                    not readings_unsettled(entry), not run.get("differs"),
-                    green({**entry, "comparison": run}), original_outcome(run) == "passed",
+                    not readings_unsettled(entry), run.get("candidateTree") == candidate,
+                    _proof_issue(entry, run, True, check_count=False) is None,
+                    original_outcome(run) == "passed",
                     entry["id"] in run.get("counts", ())))
     def earn(entry: JsonObject, run: JsonObject, *, best: int | float | None = None, tree: str | None = None) -> None:
         original, cand = run["counts"][entry["id"]]
@@ -506,9 +633,11 @@ def retain_savings(
         if old_ref is not None and old_ref != after_ref:
             if after_ref is None:
                 return False
-            newer, older = (once(("ref", ref), lambda ref=ref: result(ref)) for ref in (after_ref, old_ref))
-            if older is None or not contains(newer, older):
-                return False
+            live = live_by_id.get(oid, {})
+            if not (live.get("assert") or metric_only(live, new_run, True)):
+                newer, older = (once(("ref", ref), lambda ref=ref: result(ref)) for ref in (after_ref, old_ref))
+                if older is None or not contains(newer, older):
+                    return False
         # A conditional dependency may be frozen from an earlier tree. These
         # executions say nothing about differing versions they never exercised.
         for source, other in ((older_run, new_run), (new_run, older_run)):
@@ -525,31 +654,44 @@ def retain_savings(
         if replay_units is None:
             return False
 
-        def observed(run, tree):
+        def observed(run, tree, *, original_only: bool = False):
             if tree != run["candidateTree"]:
                 if evaluate_tree is None:
                     return None
                 run = once(("scope-tree", capture(run), tree), lambda: evaluate_tree(run, tree))
                 if not passed_run(run):
                     return None
-            keys = tuple(arm.get("key") for arm in run["arms"])
+            arm_slice = run["arms"][:max(1, len(run["arms"]) // 2)] if original_only else run["arms"]
+            keys = tuple(arm.get("key") for arm in arm_slice)
             if not all(keys):
                 return None
-            return once(("scope", keys), lambda: replay_units(run))
+            return once(("scope", original_only, keys), lambda: replay_units(run, original_only=original_only))
+
+        def units_cover(before, after) -> bool:
+            if before is None or after is None or before[0] != after[0] or len(before[1]) != len(after[1]):
+                return False
+            return all(isinstance(a.get(oid), list) and a[oid] and contains(b.get(oid), a[oid])
+                       for a, b in zip(before[1], after[1]))
+
+        # Reject coverage from the original workload units first: neither candidate replay nor repeating
+        # original witness runs can reverse an original-arm omission.
+        before_orig = observed(older_run, older_run["candidateTree"], original_only=True)
+        if before_orig is None:
+            return False
+        after_orig = observed(new_run, new_run["candidateTree"], original_only=True)
+        if not units_cover(before_orig, after_orig):
+            return False
 
         for tree in dict.fromkeys((older_run["candidateTree"], new_run["candidateTree"])):
-            before = observed(older_run, tree)
+            before = observed(older_run, tree, original_only=False)
             if before is None:
                 return False
-            after = observed(new_run, tree)
-            if after is None or before[0] != after[0] or len(before[1]) != len(after[1]):
-                return False
-            if not all(isinstance(a.get(oid), list) and a[oid] and contains(b.get(oid), a[oid])
-                       for a, b in zip(before[1], after[1])):
+            after = observed(new_run, tree, original_only=False)
+            if not units_cover(before, after):
                 return False
         return True
 
-    def rebind(oid, source, replacement, guard=None):
+    def rebind(oid, source, replacement, *, guarded: bool = False):
         proof = live_by_id.get(oid, {}).get("comparison") or {}
         refs = proof.get("caseRuns", {})
         old_cmd, new_cmd = source["command"], replacement["command"]
@@ -558,12 +700,10 @@ def retain_savings(
         live = capture(runs[refs[old_cmd]])
         same = live == capture(source)
         if old_cmd != new_cmd and new_cmd in refs and capture(runs[refs[new_cmd]]) == capture(replacement):
-            if same or (guard is not None and (oid, live) in once("frozen-bindings", lambda: {
+            if same or (guarded and (oid, live) in once("frozen-bindings", lambda: {
                     (e["id"], capture(runs[e["runIndex"]])) for e in retained.values()})):
                 live_by_id[oid]["comparison"] = binding(proof, replacement, {cmd: idx for cmd, idx in refs.items() if cmd != old_cmd})
                 return
-        if guard is not None and same:
-            live_by_id[oid]["comparison"] = binding(proof, guard, {**refs, old_cmd: guard["runIndex"]})
 
     def settle_entry(name: str, older: JsonObject, replacement: JsonObject, *, saving_best=None, saving_tree=None) -> None:
         oid, source = older["id"], runs[older["runIndex"]]
@@ -579,27 +719,33 @@ def retain_savings(
         rebind(oid, source, replacement)
         if drop is not None:
             del retained[drop]
+        keep.pop("guard", None)
         keep["runIndex"] = replacement["runIndex"]
         if "remaining" not in keep and (saving_best is not None or _own_count(oid, replacement) == "saving"):
             earn(keep, replacement, best=saving_best, tree=saving_tree)
         else:
             keep.pop("saving", None)
 
+    def one_sided_report(run: JsonObject, oid: str) -> bool:
+        arms = run.get("arms", ())
+        return (not run.get("valid") and _workload_measured(run, oid) and len(arms) == 2
+                and arms[0].get("resultRef") == arms[1].get("resultRef") and metric_gap(*arms) is not None)
+
     non_measured = [case for case in cases if not case.get("measured")]
-    functional_ok = all(green(case) and not _case_question(case) for case in non_measured)
+    functional_ok = all(case["comparison"]["candidateTree"] == candidate and _case_issue(case) is None for case in non_measured)
     by_item: dict[str, list[JsonObject]] = {}
     incomplete = []
     for entry, run in (*((c, c["comparison"]) for c in cases), *((e, runs[e["runIndex"]]) for e in retained.values())):
         if valid_measured_run(entry, run):
             by_item.setdefault(entry["id"], []).append(runs[run["runIndex"]])
         elif (functional_ok and "runIndex" in entry and entry.get("measured") and run["candidateTree"] == candidate
-              and _one_sided_report(run, entry["id"])):
+              and one_sided_report(run, entry["id"])):
             incomplete.append((entry, run))
     for oid, group in by_item.items():
         indexed = {run["runIndex"]: run for run in group}
         by_item[oid] = [indexed[i] for i in sorted(indexed, reverse=True)]
-    # A complete report can corroborate the old workload's own reading on these
-    # trees. Keep that workload frozen. Only covers() can replace its capture.
+    # A complete metric report on the exact same WORKFLOW_RESULT can corroborate a one-sided metric diagnostic;
+    # keep the frozen full workload as a metric guard until covers() proves full coverage.
     repaired = False
     for entry, old in incomplete:
         oid = entry["id"]
@@ -609,16 +755,12 @@ def retain_savings(
                                     for a, b in zip(old["arms"], r["arms"]))), None)
         if replacement is None:
             continue
-        guard = {**old, "runIndex": len(runs), "behaviorId": oid, "valid": True, "comparison": "preserved",
-                 "exitCode": 0, "counts": {oid: old["counts"][oid]}}
-        guard["reportCorrection"] = {"difference": guard.pop("differs"), "arms": [arm["key"] for arm in replacement["arms"]]}
-        runs.append(guard)
-        entry["runIndex"] = guard["runIndex"]
-        rebind(oid, old, replacement, guard)
+        entry["guard"] = True
+        rebind(oid, old, replacement, guarded=True)
         repaired = True
     if repaired:
         cases = current_cases(items, runs)
-    if functional_ok and all(green(case) for case in cases if case.get("measured")):
+    if functional_ok and all(valid_measured_run(case, case["comparison"]) for case in cases if case.get("measured")):
         for entry in retained.values():
             run, prior = runs[entry["runIndex"]], entry.get("saving")
             if "remaining" not in entry and valid_measured_run(entry, run) and _own_count(entry["id"], run) == "saving" and not (
@@ -639,9 +781,13 @@ def retain_savings(
                     if valid_measured_run(older, older_run) and _own_count(older["id"], older_run) == "saving":
                         earn(older, older_run)
                     break
+    live_indices: dict[str, set[int]] = {}
+    for case in cases:
+        live_indices.setdefault(case["id"], set()).add(case["comparison"]["runIndex"])
     for name, older in list(retained.items()):
         oid, older_run = older["id"], runs[older["runIndex"]]
-        if older.get("measured") is not True or not (candidates := [r for r in by_item.get(oid, ()) if r["runIndex"] != older_run["runIndex"]]):
+        if (older.get("measured") is not True or older_run["runIndex"] in live_indices.get(oid, ())
+                or not (candidates := [r for r in by_item.get(oid, ()) if r["runIndex"] != older_run["runIndex"] and r["runIndex"] in live_indices.get(oid, ())])):
             continue
         if oid in accepted:
             if "remaining" in older and (fit := next((r for r in candidates if r["counts"][oid][1] <= older["remaining"]), None)):
@@ -798,6 +944,82 @@ def compact(value: object) -> object:
             return {key: visit(field) for key, field in item.items()}
         return [visit(field) for field in item] if isinstance(item, list) else item
     return visit(value)
+
+
+def proof_signature(document: JsonObject | None) -> str:
+    """Structural fingerprint of bound comparison outcomes, independent of evidence IDs or timestamps."""
+    if not isinstance(document, dict):
+        return ""
+    runs = document.get("runs") or []
+    rows = sorted([[e.get("id"), sorted((cmd, (r := runs[i]).get("valid"), r.get("differs"), r.get("counts"), r.get("assertions"),
+                                  [(a.get("key"), a.get("outcome"), a.get("resultRef")) for a in r.get("arms", ())])
+                                 for cmd, i in ((e.get("comparison") or {}).get("caseRuns") or {}).items()
+                                 if isinstance(i, int) and 0 <= i < len(runs))]
+            for e in (document.get("behaviorMap") or []) if isinstance(e, dict)], key=lambda row: str(row[0] or ""))
+    return json.dumps([document.get("candidateTree"), rows], sort_keys=True, separators=(",", ":"))
+
+
+def settle_finding_proof(
+    finding_states: list[JsonObject], items: list[JsonObject], runs: list[JsonObject],
+    retired: set[str], read_doc: Callable[[str], JsonObject | None],
+    *, candidate: str | None = None, evaluation: list[JsonObject] | None = None, measured: tuple[str, ...] = (),
+) -> dict[tuple[str, str], JsonObject]:
+    """Compute mechanical `proof` and named `checks` settlements from current passing cases without mutating state."""
+    owed = [e for e in finding_states
+            if e.get("material") is not False and (e.get("status") == "pending" and (e.get("proof") or e.get("checks"))
+                or e.get("status") == "resolved" and e.get("requiredChecks"))]
+    if not owed:
+        return {}
+    current = item_keys(items, runs, {n for e in owed for n in (e.get("proof") or ())}, True)
+    check_items = {n for e in owed for n in (e.get("requiredChecks") or e.get("checks") or ())}
+    passed: dict[str, set[str]] = {}
+    if check_items:
+        check_runs = [{**r, "fresh": False} if candidate is not None and r.get("candidateTree") != candidate else r for r in runs]
+        blocked: dict[str, list[Issue]] = {}
+        cases = current_cases(items, check_runs, retired)
+        open_obligations(items, evaluation, cases, measured=measured, work=blocked)
+        failed: set[tuple[str, str]] = set()
+        for case in cases:
+            if case["id"] not in check_items or case["id"] in blocked:
+                continue
+            run = case["comparison"]
+            if not _case_question(case):
+                sources = []
+                if ref := run["arms"][-1].get("resultRef"):
+                    values = (read_doc(ref) or {}).get("values") or ()
+                    if len(values) == 1 and isinstance(values[0], dict):
+                        sources.append(values[0])
+                if isinstance((verdict := assertion_verdict(case, run)), dict) and isinstance(verdict.get("checks"), dict):
+                    sources.append(verdict["checks"])
+                for mapping in sources:
+                    for key, value in mapping.items():
+                        if value is False or value is None or value in ("failed", "error"):
+                            failed.add((case["id"], key))
+                        else:
+                            passed.setdefault(case["id"], set()).add(key)
+        for name, key in failed:
+            if name in passed:
+                passed[name].discard(key)
+    updates: dict[tuple[str, str], JsonObject] = {}
+    for orig in owed:
+        entry = copy.deepcopy(orig)
+        if entry.get("proof"):
+            entry["proof"] = {n: seen for n, seen in entry["proof"].items() if n in current and set(seen).issuperset(current[n])}
+            if not entry["proof"]:
+                entry.pop("proof", None)
+        if required := entry.get("requiredChecks") or entry.get("checks"):
+            entry["requiredChecks"] = required
+            left = {n: rem for n, names in required.items() if (rem := [c for c in names if c not in passed.get(n, ())])}
+            if left:
+                entry.update(checks=left, status="pending")
+                entry.pop("settledTree", None)
+            else:
+                entry.pop("checks", None)
+        if not entry.get("proof") and not entry.get("checks"):
+            entry["status"] = "pending" if entry.get("decision") or entry.get("bindings") else "resolved"
+        if entry != orig:
+            updates[(str(orig.get("intakeEvidenceId", "")), str(orig.get("findingId", "")))] = entry
+    return updates
 
 
 def recorded_map(

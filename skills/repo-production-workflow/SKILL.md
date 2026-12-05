@@ -35,7 +35,7 @@ Each operation's result names the next step. Where `next.tool` is set, call that
 tool with `next.args` as its `args`, filling the `<…>`
 placeholders `next.input` describes: it runs the step to its end and returns the
 result, so there is nothing to wait on or poll. Without a tool, `next.input` names
-the judgment or delegation still needed. Retain the returned evidence IDs.
+the judgment or delegation still needed; the ledger retains all evidence IDs.
 Resume the same pass. When the user drops it, `args` `["abandon"]` asks them, through the host, to confirm; it ends the pass only when they accept, and leaves it open on a decline or when the host cannot ask.
 
 ## Mandatory order
@@ -71,10 +71,10 @@ The lead builds the approved draft: its first implementation meets every approve
 
 Related corrections stay in this pass; reuse untouched proof.
 
-### 6. Select the probe batch
+### 6. Exercise the first decisive slice
 
-Invoke `tdd` before editing, then select the direct batch each map item will run through under
-AGENTS.md's Real-Seam proof and Attack probes first invariants. Record its original baseline before editing production.
+Invoke `tdd --behavior-id ITEM [ITEM ...]` (or `tdd`) on the smallest decisive public behavior before editing under
+AGENTS.md's Real-Seam proof and Attack probes first invariants. Record its original baseline once and reuse it as the first edit takes shape; one slice can cover several requirements in one execution.
 
 ### 7. Production code
 
@@ -82,8 +82,7 @@ Invoke `production-code` for its standards and baseline gate. Reuse the existing
 
 ### 8. Implement and compare
 
-Continue TDD's [required probe loop](../tdd/SKILL.md#required-probe-loop): implement binding outcomes with the lowest-cost justified design against the recorded baseline, reconcile the actual diff with the required outcomes before verification, and compare the same
-case commands on the candidate. Add any missing input to the existing shared case and run focused tests with the repository's working invocation; reuse unchanged proof.
+Continue TDD's [required probe loop](../tdd/SKILL.md#required-probe-loop): edit code or its executable test and re-run the active slice against the cached baseline, letting each result guide the next edit; run bare `tdd` for the full affected set before review. The runner executes bound workloads once per source and supplies observations to every requirement; TDD owns one verdict per requirement (including dependencies) and settles passes automatically while returning deterministic failures to code, reusing recorded observations when inputs are unchanged, and existing verification confirms gains on the full workload. Local probes may aid iteration but never authorize dropping a required field or job.
 
 The lead resolves named-case obligations against the original and request, then verifies and obtains the existing independent review. After final review starts, targeted repair returns to that final advisor.
 
@@ -120,9 +119,10 @@ Required behavior stays fixed. The runtime owns acceptance and rechecks retained
 repair, including reopening when waste returns. For a missing request promise,
 reconcile the requirement and extend affected coverage before implementing it.
 After an incomplete verdict, finish the code fixes and proof corrections together.
-Use TDD as needed during repair. Verification rechecks executable findings. While
-any still fail, the lead keeps working. Return the verified batch once to the same
-reviewer, who settles any outstanding decisions. Every map item closes before review.
+Use TDD as needed during repair. While a named check still fails, readiness returns
+it to the lead to repair and rerun with zero extra consultations; when all named checks
+pass, TDD closes that finding mechanically. Reconsult only on a semantic dispute or
+materially new evidence for an open decision finding. Every map item closes before review.
 
 ### 11. Final Codex Advisor review
 

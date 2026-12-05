@@ -295,15 +295,16 @@ def _verify(args: argparse.Namespace, identity: RepoIdentity, *, review: bool = 
     return 0
 
 
-def _document(args: argparse.Namespace, label: str) -> dict[str, object]:
+def _document(args: argparse.Namespace, label: str, *, allow_list: bool = False):
     if not args.input:
         raise ValueError(f"record {args.kind} requires --input <JSON|path|->")
-    if args.input.lstrip().startswith("{"):  # the document itself: the workflow tool gives a command no stdin
+    stripped = args.input.lstrip()
+    if stripped.startswith("{") or (allow_list and stripped.startswith("[")):  # inline JSON: the workflow tool gives a command no stdin
         try:
             return json.loads(args.input)
         except json.JSONDecodeError as exc:
             raise ValueError(f"cannot read {label} JSON: {exc}") from exc
-    return wd.load_json(args.input, label=label)
+    return wd.load_json(args.input, label=label, allow_list=allow_list)
 
 
 def prepare_checkpoint(identity: RepoIdentity, phase: str, *, reconsult: bool = False,
@@ -385,6 +386,9 @@ def record_advisor(identity: RepoIdentity, *, slug: str | None, workflow_id: str
         intake.update(candidateTree=expected_candidate_tree, tddEvidence=tdd_evidence or None)
         state = tdd.release(identity, state, changes or {}, intake)
         return _receipt(state, identity, obligations=False, intake=next(record["advice"] for record in reversed(state["rejections"]) if record.get("advice")))
+    if isinstance(submitted_draft, dict) and "items" in submitted_draft and "behaviorMap" not in submitted_draft:
+        parsed = behavior_map.parse_input(submitted_draft, creation=True)
+        submitted_draft = {"authoritativeContract": parsed["authoritativeContract"], "behaviorMap": behavior_map.validate_items(parsed["items"], allow_runtime=False)}
     base_draft = (state.get("heldDraft") or submitted_draft) if submitted_draft is not None else None
     draft = base_draft
     if base_draft is not None:  # collect schema, startability and measurement errors across all items in one pass
@@ -397,6 +401,11 @@ def record_advisor(identity: RepoIdentity, *, slug: str | None, workflow_id: str
             if not isinstance(entry, dict):
                 continue
             identifier = str(entry.get("id") or "").strip()
+            if isinstance(entry.get("assert"), str) and entry["assert"].strip():
+                try:
+                    parse_case_command(identity, entry["assert"], scratch, require=True)
+                except ValueError as exc:
+                    errors.append(f"{identifier}: assert: {exc}")
             raw_cases = [c for c in (entry.get("cases") if isinstance(entry.get("cases"), list) else ()) if isinstance(c, str) and c.strip()]
             ok_cases = [parse_case_command(identity, c, scratch)[3] for c in raw_cases
                         if not ((err := unstartable(identity, [{"id": identifier, "cases": [c]}], refuse=False, scratch=scratch)) and errors.extend(err) is None)]
@@ -439,7 +448,7 @@ def _record(args: argparse.Namespace, identity: RepoIdentity) -> int:
         if args.kind == "preflight":
             return record_preflight(identity, args.slug, args.workflow_id, args.input, check=args.check)
         if args.kind == "tdd-map":
-            receipt = tdd.map_update(identity, bound_state(identity, args.slug, args.workflow_id), _document(args, "TDD map update"))
+            receipt = tdd.map_update(identity, bound_state(identity, args.slug, args.workflow_id), _document(args, "TDD map update", allow_list=True))
         else:
             if args.input == "-" and args.design_declaration == "-":
                 raise ValueError("only one of --input and --design-declaration can read stdin")

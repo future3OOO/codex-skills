@@ -346,6 +346,14 @@ def _trace_path(value: str) -> str:
     return "/" + value.lstrip("/") if value.startswith("//") else value
 
 
+def _trace_at(cwd: str, dirfd: str | None, quoted: str) -> str:
+    raw = _trace_path(quoted[1:-1])
+    if raw.startswith("/"):
+        return os.path.realpath(raw)
+    base = _trace_path(dirfd.split("<", 1)[1][:-1]) if dirfd and "<" in dirfd and dirfd.endswith(">") else cwd
+    return os.path.realpath(os.path.join(base, raw))
+
+
 def _trace_records(raw: str):
     captured = re.findall(r"(?m)^(\d+)\s+(\d+\.\d+)\s+(.*)", raw)
     if "<unfinished ...>" not in raw:
@@ -401,14 +409,25 @@ def _observed_inputs(identity: RepoIdentity, root: Path, temporary: Path, trace:
         if pid == work_root and pid not in groups:
             groups.add(pid)
             work["processes"] += 1
-        if operation == "openat":
-            if (opened := re.search(r"= \d+<(/.*)>$", call)) and opened[1].startswith(folders):
+        if operation in {"open", "openat", "openat2", "creat"}:
+            if opened := re.search(r"= \d+<(/.*)>$", call):
                 path = opened[1]
-                if any(flag in call for flag in ("O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC")):
+                if operation == "creat" or any(flag in call for flag in ("O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC")):
                     written.add(path)
-                elif "O_RDONLY" in call and path not in written and os.path.isfile(path):
+                elif path.startswith(folders) and "O_RDONLY" in call and path not in written and os.path.isfile(path):
                     if not path.startswith(identity.root + os.sep) or is_test_path(os.path.relpath(path, identity.root)):
                         reads.add(path)
+            continue
+        if operation in {"rename", "renameat", "renameat2", "link", "linkat"}:
+            moved = (re.match(r'^(?:rename|link)\(("(?:[^"\\]|\\.)*"), ("(?:[^"\\]|\\.)*")\)\s+=\s+0$', call)
+                     if operation in {"rename", "link"} else
+                     re.match(r'^(?:renameat2?|linkat)\((AT_FDCWD(?:<[^>]*>)?|\d+<[^>]*>), ("(?:[^"\\]|\\.)*"), (AT_FDCWD(?:<[^>]*>)?|\d+<[^>]*>), ("(?:[^"\\]|\\.)*")[^)]*\)\s+=\s+0$', call))
+            if moved:
+                old_fd, old_q, new_fd, new_q = (None, moved[1], None, moved[2]) if len(moved.groups()) == 2 else moved.groups()
+                src, dst = _trace_at(directory[0], old_fd, old_q), _trace_at(directory[0], new_fd, new_q)
+                if src in written:
+                    written.add(dst)
+                written.update(dst + item[len(src):] for item in list(written) if item.startswith(src + os.sep))
             continue
         match = re.match(r'execve\(("(?:[^"\\]|\\.)*"),.*\)\s+=\s+(.+)', call) if operation == "execve" else None
         if not match:
@@ -420,10 +439,10 @@ def _observed_inputs(identity: RepoIdentity, root: Path, temporary: Path, trace:
             if real and not (path.exists() and os.path.samefile(path, real)):
                 raise WorkflowError(f"the case started its own {path.name} ({path}) in place of {real}: a stand-in for a real program proves nothing; nothing is recorded")
             continue
-        observed.add((path, result))
+        observed.add((path, result, str(path) in written or os.path.realpath(path) in written))
     if not observed:
         raise WorkflowError("execution input capture unavailable; no proof recorded")
-    resolved = {str(path): os.path.realpath(path) for path, _ in observed}
+    resolved = {str(path): os.path.realpath(path) for path, _, _ in observed}
     names = sorted(name for name, target in resolved.items()
                    if Path(name).is_relative_to(identity.root) or Path(target).is_relative_to(identity.root))
     if names:
@@ -434,7 +453,7 @@ def _observed_inputs(identity: RepoIdentity, root: Path, temporary: Path, trace:
             raise WorkflowError("execution path resolution unavailable; no proof recorded")
         resolved.update(zip(names, map(os.fsdecode, raw.rstrip(b"\0").split(b"\0")), strict=True))
         tools.add(resolver)
-    for path, result in observed:
+    for path, result, generated in observed:
         source = path.is_relative_to(identity.root) and not any(path.is_relative_to(runtime) for runtime in runtimes)
         if result.startswith("0") and str(path) != actual[0] and str(path.parent) in search:
             prefix = os.pathsep.join(search[:search.index(str(path.parent)) + 1])
@@ -445,10 +464,12 @@ def _observed_inputs(identity: RepoIdentity, root: Path, temporary: Path, trace:
         physical = root / target.relative_to(identity.root) if owned else target
         if owned and lower and not physical.is_file():
             physical = lower / target.relative_to(identity.root)
-        if result.startswith("0") and (not owned or physical.is_file()):
-            with physical.open("rb") as handle:
+        if result.startswith("0") and physical.is_file():
+            with suppress(FileNotFoundError), physical.open("rb") as handle:
                 if handle.read(2) == b"#!":
                     tools.add(shlex.split(handle.readline().decode())[0])
+        if generated:
+            continue
         if not source or not owned:
             tools.add(str(path))
         if not owned:
@@ -944,7 +965,8 @@ def _execute_case(identity: RepoIdentity, source_tree: str, root: Path,
             runtime_work.mkdir()
             binding.extend(("--overlay-src", str(runtime), "--overlay", str(runtime_upper), str(runtime_work), str(runtime)))
         process_started = time.perf_counter()
-        observer = [] if inherited else ["strace", "-f", "--seccomp-bpf", "-qq", "-ttt", "-e", "trace=execve,chdir,fchdir,clone,clone3,fork,vfork" + ",openat" * bool(named),
+        observer = [] if inherited else ["strace", "-f", "--seccomp-bpf", "-qq", "-ttt", "-e",
+                                         "trace=execve,chdir,fchdir,clone,clone3,fork,vfork" + ",open,openat,openat2,creat,rename,renameat,renameat2,link,linkat" * bool(named),
                                          "-e", "status=successful,failed", "-y", "-s", "0", "-o", str(trace)]
         cpu_path = Path(temporary) / "cpu"
         launched = time.monotonic()
@@ -1055,7 +1077,8 @@ def archive_savings(identity: RepoIdentity, workflow_id: str, document: JsonObje
                 digests[path] = None
                 continue
             data = Path(path).read_bytes()
-            stored[path] = evidence_write(workflow_id, "measuring-input", {"octets": data.decode("latin1")})
+            executable = bool(os.stat(path).st_mode & 0o111)
+            stored[path] = evidence_write(workflow_id, "measuring-input", {"octets": data.decode("latin1"), "executable": executable})
             digests[path] = hashlib.sha256(data).hexdigest()
         frozen = _bound(identity, run, workflow_id) | {path: digests[path] for path in reads}
         if any(_input_identity(identity, run["execution"], arm, recorded=True, archived=frozen) != arm.get("inputs")
@@ -1072,7 +1095,7 @@ def evaluate_tree_meter(identity: RepoIdentity, run: JsonObject, tree: str, runs
     try:
         if _git(identity, "cat-file", "-t", tree).strip() != b"tree":
             return None
-        probe = {key: run[key] for key in ("command", "support", "timeout", "behaviorId", "probeFiles", "probeTree", "captureKey", "measuring") if key in run}
+        probe = {key: run[key] for key in ("command", "support", "timeout", "probeFiles", "probeTree", "captureKey", "measuring") if key in run}
         if observer is not None:
             words, command, _, _ = parse_case_command(identity, probe["command"])
             prefix = words[:len(words) - len(command)]
@@ -1084,7 +1107,8 @@ def evaluate_tree_meter(identity: RepoIdentity, run: JsonObject, tree: str, runs
 
 
 @comparison_scope()
-def replay_workload(identity: RepoIdentity, state: JsonObject, run: JsonObject, runs: list[JsonObject]) -> tuple | None:
+def replay_workload(identity: RepoIdentity, state: JsonObject, run: JsonObject, runs: list[JsonObject],
+                    *, original_only: bool = False) -> tuple | None:
     """Observe an existing raw comparison under the pass's independent workload observer."""
     scope = _EXECUTION.get()
     def freeze():
@@ -1097,9 +1121,11 @@ def replay_workload(identity: RepoIdentity, state: JsonObject, run: JsonObject, 
             return None
         write = evidence_write(state["workflowId"], "measuring-input", {"octets": data.decode("latin1")})
         scope.setdefault("resultEvidence", {})[write.evidence_id] = write
-        frozen = scope["root"] / write.evidence_id
-        frozen.write_bytes(data)
-        frozen.chmod(0o500)
+        obs_root = scope.get("cache_root") or (repo_state_dir(identity) / "execution-trees" / state["workflowId"])
+        frozen = secure_dir(obs_root / "observer") / write.evidence_id
+        if not frozen.is_file() or frozen.read_bytes() != data:
+            atomic_write_bytes(frozen, data)
+            frozen.chmod(0o500)
         return frozen
     observer = _sample_input(("workload-observer", identity.key, state["workflowId"]), freeze)
     receipt = run.get("workloadReplay")
@@ -1110,19 +1136,54 @@ def replay_workload(identity: RepoIdentity, state: JsonObject, run: JsonObject, 
     if any(_input_identity(identity, run["execution"], arm, recorded=True, archived=archived) != arm.get("inputs")
            for arm in arms):
         return None
-    replayed = arms
-    if not receipt or (observer is not None and receipt["observer"] != observer.name):
-        checked = evaluate_tree_meter(identity, run, run["candidateTree"], runs, observer=observer)
-        if not checked:
+    obs_name = observer.name if observer is not None else receipt["observer"]
+    arm_cache = scope.setdefault("workloadReplayArms", {})
+    # Seed arm-level observed receipts from this run and prior runs in the pass so identical original arms never rerun.
+    for source_run in (*runs, run):
+        rec = source_run.get("workloadReplay")
+        if not isinstance(rec, dict) or rec.get("observer") != obs_name:
+            continue
+        for akey, entry in (rec.get("arms") or {}).items():
+            if isinstance(entry, dict) and entry.get("resultRef"):
+                arm_cache.setdefault((obs_name, akey), entry)
+        if isinstance(rec.get("results"), list) and len(rec["results"]) == len(source_run.get("arms", ())):
+            rec_unproved = set(rec.get("unproved", ()))
+            for raw_arm, ref in zip(source_run["arms"], rec["results"]):
+                if raw_arm.get("key") and ref:
+                    arm_cache.setdefault((obs_name, raw_arm["key"]), {
+                        "resultRef": ref, "metrics": raw_arm.get("metrics", {}), "unproved": sorted(rec_unproved),
+                    })
+    target_arms = arms[:max(1, len(arms) // 2)] if original_only else arms
+    missing = [arm for arm in target_arms if (obs_name, arm.get("key")) not in arm_cache]
+    if missing:
+        if observer is None:
             return None
-        replayed = checked["arms"]
-        receipt = {"observer": observer.name, "results": [arm.get("resultRef") for arm in replayed]}
-    refs = receipt["results"]
-    if len(refs) != len(arms) or not all(refs):
-        return None
-    reports, unproved = [], set(receipt.get("unproved", ()))
-    for raw, replay, ref in zip(arms, replayed, refs):
-        if raw["outcome"] != "passed" or replay["outcome"] != "passed" or replay.get("protocolError"):
+        # Observe only the unique tree(s) that still have uncached arms so an observed original arm never reruns.
+        by_tree: dict[str, list[JsonObject]] = {}
+        for raw_arm in missing:
+            by_tree.setdefault(str(raw_arm.get("requestedTree") or run["candidateTree"]), []).append(raw_arm)
+        for tree, tree_arms in by_tree.items():
+            checked = evaluate_tree_meter(identity, {**run, "originalTree": tree}, tree, runs, observer=observer)
+            if not checked:
+                return None
+            obs_arms = checked["arms"][:len(tree_arms)]
+            if len(obs_arms) != len(tree_arms):
+                return None
+            for raw_arm, replay_arm in zip(tree_arms, obs_arms):
+                if replay_arm["outcome"] != "passed" or replay_arm.get("protocolError") or not replay_arm.get("resultRef"):
+                    return None
+                if raw_arm.get("key"):
+                    arm_cache[(obs_name, raw_arm["key"])] = {
+                        "resultRef": replay_arm["resultRef"],
+                        "metrics": replay_arm.get("metrics", {}),
+                    }
+    reports, unproved = [], set()
+    stored_arms: dict[str, JsonObject] = dict((receipt or {}).get("arms") or {}) if (receipt or {}).get("observer") == obs_name else {}
+    for raw in target_arms:
+        if raw["outcome"] != "passed":
+            return None
+        entry = arm_cache.get((obs_name, raw.get("key")))
+        if not entry or not (ref := entry.get("resultRef")):
             return None
         staged = scope.get("resultEvidence", {}).get(ref)
         doc = staged.document if staged else (read_evidence(identity, ref) or {}).get("document", {})
@@ -1134,13 +1195,23 @@ def replay_workload(identity: RepoIdentity, state: JsonObject, run: JsonObject, 
         if raw_ref != raw.get("resultRef"):
             return None
         units, measured = report["units"], raw.get("metrics", {})
-        unproved.update(key for key in units if key not in measured or measured[key] != replay.get("metrics", {}).get(key))
+        replay_metrics = entry.get("metrics", {})
+        arm_unproved = set(entry.get("unproved", ()))
+        arm_unproved.update(key for key in units if key not in measured or measured[key] != replay_metrics.get(key))
+        unproved.update(arm_unproved)
+        if raw.get("key"):
+            stored_arms[raw["key"]] = {"resultRef": ref, "metrics": replay_metrics, **({"unproved": sorted(arm_unproved)} if arm_unproved else {})}
         reports.append(units)
     if unproved:
-        receipt = {**receipt, "unproved": sorted(unproved)}
         reports = [{key: units for key, units in report.items() if key not in unproved} for report in reports]
-    run["workloadReplay"] = receipt
-    return receipt["observer"], reports
+    new_receipt: JsonObject = {"observer": obs_name, "arms": stored_arms}
+    if all(arm.get("key") in stored_arms for arm in arms):
+        new_receipt["results"] = [stored_arms[arm["key"]]["resultRef"] for arm in arms]
+        all_unproved = sorted({k for arm in arms for k in stored_arms[arm["key"]].get("unproved", ())})
+        if all_unproved:
+            new_receipt["unproved"] = all_unproved
+    run["workloadReplay"] = new_receipt
+    return obs_name, reports
 
 
 def _bound(identity: RepoIdentity, probe: JsonObject, workflow_id: str, *, mount: bool = False) -> dict[str, str]:
@@ -1148,12 +1219,12 @@ def _bound(identity: RepoIdentity, probe: JsonObject, workflow_id: str, *, mount
     scope = _EXECUTION.get()
     cache = scope.get("cache_root") if scope else None
     mount_root = cache or (scope["root"] if mount and scope else None)
-    def materialize(ref):
+    def materialize(path, ref):
         root = cache or _sample_input(("archive-root", identity.key, workflow_id), lambda: repo_state_dir(identity) / "execution-trees" / workflow_id)
         memo = root / "digests" / ref
         with suppress(FileNotFoundError):
             digest = memo.read_text()
-            if not mount_root or (mount_root / "measuring" / digest).is_file():
+            if not mount_root or (mount_root / "measuring" / ref).is_file():
                 return digest
         staged = (scope or {}).get("resultEvidence", {}).get(ref)
         document = staged.document if staged else (read_evidence(identity, ref) or {}).get("document", {})
@@ -1161,11 +1232,13 @@ def _bound(identity: RepoIdentity, probe: JsonObject, workflow_id: str, *, mount
             raise WorkflowError(f"missing archived measurement input {ref}")
         raw = document["octets"].encode("latin1")
         digest = hashlib.sha256(raw).hexdigest()
-        if mount_root and not (file := secure_dir(mount_root / "measuring") / digest).is_file():
-            file.write_bytes(raw)
+        if mount_root and not (file := secure_dir(mount_root / "measuring") / ref).is_file():
+            atomic_write_bytes(file, raw)
+            if document.get("executable", (os.path.isfile(path) and os.access(path, os.X_OK)) or raw.startswith((b"#!", b"\x7fELF"))):
+                file.chmod(0o500)
         atomic_write_bytes(memo, digest.encode())
         return digest
-    return {path: _sample_input(("bound", ref, mount_root), partial(materialize, ref)) for path, ref in probe.get("measuring", {}).items()}
+    return {path: _sample_input(("bound", ref, mount_root), partial(materialize, path, ref)) for path, ref in probe.get("measuring", {}).items()}
 
 
 @comparison_scope()
@@ -1242,7 +1315,7 @@ def _compare_many(identity: RepoIdentity, original: str, candidate: str, probes:
                 cache.setdefault(context, {})[found["key"]] = found
             arms.append({**found, "requestedTree": source})
         metadata = {"command": probe["command"], "support": probe.get("support", []), "timeout": probe["timeout"],
-                    "behaviorId": probe.get("behaviorId"), "probeFiles": probe["probeFiles"],
+                    "probeFiles": probe["probeFiles"],
                     "candidateTree": after, "probeTree": tree, "originalTree": before,
                     "captureKey": probe.get("captureKey", probe.get("candidateKey", arms[-1]["key"])),
                     **{k: probe[k] for k in ("measuring",) if k in probe}}
@@ -1272,7 +1345,8 @@ def _compare_many(identity: RepoIdentity, original: str, candidate: str, probes:
         counts = [arm.get("metrics") for arm in (arms[0], arms[-1])]
         timed_out = any(arm["timedOut"] for arm in arms)
         valid = all(o == "passed" for o in outcomes[len(arms) // 2:]) and not timed_out and outcomes[0] in {"passed", "failed"} and not differs
-        run = {**metadata, **({"differs": differs} if differs else {}), **({"resultRefs": result_refs} if result_refs else {}), "runIndex": len(runs), "candidateKey": arms[-1]["key"],
+        run = {**metadata, **({"differs": differs} if differs else {}), **({"resultRefs": result_refs} if result_refs else {}),
+               "runIndex": len(runs), "candidateKey": arms[-1]["key"],
                **({"counts": {name: [count, counts[1][name]] for name, count in counts[0].items() if type(count) in (int, float) and type(counts[1].get(name)) in (int, float)}} if all(isinstance(side, dict) for side in counts) else {}),
                "comparison": "incomplete" if not valid else "preserved" if set(outcomes) == {"passed"} else "changed",
                "arms": arms, "valid": valid, "execution": execution, "exitCode": 0 if valid else 1,
@@ -1306,7 +1380,7 @@ def _compare_many(identity: RepoIdentity, original: str, candidate: str, probes:
                 _require_overlay(_executable(identity, "bwrap", environment))
                 execute = partial(_after, previous, identity, source, (state, frozen), command, timeout, environment, scope["cancel"],
                                   first=source not in scope["first"], scope=scope)
-                if binds := tuple((str((scope.get("cache_root") or scope["root"]) / "measuring" / digest), path) for path, digest in archived.items()):
+                if binds := tuple((str((scope.get("cache_root") or scope["root"]) / "measuring" / ref), path) for path, ref in probe.get("measuring", {}).items()):
                     execute = lambda memory, objects, run=execute, binds=binds: run(memory, (*objects, *binds))
                 pending[pending_key] = scope["pool"].submit(execute, scope["memory"], tuple(scope["objects"].items()))
                 alone[pending_key] = execute, id(probe)

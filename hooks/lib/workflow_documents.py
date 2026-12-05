@@ -7,19 +7,19 @@ import re
 import sys
 import uuid
 from pathlib import Path
-from .behavior_map import _strings, map_errors, merge, validate_items
+from .behavior_map import CREATION_SHAPE, _strings, map_errors, merge, parse_input, validate_items
 from .state_store import utc_timestamp
 
 JsonObject = dict[str, object]
 
 
-def load_json(path: str, *, label: str, unique: bool = False) -> JsonObject:
+def load_json(path: str, *, label: str, unique: bool = False, allow_list: bool = False):
     try:
         raw = sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8")
         value = json.loads(raw, object_pairs_hook=_unique if unique else None)
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
         raise ValueError(f"cannot read {label} JSON: {exc}") from exc
-    if not isinstance(value, dict):
+    if not isinstance(value, (dict, list) if allow_list else dict):
         raise ValueError(f"{label} input must be a JSON object")
     return value
 
@@ -34,32 +34,31 @@ def _unique(pairs: list[tuple[str, object]]) -> JsonObject:
 
 
 def preflight_document(path: str) -> JsonObject:
-    value = load_json(path, label="preflight", unique=True)
+    raw = load_json(path, label="preflight", unique=True)
+    value = parse_input(raw, creation=True)
     errors = []
-    if unknown := set(value) - PREFLIGHT_SECTIONS:
-        errors.append(f"preflight document has unknown sections: {', '.join(sorted(unknown))}")
     if not _text(value.get("authoritativeContract")):
         errors.append("preflight authoritativeContract must be non-empty text")
-    errors.extend(map_errors(value.get("behaviorMap"), allow_runtime=False))
+    errors.extend(map_errors(value.get("items"), allow_runtime=False))
     if errors:
         raise ValueError("; ".join(errors))
     return {"authoritativeContract": str(value["authoritativeContract"]).strip(),
-            "behaviorMap": validate_items(value["behaviorMap"], allow_runtime=False)}
-
-
-PREFLIGHT_SECTIONS = frozenset({"authoritativeContract", "behaviorMap"})
+            "behaviorMap": validate_items(value["items"], allow_runtime=False)}
 
 
 def finalised_draft(draft: JsonObject, changes: object, *, collect: bool = False):
     """Apply `changes` to `draft`. With `collect=True`, return `(errors, merged_draft_or_none, candidate_items)` without raising;
     a merged draft is always returned when `changes` is a valid draft object so valid edits can be held across retries."""
-    if not isinstance(changes, dict) or set(changes) - {"authoritativeContract", "items", "removed"}:
-        err = "an answer's draft takes authoritativeContract, items and removed"
-        if collect:
-            return [err], None, []
-        raise ValueError(err)
+    if not isinstance(changes, dict) or set(changes) - {"authoritativeContract", "items", "behaviorMap", "removed"}:
+        err = f"an answer's draft takes authoritativeContract, items and removed (canonical {CREATION_SHAPE})"
+        return ([err], None, []) if collect else (_ for _ in ()).throw(ValueError(err))
+    map_fields = {k: v for k, v in changes.items() if k != "authoritativeContract"}
+    try:
+        normalized = parse_input(map_fields, creation=False) if map_fields else {}
+    except ValueError as exc:
+        return ([str(exc)], None, []) if collect else (_ for _ in ()).throw(exc)
     contract = changes.get("authoritativeContract", draft["authoritativeContract"])
-    merge_errors, candidate_items = merge(draft["behaviorMap"], changes, collect=True)
+    merge_errors, candidate_items = merge(draft["behaviorMap"], normalized, collect=True)
     map_validation = list(dict.fromkeys([*merge_errors, *map_errors(candidate_items, allow_runtime=False)]))
     errors = ([] if _text(contract) else ["preflight authoritativeContract must be non-empty text"]) + map_validation
     if not errors:
@@ -109,8 +108,12 @@ def advisor_envelope(
         if kind not in ("behavioral", "nonbehavioral"):
             kind = "behavioral"
         identifiers.add(identifier)
-        if stage != "preflight" and any(key in item and not _text(item[key]) for key in ("decides", "quote", "decision")) or "items" in item and (stage != "review" or (_strings(item["items"]) or ()) != item["items"]):  # exact map ids
-            raise ValueError(f"advisor finding {identifier}: decides, quote and decision are text when given; a review finding's items, map ids")
+        if (stage != "preflight" and any(key in item and not _text(item[key]) for key in ("decides", "quote", "decision"))
+                or "items" in item and (stage == "preflight" or (_strings(item["items"]) or ()) != item["items"])
+                or "checks" in item and (stage == "preflight" or (_strings(item["checks"]) or ()) != item["checks"])):
+            raise ValueError(f"advisor finding {identifier}: decides, quote and decision are text when given; items and checks are non-empty string lists")
+        if "checks" in item and "items" not in item:
+            raise ValueError(f"advisor finding {identifier}: checks requires items naming the map item(s) they verify")
         prior, withdrawn = item.get("priorFinding"), stage == "review" and item.get("rejected") is True  # its author's withdrawal
         valid_prior = (
             isinstance(prior, dict) and set(prior) == {"evidenceId", "id"} and all(map(_text, prior.values()))
@@ -127,7 +130,7 @@ def advisor_envelope(
         if withdrawn:
             finding["rejected"] = True
         if stage != "preflight":
-            for key in ("decides", "quote", "decision", "items"):
+            for key in ("decides", "quote", "decision", "items", "checks"):
                 if key in item:
                     finding[key] = item[key]
         typed.append(finding)
@@ -161,25 +164,26 @@ FINAL_ENVELOPE_VERDICTS = {"commit-ready", "fix-before-commit", "context-mismatc
 
 ITEM_SHAPE = ('{"id":"BM_X","measured":true,"remaining":0,"kind":"conformance|contract|preservation","basis":"request words or preservation, deciding each input",'
               '"behavior":"the property","seam":"...","expected":"...",'
-              '"boundaryInputs":["the bounds, and what a cut leaves out"],"cases":["COMMAND"],'
+              '"boundaryInputs":["the bounds, and what a cut leaves out"],"cases":["COMMAND"],"dependsOn":["BM_PREREQ"],'
               '"interpretations":["reading a","reading b"],"interpretation":"...","authority":"..."}')
 CASE = "A case is one command the workflow runs on both trees, printing WORKFLOW_RESULT=<JSON> and, for a cost, WORKFLOW_METRICS=<JSON counts by item id>."
 ADVISOR_SHAPES = {
     "preflight": '{"schemaVersion":1,"findings":[{"id":"SPEC-1","claim":"..."}],"verdict":"approved","draft":{"authoritativeContract":"text","items":[' + ITEM_SHAPE + '],"removed":["BM_Y"]}}',
     "final": ('{"schemaVersion":1,"verdict":"commit-ready|fix-before-commit|context-mismatch","findings":[{"id":"F1","claim":"...",'
-              '"decision":"only when it blocks with no cause to record: the evidence and exactly what settles it"}]}'),
+              '"items":["BM_X"],"checks":["named_check"],'
+              '"decision":"only when semantic judgment is required with no deterministic check: the evidence and exact question"}]}'),
     # the reviewer's verdict file: its command carries the verdict
     "review": ('{"schemaVersion":1,"findings":[{"id":"F1","claim":"...",'
                '"decides":"what decides its input","quote":"request words it relies on","decision":"evidence and the exact user decision needed",'
-               '"items":["BM_X"]}],'
+               '"items":["BM_X"],"checks":["named_check"]}],'
                '"causes":[{"id":"C1","findings":["F1"],"cause":"where it starts, what else it breaks",'
                '"test":"COMMAND","lines":{"added":0,"removed":0},"functions":{"name":"why the owner could not hold it"},"retires":[["ITEM","COMMAND"]]}],'
                '"repair":"/scratch/repair.diff"}'),
 }
 RECORD_SHAPES = {
-    "preflight": f'{{"authoritativeContract":"text","behaviorMap":[{ITEM_SHAPE}]}}',
+    "preflight": f'{{"authoritativeContract":"text","items":[{ITEM_SHAPE}]}}',
     "advisor-result": "; ".join(f"{stage}: {ADVISOR_SHAPES[stage]}" for stage in ("preflight", "final")),
-    "tdd-map": f'{{"items":[{ITEM_SHAPE}]}} or {{"removed":["BM_X"]}}; a recorded item needs only id and changed fields, null removes an optional one; retained proof survives removal',
+    "tdd-map": f'{{"items":[{ITEM_SHAPE}],"removed":["BM_X"]}}; use tdd --case or --correct for case-only changes; approved requirements stay locked',
 }
 
 

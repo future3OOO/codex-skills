@@ -5,17 +5,21 @@ import argparse
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
+import tempfile
 
 from . import behavior_map
 from ._workflow_db import CHECK_ONLY, WorkflowError, read_active
 from . import case_runner as cr
 from .case_runner import (
     MAX_CASE_SECONDS, Unstartable, _changed_entries, _command_files, _compare, _compare_many, _execution_cache,
-    _probe_capture, _probe_files, _repo_rel, _tree_entries, measured, refresh_proof, scratch_path, unstartable,
+    _probe_capture, _probe_files, _repo_rel, _tree_entries, archive_savings, evaluate_tree_meter, measured,
+    refresh_proof, replay_workload, scratch_path, unstartable,
 )
 from .command_runner import case_command_identity, compact_case_command, emit_json as _emit_json, interruptible, parse_case_command
 from .repo_identity import RepoIdentity, resolve_repo_identity
@@ -28,6 +32,175 @@ from .workflow_state import (
 )
 
 JsonObject = dict[str, object]
+
+
+def _assert_digests(identity: RepoIdentity, command: str, scratch: str | None) -> dict[str, str]:
+    """SHA-256 digests of local file paths referenced by an assertion command."""
+    _, cmd, _, _ = parse_case_command(identity, command, scratch, require=True)
+    tokens = ([cmd[0]] if cmd and "/" in cmd[0] else []) + [w.split("=", 1)[-1] for w in cmd[1:]]
+    digests: dict[str, str] = {}
+    for token in tokens:
+        if token and not token.startswith("-"):
+            p = Path(token)
+            resolved = (p if p.is_absolute() else Path(identity.root) / p).resolve()
+            if resolved.is_file():
+                digests[str(resolved)] = hashlib.sha256(resolved.read_bytes()).hexdigest()
+    return digests
+
+
+def stamp_assertions(identity: RepoIdentity, items: list[JsonObject], scratch: str | None) -> None:
+    """Freeze local script digests for approved `assert` commands so disk edits fail closed."""
+    for item in items:
+        if isinstance(item, dict) and item.get("assert"):
+            item["assertFiles"] = _assert_digests(identity, str(item["assert"]), scratch)
+
+
+def _assert_reads(trace_path: Path, offset: int, skip_roots: tuple[str, ...], root_pid: str | None = None) -> list[str]:
+    """Non-system files read by an assertion command (and its descendants), excluding anything it wrote."""
+    try:
+        with trace_path.open("rb") as stream:
+            stream.seek(offset)
+            text = stream.read().decode("utf-8", errors="surrogateescape")
+    except OSError:
+        return []
+    reads, written, pids = set(), set(), ({root_pid} if root_pid else None)
+    for line in text.splitlines():
+        if pids is not None:
+            parts = line.split(None, 2)
+            if len(parts) < 3 or parts[0] not in pids:
+                continue
+            if child := re.search(r"(?:clone3?|fork|vfork)\(.*\)\s+=\s+(\d+)$", parts[2]):
+                pids.add(child[1])
+                continue
+        if not (opened := re.search(r"= \d+<(/.*)>$", line)):
+            continue
+        path = opened[1]
+        if any(flag in line for flag in ("O_WRONLY", "O_TRUNC", "O_EXCL")):
+            written.add(path)
+        elif ("O_RDONLY" in line or "O_RDWR" in line) and path not in written and not path.startswith(skip_roots) and os.path.isfile(path):
+            reads.add(path)
+    return cr._read_paths(sorted(reads))
+
+
+def _evaluate_assertions(identity: RepoIdentity, state: JsonObject, items: list[JsonObject], runs: list[JsonObject],
+                         evaluation: JsonObject, read_doc, *, approvals=frozenset(), declared=False) -> bool:
+    """Run declared `assert` commands against recorded observations without re-running workloads."""
+    scratch, changed, seen = scratch_path(identity, state), False, set()
+    live_by_id = {entry["id"]: entry for entry in items}
+    sys_skip = ("/usr/", "/lib/", "/lib64/", "/etc/", "/proc/", "/sys/", "/dev/",
+                os.path.realpath(sys.prefix) + os.sep, os.path.realpath(sys.base_prefix) + os.sep)
+    cases = ([{**e, "comparison": r} for e in items if e.get("assert") for r in runs if r["command"] in e.get("cases", ())]
+             if declared else behavior_map.current_cases(items, runs))
+    for entry in (*cases, *({**e, "comparison": runs[e["runIndex"]]} for e in evaluation.values())):
+        cmd_text, bound = entry.get("assert"), entry.get("comparison")
+        if not cmd_text or not isinstance(bound, dict) or (pair := (entry["id"], bound["runIndex"])) in seen:
+            continue
+        seen.add(pair)
+        run = runs[bound["runIndex"]]
+        arms = run.get("arms", ())
+        if (run.get("bindingError") or run.get("timedOut") or len(arms) != 2 or any(a.get("protocolError") for a in arms)
+                or arms[-1].get("outcome") != "passed" or ((entry.get("kind") == "preservation" or entry.get("measured")) and arms[0].get("outcome") != "passed")):
+            continue
+        _, cmd, assignments, _ = parse_case_command(identity, str(cmd_text), scratch, require=True)
+        digests = _assert_digests(identity, str(cmd_text), scratch)
+        live = live_by_id.get(entry["id"])
+        expected = live.get("assertFiles") if isinstance(live, dict) and live.get("assert") == cmd_text and isinstance(live.get("assertFiles"), dict) else entry.get("assertFiles")
+        if isinstance(expected, dict):
+            observed = {**digests, **{p: cr._read_digest(p) for p in expected.keys() - digests.keys()}}
+            if observed != expected:
+                verdict = {"command": str(cmd_text), "key": "", "passed": False,
+                           "error": "approved assertion input changed on disk; restore it or ask the advisor via tdd --reject"}
+                if (run.get("assertions") or {}).get(entry["id"]) != verdict:
+                    run.setdefault("assertions", {})[entry["id"]] = verdict
+                    changed = True
+                continue
+            digests = observed
+        key = hashlib.sha256(json.dumps([str(cmd_text), sorted(digests.items()), arms[0].get("outcome"), arms[-1].get("outcome"),
+                                         arms[0].get("resultRef"), arms[-1].get("resultRef"), arms[0].get("metrics"), arms[-1].get("metrics")], sort_keys=True).encode()).hexdigest()[:16]
+        prior = (run.get("assertions") or {}).get(entry["id"])
+        if isinstance(prior, dict) and prior.get("command") == str(cmd_text) and prior.get("key") == key and not prior.get("error"):
+            continue
+        side = lambda arm: {"outcome": arm.get("outcome"), "metrics": arm.get("metrics", {}),
+                            "result": (vals[0] if isinstance(vals := (read_doc(arm["resultRef"]) or {}).get("values") if arm.get("resultRef") else None, list) and len(vals) == 1 else vals)}
+        obs_bytes = json.dumps({"itemId": entry["id"], "command": run["command"], "original": side(arms[0]),
+                                "candidate": side(arms[-1]), "counts": run.get("counts", {})}, sort_keys=True).encode("utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            obs_path = Path(td) / "observation.json"
+            obs_path.write_bytes(obs_bytes)
+            inherited = os.environ.get("CODEX_WORKFLOW_EXEC_TRACE")
+            trace_path = Path(inherited) if inherited else Path(td) / "assert.trace"
+            offset = trace_path.stat().st_size if inherited and trace_path.exists() else 0
+            run_cmd = cmd if inherited else ["strace", "-f", "--seccomp-bpf", "-qq", "-e", "trace=open,openat,openat2",
+                                             "-e", "status=successful", "-y", "-s", "0", "-o", str(trace_path), "--", *cmd]
+            try:
+                child = subprocess.Popen(run_cmd, cwd=td, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                         env={**os.environ, **assignments, "WORKFLOW_OBSERVATION": str(obs_path)})
+                try:
+                    raw_out, raw_err = child.communicate(obs_bytes, timeout=MAX_CASE_SECONDS)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.communicate()
+                    raise
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                verdict = {"command": str(cmd_text), "key": key, "passed": False, "error": str(exc)}
+            else:
+                if isinstance(expected, dict):
+                    skip_roots = (*sys_skip, os.path.realpath(td) + os.sep)
+                    new_reads = {p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
+                                 for p in _assert_reads(trace_path, offset, skip_roots, str(child.pid) if inherited else None)
+                                 if p not in expected and Path(p).is_file()}
+                    if new_reads and entry["id"] not in approvals:
+                        verdict = {"command": str(cmd_text), "key": key, "passed": False,
+                                   "error": "assertion reads input not bound at approval: " + ", ".join(sorted(new_reads))}
+                        if (run.get("assertions") or {}).get(entry["id"]) != verdict:
+                            run.setdefault("assertions", {})[entry["id"]] = verdict
+                            changed = True
+                        continue
+                    if new_reads:
+                        expected.update(new_reads)
+                        digests.update(new_reads)
+                        if isinstance(live, dict) and live.get("assert") == cmd_text and isinstance(live.get("assertFiles"), dict):
+                            live["assertFiles"].update(new_reads)
+                        for ev in evaluation.values():
+                            if ev["id"] == entry["id"] and ev.get("assert") == cmd_text and isinstance(ev.get("assertFiles"), dict):
+                                ev["assertFiles"].update(new_reads)
+                        key = hashlib.sha256(json.dumps([str(cmd_text), sorted(digests.items()), arms[0].get("outcome"), arms[-1].get("outcome"),
+                                                         arms[0].get("resultRef"), arms[-1].get("resultRef"), arms[0].get("metrics"), arms[-1].get("metrics")], sort_keys=True).encode()).hexdigest()[:16]
+                out = raw_out.decode("utf-8", "replace")
+                checks = next((json.loads(line.split("WORKFLOW_RESULT=", 1)[1]) for line in reversed(out.splitlines())
+                               if line.startswith("WORKFLOW_RESULT=")), None) if child.returncode == 0 else None
+                lines = (raw_err.decode("utf-8", "replace") + "\n" + out).strip().splitlines()
+                verdict = {"command": str(cmd_text), "key": key, "passed": child.returncode == 0,
+                           **({"detail": lines[-1][:240]} if child.returncode != 0 and lines else {}),
+                           **({"checks": checks} if isinstance(checks, dict) else {})}
+        run.setdefault("assertions", {})[entry["id"]] = verdict
+        changed = True
+    return changed
+
+
+def _settle_document(identity: RepoIdentity, state: JsonObject, document: JsonObject, candidate: str, *, accepted=(), approvals=frozenset()) -> dict[tuple[str, str], JsonObject]:
+    """Run equivalence, replay, proof-check settlement, and input-archiving in TDD outside the ledger write lock."""
+    items = behavior_map.recorded_map(document) or []
+    retired = behavior_map.retired_keys(state)
+    if "evaluation" not in document:
+        document["evaluation"] = behavior_map.evaluation_map(state, evidence_document(identity, state.get("tddEvidence")))
+    staged = _EXECUTION.get().setdefault("resultEvidence", {})
+    read_doc = lambda ref: (staged[ref].document if ref in staged else evidence_document(identity, ref))
+    _evaluate_assertions(identity, state, items, document["runs"], document["evaluation"], read_doc, approvals=approvals)
+    behavior_map.retain_evaluation(items, None, document["evaluation"], document["runs"], retired)
+    behavior_map.retain_savings(
+        document["evaluation"], items, document["runs"], candidate,
+        lambda ref: (read_doc(ref) or {}).get("values", [None])[0],
+        evaluate_tree=lambda run, tree: evaluate_tree_meter(identity, run, tree, document["runs"]),
+        accepted=accepted,
+        replay_units=lambda run, *, original_only=False: replay_workload(identity, state, run, document["runs"], original_only=original_only),
+    )
+    staged.update((write.evidence_id, write) for write in archive_savings(identity, state["workflowId"], document))
+    document["behaviorMap"] = items
+    eval_cases = [{**e, "comparison": document["runs"][e["runIndex"]]} for e in document["evaluation"].values()
+                  if behavior_map.case_key(e["id"], document["runs"][e["runIndex"]]) not in retired]
+    return behavior_map.settle_finding_proof(state.get("findingStates", []), items, document["runs"], retired, read_doc,
+                                             candidate=candidate, evaluation=eval_cases, measured=tuple(state.get("measuredItems", ())))
 
 
 def _probe_outcome(arm: JsonObject) -> str:
@@ -346,7 +519,10 @@ def execute_verdict(identity: RepoIdentity, state: JsonObject, verdict: JsonObje
         elif missing := [name for name in item.get("items", ()) if name not in proved]:
             report(item, "it names no recorded map item: " + ", ".join(missing))
         elif "items" in item:
-            lines.append({**item, "execution": {"kind": "claim"}, "material": True, "proof": {name: proved[name] for name in item["items"]}})
+            if item.get("checks"):
+                lines.append({**item, "execution": {"kind": "claim"}, "material": True, "checks": {name: list(item["checks"]) for name in item["items"]}})
+            else:
+                lines.append({**item, "execution": {"kind": "claim"}, "material": True, "proof": {name: proved[name] for name in item["items"]}})
         elif item["id"] not in covered and item.get("decides") and not item.get("decision"):
             report(item, "a finding its input decides needs a cause and the repair, or the user's decision")
         elif item["id"] not in covered:
@@ -380,7 +556,7 @@ def check_retained(identity: RepoIdentity, slug: str | None, workflow_id: str | 
              and entry.get("status") != "rejected"}
     restore = any(_finding_state(state, *key).get("dispositionEvidenceId") != checked for key in known)
     reports = [{"evidenceId": entry["intakeEvidenceId"], "id": entry["findingId"], "execution": {"kind": "claim"}}
-               for entry in state.get("findingStates", []) if _finding_unresolved(entry) and not entry.get("decision") and not entry.get("proof")
+               for entry in state.get("findingStates", []) if _finding_unresolved(entry) and not entry.get("decision") and not entry.get("proof") and not entry.get("checks")
                and (entry["intakeEvidenceId"], entry["findingId"]) not in known]
     execution = {"measuredTree": tree, "measuredEvidence": state.get("tddEvidence"), "findings": [], "reexecuted": list(known.values()), "runs": []}
     if "results" in cached and cached["findingRefs"] == references and not reports:
@@ -404,11 +580,26 @@ def check_retained(identity: RepoIdentity, slug: str | None, workflow_id: str | 
 
 
 def _unexpected(entry: JsonObject | None, run: JsonObject, baseline: bool):
+    """Raw execution diagnostics for baseline/unbound runs; delegates candidate requirement judgment to behavior_map._proof_issue."""
+    arms = run["arms"]
+    if entry is not None and not baseline:
+        if run.get("fresh") is False or entry.get("kind") not in behavior_map.KINDS or behavior_map.readings_unsettled(entry):
+            return [], None
+        issue = behavior_map._proof_issue(entry, run, entry.get("measured") is True, check_count=False)
+        if issue is None:
+            return [], None
+        failed_arm = next((a for a in (arms[0], arms[-1]) if a.get("outcome") != "passed"), None)
+        return [issue.message], ((0, failed_arm) if failed_arm is not None else None)
     original = behavior_map.original_outcome(run)
-    expected = original if entry is None or behavior_map._own_count(entry["id"], run, entry.get("remaining")) else "passed" if entry.get("kind") == "preservation" or entry.get("measured") else "failed"
+    if entry is None:
+        expected = original
+    elif entry.get("assert") and entry.get("kind") == "contract" and not entry.get("measured") and original in {"passed", "failed"}:
+        expected = original
+    else:
+        expected = original if behavior_map._own_count(entry["id"], run, entry.get("remaining")) else "passed" if entry.get("kind") == "preservation" or entry.get("measured") else "failed"
     errors, failure = [], None
-    for side, outcome, arm, wanted in (("original", original, run["arms"][0], expected),
-                                       ("candidate", run["arms"][-1]["outcome"], run["arms"][-1], expected if baseline and entry else "passed")):
+    for side, outcome, arm, wanted in (("original", original, arms[0], expected),
+                                       ("candidate", arms[-1]["outcome"], arms[-1], expected if baseline and entry else "passed")):
         if outcome != wanted:
             if outcome != "passed" and failure is None:
                 failure = len(errors), arm
@@ -686,6 +877,8 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
         correct_filter = (set(correct_ids), bound_new)
         known_all = _known_cases(items, runs, evaluation)
         prot_keys = {key for _, key, _, is_prot in known_all if is_prot}
+        if replaced and (shared_run := next((run for _, key, run, _ in known_all if key == replaced[0]), None)) is not None:
+            old_id = _cmd_id(identity, shared_run["command"], scratch)
         plan = []
         for identifier in correct_ids:
             entry = behavior_map.item(items, identifier)
@@ -725,7 +918,7 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
     target_items = [entry for entry in items if not args.behavior_id or entry["id"] in args.behavior_id]
     target_ids = {entry["id"] for entry in target_items}
     specs = [(None if item == "-" else item, value) for item, value in args.case] + ([(args.behavior_id[0] if args.behavior_id else None, shlex.join(command))] if command else [])
-    drafted = [] if args.behavior_id and update is None else list(dict.fromkeys(
+    drafted = [] if specs and args.behavior_id and update is None else list(dict.fromkeys(
         (entry["id"], value) for entry in target_items for value in entry.get("cases", [])
         if not behavior_map.readings_unsettled(entry)
         and (correct_filter is None or (entry["id"] in correct_filter[0] and value == correct_filter[1]))))
@@ -896,8 +1089,18 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
         protected_retire.extend(protected_now)
     cases = behavior_map.current_cases(items, runs, retired)
     selected_only = bool(args.behavior_id) and update is None
-    if (current and len(runs) == len(current.get("runs", [])) and signature == json.dumps(items, sort_keys=True)
-            and frozen_signature == json.dumps(evaluation, sort_keys=True) and not gone):
+    staged = _EXECUTION.get().setdefault("resultEvidence", {})
+    read_doc = lambda ref: (staged[ref].document if ref in staged else evidence_document(identity, ref))
+    assertions_changed = _evaluate_assertions(identity, state, items, runs, evaluation, read_doc)
+    unchanged_doc = (not assertions_changed and current and len(runs) == len(current.get("runs", [])) and signature == json.dumps(items, sort_keys=True)
+                     and frozen_signature == json.dumps(evaluation, sort_keys=True) and not gone)
+    finding_updates = None
+    if unchanged_doc:
+        finding_updates = behavior_map.settle_finding_proof(
+            state.get("findingStates", []), items, runs, retired, read_doc, candidate=candidate,
+            evaluation=[{**e, "comparison": runs[e["runIndex"]]} for e in evaluation.values() if behavior_map.case_key(e["id"], runs[e["runIndex"]]) not in retired],
+            measured=tuple(state.get("measuredItems", ())))
+    if unchanged_doc and not finding_updates:
         readiness = None if selected_only else _readiness_lines(identity, state, items,
                     documents=(current, None), candidate=active_candidate_tree(identity), keys=True)
     else:
@@ -905,8 +1108,15 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
                     "evaluation": evaluation, "runs": runs, "comparedRuns": [run["runIndex"] for run in compared],
                     "candidateTree": candidate, "updatedAt": utc_timestamp(),
                     **({"retired": lapsed} if (lapsed := [*((current or {}).get("retired") or []), *gone]) else {})}
+        if finding_updates is None:
+            finding_updates = _settle_document(identity, state, document, candidate)
+        items, evaluation, runs = document["behaviorMap"], document["evaluation"], document["runs"]
+        cases = behavior_map.current_cases(items, runs, retired)
         state, _, readiness = commit_tdd(identity, slug, workflow_id, document,
-                    expected_evidence_id=state.get("tddEvidence"), tree_before=before, selected_only=selected_only)
+                    expected_evidence_id=state.get("tddEvidence"), tree_before=before, selected_only=selected_only,
+                    finding_updates=finding_updates)
+    if readiness and not readiness["open"] and not selected_only and _retained(identity, state) and candidate not in (state.get("retainedChecks") or ()):
+        state = check_retained(identity, slug, workflow_id)
     if prot_keys:
         settled_doc = evidence_document(identity, state.get("tddEvidence")) or {}
         settled_eval = behavior_map.evaluation_map(state, settled_doc)
@@ -917,35 +1127,24 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
     bound = {case["comparison"]["runIndex"] for case in cases}
     reported = {run["runIndex"]: (entry, run) for (entry, probe), run in zip(selected, compared) if entry is None or run["runIndex"] in bound}
     called = {run["runIndex"] for (_, probe), run in zip(selected, compared) if args.behavior_id or id(probe) in asked_ids or update is not None}
-    recorded_runs = {frozen["runIndex"]: (None, runs[frozen["runIndex"]]) for frozen in evaluation.values()
+    recorded_runs = {frozen["runIndex"]: (frozen, runs[frozen["runIndex"]]) for frozen in evaluation.values()
                      if behavior_map.case_key(frozen["id"], runs[frozen["runIndex"]]) not in retired}
     recorded_runs.update((case["comparison"]["runIndex"], (case, case["comparison"])) for case in cases)
-    listed, failing, taken, proving, merged = set(), False, {item["id"] for item in items}, None, {}
+    listed, failing, merged = set(), False, {}
     diagnostic = True
     for index, (entry, run) in {**{idx: pair for idx, pair in recorded_runs.items() if pair[1]["candidateTree"] == candidate}, **reported}.items():
-        key, source = behavior_map.case_key(run.get("behaviorId") or "-", run), run["command"]
+        owner_id = (entry or {}).get("id") or run.get("behaviorId") or "-"
+        key, source = behavior_map.case_key(owner_id, run), run["command"]
         row = {"caseKey": key, "exits": [arm["exitCode"] for arm in run["arms"]]}
         if run.get("counts"):
             row["counts"] = run["counts"]
-        orig_out = behavior_map.original_outcome(run)
         errors, failure = _unexpected(entry, run, baseline)
         if run.get("differs") and (refs := run.get("resultRefs")):
             row["resultRefs"] = refs
-        if entry is not None and entry.get("kind") == "preservation" and orig_out != "passed" and edited.intersection(run["probeFiles"]):
-            if proving is None:
-                owners = [other for other in items if other.get("kind") in ("conformance", "contract")]
-                proving = {**{case["comparison"]["command"]: case["id"] for case in behavior_map.current_cases(owners, runs)},
-                           **{cmd: other["id"] for other in owners for cmd in other.get("cases", ())}}
-            change = proving.get(source) or next(name for name in (f"{entry['id'][:54]}_CHANGE{number}" for number in ("", *range(2, 99))) if name not in taken)
-            row["why"] = "a kept-behaviour case must pass on the original; if it tests the change, " + (
-                "it leaves this item once it proves " if source in proving else "`call` binds it under ") + change
-            if source not in proving:
-                row["call"] = ["record", "tdd-map", "--input", json.dumps({"items": [{
-                    **{field: entry[field] for field in ("basis", "behavior", "seam", "expected")}, "id": change, "kind": "contract", "cases": [key]}]})]
         if errors:
             row["unexpected"] = errors
             if (first := merged.setdefault((source, json.dumps([row["exits"], errors])), row)) is not row:
-                first.setdefault("items", [first["caseKey"].rpartition(":")[0]]).append(run.get("behaviorId"))
+                first.setdefault("items", [first["caseKey"].rpartition(":")[0]]).append(owner_id)
                 listed.add(index)
                 continue
             if failure and diagnostic:
@@ -1033,6 +1232,8 @@ def qualify_cases(
         if entry.get("measured") is True:
             if arm["outcome"] != "passed":
                 return f"the command exited {arm['exitCode']}: " + behavior_map.failure_line(arm)
+            if err := arm.get("protocolError"):
+                return str(err)
             if entry.get("id") not in (result.get("counts") or {}):
                 return f'its measurement reports no count for {entry["id"]}: print WORKFLOW_METRICS={{"{entry["id"]}": COUNT, ...}}, a flat object of non-negative numbers, on the workload its case measures'
             return None
@@ -1061,27 +1262,33 @@ def qualify_cases(
                 entry["cases"] = kept_cmds
             else:
                 entry.pop("cases", None)
+    if not errors and any(e.get("assert") for e in items):
+        stamp_assertions(identity, items, scratch)
+        staged = (_EXECUTION.get() or {}).get("resultEvidence", {})
+        _evaluate_assertions(identity, state, active, runs, {},
+                             lambda ref: staged[ref].document if ref in staged else evidence_document(identity, ref),
+                             approvals={e["id"] for e in active}, declared=True)
     return errors, runs
 
 
-def map_update(identity: RepoIdentity, state: JsonObject, value: JsonObject) -> JsonObject:
-    if not value or set(value) - {"items", "added", "removed"}:
-        raise ValueError("tdd-map takes items, added or removed; statuses and dispositions are runner-owned")
+@comparison_scope()
+def map_update(identity: RepoIdentity, state: JsonObject, value: object) -> JsonObject:
+    value = behavior_map.parse_input(value, creation=False)
     previous, current = current_map(identity, state)
     runs = (current or {}).get("runs", [])
     approved = approved_items(identity, state)
     evaluation = behavior_map.evaluation_map(state, current)
-    earned = {entry["id"] for entry in evaluation.values() if behavior_map.has_saving(entry)}
-    measured_ids = earned.union(state.get("measuredItems", []))
     recorded = {entry["id"]: entry for entry in previous or []}
-    bound = {"behavior", "basis", "seam", "expected", "measured", "remaining", "boundaryInputs"}
-    incoming = [entry for part in ("items", "added") if isinstance(value.get(part), list) for entry in value[part] if isinstance(entry, dict)]
+    bound = {"behavior", "basis", "seam", "expected", "measured", "remaining", "dependsOn", "assert", "boundaryInputs", "kind"}
+    incoming = [entry for entry in (value.get("items") if isinstance(value.get("items"), list) else ()) if isinstance(entry, dict)]
     for entry in incoming:
-        if (name := str(entry.get("id") or "").strip()) in measured_ids and name in approved:
+        if (name := str(entry.get("id") or "").strip()) in approved:
             prior = recorded.get(name, approved[name])
-            if changed := [field for field in bound if field in entry and entry[field] != prior.get(field)]:
+            norm = lambda v: v.strip() if isinstance(v, str) else v
+            locked = bound | {field for field in behavior_map.READING_FIELDS if prior.get(field)}
+            if changed := [field for field in sorted(locked) if field in entry and norm(entry[field]) != norm(prior.get(field))]:
                 return _lead_reply(identity, state, reused=True,
-                                   kept=[f"{name} is approved ({', '.join(changed)} locked): build it in the code, or tdd --reject {name} asks its advisor"])
+                                   kept=[f"{name} is approved ({', '.join(changed)} locked): edit the code or its test and rerun tdd; tdd --reject {name} asks its advisor to change the requirement"])
     scratch = scratch_path(identity, state)
     declared = [entry for entry in incoming if isinstance(entry.get("cases"), list)]
     if declared:
@@ -1089,7 +1296,7 @@ def map_update(identity: RepoIdentity, state: JsonObject, value: JsonObject) -> 
         for entry in declared:
             entry["cases"] = [keyed.get(case, case) if isinstance(case, str) else case for case in entry["cases"]]
         unstartable(identity, [entry for entry in declared if all(isinstance(case, str) for case in entry["cases"])], scratch=scratch)
-    added = set(approved) | earned
+    added = set(approved) | {entry["id"] for entry in evaluation.values() if behavior_map.has_saving(entry)}
     updates, items = behavior_map.merge(previous or [], value, tuple(added))
     explicit_case_ids = {str(item.get("id")).strip() for item in declared}
     superseded: dict[str, str | None] = {}
@@ -1117,17 +1324,23 @@ def map_update(identity: RepoIdentity, state: JsonObject, value: JsonObject) -> 
     document = {"workflowId": state["workflowId"], "slug": state["slug"], "kind": "comparison",
                 "behaviorMap": items, "runs": runs, "updatedAt": utc_timestamp(),
                 **({"retired": current["retired"]} if (current or {}).get("retired") else {})}
-    rerun = [entry["id"] for entry in items if entry["id"] in {update["id"] for update in updates} and (entry.get("comparison") or entry.get("cases"))]
+    touched = {update["id"] for update in updates}
+    needs_exec = explicit_case_ids | {entry["id"] for entry in items if entry["id"] in touched and entry.get("cases")}
+    if not superseded:
+        refresh_proof(identity, [entry for entry in items if entry["id"] in touched], state["workflowId"])
+        needs_exec |= {entry["id"] for entry in items if entry["id"] in touched and (entry.get("comparison") or {}).get("fresh") is False}
+    rerun = [entry["id"] for entry in items if entry["id"] in needs_exec]
     if (rerun or superseded) and not CHECK_ONLY.get():
-        if not superseded:
-            refresh_proof(identity, items, state["workflowId"])
         receipt = _run_tdd(["--repo", identity.root, *(word for identifier in rerun for word in ("--behavior-id", identifier))],
                            update=items, superseded=superseded, tree_before=before)
         return {**receipt, **notice}
-    state, _, readiness = commit_tdd(identity, state["slug"], state["workflowId"], document, expected_evidence_id=state.get("tddEvidence"))
+    finding_updates = _settle_document(identity, state, document, active_candidate_tree(identity))
+    state, _, readiness = commit_tdd(identity, state["slug"], state["workflowId"], document,
+                                     expected_evidence_id=state.get("tddEvidence"), finding_updates=finding_updates)
     return _lead_reply(identity, state, readiness, **notice)
 
 
+@comparison_scope()
 def release(identity: RepoIdentity, state: JsonObject, draft: JsonObject, intake: JsonObject) -> JsonObject:
     """Settle pending declines in one commit."""
     if not isinstance(draft, dict):
@@ -1144,14 +1357,18 @@ def release(identity: RepoIdentity, state: JsonObject, draft: JsonObject, intake
     if conflict := released & revised:
         raise WorkflowError("cannot both revise and remove " + ", ".join(sorted(conflict)))
     edits = {update["id"]: update for update in updates if update != {k: v for k, v in mapped[update["id"]].items() if k != "comparison"}}
-    items = [{**edits[e["id"]], **({"comparison": {k: v for k, v in e["comparison"].items() if k != "credited"}} if isinstance(e.get("comparison"), dict) else {})}
-             if e["id"] in edits else e for e in items if e["id"] not in released]
-    evaluation = {k: ({**edits[e["id"]], "runIndex": e["runIndex"], **({"saving": e["saving"]} if "saving" in e and "remaining" not in edits[e["id"]] else {})}
+    # Revising a verdict or ceiling does not release the workloads it governs.
+    redefined = {oid for oid, update in edits.items() if update.get("cases") != mapped[oid].get("cases")}
+    approvals = {oid for oid, update in edits.items() if update.get("assert") != mapped[oid].get("assert")}
+    stamp_assertions(identity, [edits[oid] for oid in approvals], scratch_path(identity, state))
+    items = [{**edits[e["id"]], **({"comparison": e["comparison"]} if isinstance(e.get("comparison"), dict) else {})} if e["id"] in edits else e for e in items if e["id"] not in released]
+    evaluation = {k: ({**edits[e["id"]], "runIndex": e["runIndex"], **({"guard": True} if e.get("guard") else {}), **({"saving": e["saving"]} if "saving" in e and "remaining" not in edits[e["id"]] else {})}
                       if e["id"] in edits else e)
                   for k, e in document.get("evaluation", {}).items() if e["id"] not in released}
     document = {**document, "behaviorMap": items, "updatedAt": utc_timestamp(), "evaluation": evaluation}
+    finding_updates = _settle_document(identity, state, document, intake.get("candidateTree") or active_candidate_tree(identity), accepted=redefined, approvals=approvals)
     return commit_tdd(identity, state["slug"], state["workflowId"], document, expected_evidence_id=intake["tddEvidence"],
-                      release={"released": released, "decided": set(edits), "intake": intake})[0]
+                      release={"released": released, "decided": set(edits), "intake": intake}, finding_updates=finding_updates)[0]
 
 
 def _reject(identity: RepoIdentity, state: JsonObject, requests: list[list[str]], reason: str | None) -> JsonObject:
@@ -1160,7 +1377,7 @@ def _reject(identity: RepoIdentity, state: JsonObject, requests: list[list[str]]
     items = {entry["id"]: entry for entry in all_items or [] if entry["id"] in state.get("measuredItems", [])}
     known_cases = _known_cases(all_items or [], (current or {}).get("runs", []), behavior_map.evaluation_map(state, current))
     keyed, by_item_cmd = {key: run["command"] for _, key, run, _ in known_cases}, {eid: run["command"] for eid, _, run, _ in known_cases}
-    findings = {ref["id"]: entry for entry in state.get("findingStates", []) if entry["stage"] == "final" or entry.get("decision")
+    findings = {ref["id"]: entry for entry in state.get("findingStates", []) if entry["stage"] == "final" or entry.get("decision") or entry.get("checks")
                 for ref in ({"id": entry["findingId"]}, *entry.get("observations", []))}
     scratch = scratch_path(identity, state)
     records, rows = [], []
