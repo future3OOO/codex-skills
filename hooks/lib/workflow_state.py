@@ -43,9 +43,6 @@ from .state_store import (
     _paths,
     active_candidate_tree,
     analysis_unchanged,
-    atomic_write_json,
-    read_json,
-    state_root,
     comparison_scope,
     is_governance_path,
     is_reviewable_path,
@@ -1558,7 +1555,14 @@ def complete(
     recheck: Callable[[], object] | None = None,
 ) -> JsonObject:
     if recheck is not None:
-        recheck()
+        prelim = _require_state(read_workflow(identity))
+        _require_instance(prelim, slug, workflow_id)
+        candidate = expected_candidate_tree or active_candidate_tree(identity)
+        step_missing = [field for field, ready in STEPS.values() if not ready(prelim)]
+        if (not step_missing and not _finding_state_blockers(prelim)
+                and any(entry.get("status") != "rejected" and entry.get("material") is not False for entry in prelim.get("findingStates", ()))
+                and candidate not in prelim.get("retainedChecks", ())):
+            recheck()
     with mutation(identity, expected_candidate_tree=expected_candidate_tree) as transaction:
         state = _require_state(transaction.state)
         _require_instance(state, slug, workflow_id)
@@ -1682,15 +1686,23 @@ def public_status(state: JsonObject, identity: RepoIdentity, *,
                   recovery: bool = False) -> JsonObject:
     """Project evidence-bound state; unsupported graph claims stay pending."""
     graph_needed = recovery or fields is None or bool(fields & {"repoContextForge", "gitnexus"})
-    candidate = candidate_tree or (active_candidate_tree(identity) if graph_needed or "activeCandidateTree" in fields else None)
+    candidate = candidate_tree or (active_candidate_tree(identity) if recovery else state.get("activeCandidateTree"))
     graph_id = state.get("repoContextForgeEvidence")
     graph_document = evidence_document(identity, graph_id) if graph_needed else None
-    ready = _allows_next(state, "repo-context-forge") and (
-        candidate is None or _graph_candidate_ready(
-            graph_document, candidate,
-            identity=identity, slug=state.get("slug"), workflow_id=state.get("workflowId"),
+    if recovery:
+        ready = _allows_next(state, "repo-context-forge") and (
+            candidate is None or _graph_candidate_ready(
+                graph_document, candidate,
+                identity=identity, slug=state.get("slug"), workflow_id=state.get("workflowId"),
+            )
         )
-    )
+    else:
+        ready = _allows_next(state, "repo-context-forge") and _own_graph(graph_document, state.get("slug"), state.get("workflowId"))
+        if ready:
+            try:
+                validate_advisor_projection((graph_document or {}).get("advisorProjection"))
+            except ValueError:
+                ready = False
     stored = state.get("repoContextForge")
     result = {
         **state,
@@ -1698,6 +1710,24 @@ def public_status(state: JsonObject, identity: RepoIdentity, *,
         "repoContextForge": stored if ready or stored != "passed" else "pending",
         "gitnexus": "passed" if ready else "pending",
     }
+    if not recovery and (fields is None or "remaining" in fields):
+        rem: JsonObject = {}
+        if steps := [name for name in STEPS if not STEPS[name][1](result)]:
+            rem["steps"] = steps
+        if findings := open_findings(identity, state):
+            rem["findings"] = findings
+        if dec := sorted(declined(state)):
+            rem["declined"] = dec
+        if state.get("tdd") != "passed" and (tdd_doc := evidence_document(identity, state.get("tddEvidence"))):
+            items = behavior_map.recorded_map(tdd_doc) or []
+            runs = tdd_doc.get("runs") or []
+            retired = behavior_map.retired_keys(state)
+            ev_list = [{**e, "caseKey": behavior_map.case_key(e["id"], runs[e["runIndex"]]), "comparison": runs[e["runIndex"]]}
+                       for e in behavior_map.evaluation_map(state, tdd_doc, True).values()
+                       if isinstance(e.get("runIndex"), int) and 0 <= e["runIndex"] < len(runs)]
+            if open_lines := behavior_map.open_obligations(items, ev_list, behavior_map.current_cases(items, runs, retired), True, tuple(state.get("measuredItems", ()))):
+                rem["open"] = open_lines
+        result["remaining"] = rem
     # Recovery feeds the router, which still needs the individual binding decisions.
     if not recovery and "rejections" in result and (fields is None or "rejections" in fields):
         result["rejections"] = behavior_map.group_rejections(rejection_rows(state))
@@ -1928,16 +1958,13 @@ def operation_receipt(state: JsonObject, identity: RepoIdentity, *, readiness: J
 
 
 @comparison_scope()
-def summary(identity: RepoIdentity, slug=None, workflow_id=None, *, stop_session: str | None = None) -> str:
+def summary(identity: RepoIdentity, slug=None, workflow_id=None) -> str:
     """The pass for a resuming lead; the compaction re-arm drops the review labels
     which include settled review labels."""
     state = read_workflow(identity)
     if state is None:
-        return "" if stop_session else "Workflow state unavailable; do not infer that any workflow step passed."
+        return "Workflow state unavailable; do not infer that any workflow step passed."
     _require_instance(state, slug, workflow_id)
-    if stop_session and (state.get("phase") == "abandoned" or state.get("phase") == "complete" and not state.get("revalidation")
-                         or STEPS["final-review"][1](state) and state.get("judgedTree") == active_candidate_tree(identity)):
-        return ""
     state = public_status(state, identity, recovery=True, fields=set(state) | {"activeCandidateTree", "bindingError"})
     gate_drift = state.get("bindingError")
     advisor, code_review, final_review = (
@@ -1950,18 +1977,6 @@ def summary(identity: RepoIdentity, slug=None, workflow_id=None, *, stop_session
     action = state.get("nextAction")
     readiness = _readiness_lines(identity, state, keys=True) if action in {"tdd", "address-review-findings"} else None
     operation = next_step(identity, state, readiness)
-    if stop_session:
-        work = {name: sorted({(issue.action, issue.message, issue.command) for issue in issues})
-                for name, issues in (readiness or {}).get("work", {}).items()}
-        progress = [state["workflowId"], action, {k: v for k, v in operation.items() if k != "evidence"}, work,
-                    state.get("activeCandidateTree") if not work or readiness["due"] else None, state.get("heldDraft"),
-                    (state.get("paused") or {}).get("reason"),
-                    [{k: r.get(k) for k in ("target", "reason", "command", "output")} for r in state.get("rejections", ()) if r.get("status") == "pending"]]
-        record = state_root() / "sessions" / hashlib.sha256(stop_session.encode()).hexdigest() / f"{identity.key}.json"
-        marker = {"repo": identity.as_dict(), "fingerprint": hashlib.sha256(_canonical(progress).encode()).hexdigest()}
-        if read_json(record) == marker:
-            return ""
-        atomic_write_json(record, marker)
     tool = operation.pop("tool", None)
     text = (
         f"Active workflow: slug={state.get('slug')} workflowId={state.get('workflowId')} "

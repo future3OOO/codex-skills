@@ -476,7 +476,7 @@ def _dispatch(args: argparse.Namespace, *, evidence_file: bool = False) -> int:
     if args.command == "begin":
         _emit_json(_receipt(ws.begin(identity, args.slug, _intent(args)), identity))
     elif args.command == "status":
-        state = _require_state(read_workflow(identity))
+        state = _require_state(read_active(identity))
         ws._require_instance(state, args.slug, args.workflow_id)
         _emit_json(ws.public_status(state, identity, fields=fields))
     elif args.command == "paths":

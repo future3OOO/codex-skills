@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Rearm compacted context and hold a lead Stop once per unchanged open pass."""
+"""Rearm compacted context with active workflow summary."""
 from __future__ import annotations
 
 import json
-import os
 import sys
 from pathlib import Path
 
@@ -24,32 +23,17 @@ def main() -> int:
     if payload.get("hook_event_name") == "PostCompact":
         reset_advisories(payload.get("session_id"))
         return 0
-    stopping = payload.get("hook_event_name") == "Stop"
-    if payload.get("hook_event_name") == "SubagentStop" or stopping and (
-        os.environ.get("ADVISOR_ACTIVE") or os.environ.get("CODEX_ADVISOR_ACTIVE")
-    ):
+    if payload.get("hook_event_name") in {"Stop", "SubagentStop"}:
         return 0
     context = DISCIPLINE
     try:
         with comparison_scope():
             identity = try_resolve_repo_identity(working_directory(payload))
-            if stopping:
-                session = payload.get("session_id")
-                if identity is None or not isinstance(session, str) or not session:
-                    return 0
-                context = summary(identity, stop_session=session)
-                if not context:
-                    return 0
-                print(json.dumps({"decision": "block", "reason": context + "\nCode is truth: wording about behavior the request keeps summarizes the original code, so the original's result stands."}))
-                return 0
             if identity is None:
                 context += "\nWorkflow state unavailable; do not infer that any workflow step passed."
             else:
                 context += f"\nTask worktree: {identity.root}\n" + summary(identity)
     except (RepoIdentityError, WorkflowError, LedgerError, OSError, ValueError) as exc:
-        if stopping:
-            print(f"Workflow Stop state unavailable: {exc}", file=sys.stderr)
-            return 0
         context += f"\nWorkflow target unresolved: {exc}; do not resume another task's pass."
     print(json.dumps({
         "hookSpecificOutput": {
