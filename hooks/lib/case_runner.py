@@ -29,6 +29,7 @@ from .command_runner import (
     MAX_CAPTURE,
     _tail,
     case_environment,
+    join_streams,
     parse_case_command,
     run as _run,
     run_entry as _run_entry,
@@ -215,7 +216,7 @@ def _reader(identity: RepoIdentity):
 
 
 @lru_cache(maxsize=128)
-def _source_input(identity: RepoIdentity, source: str, probe: str, files: tuple[str, ...]):
+def _source_input(identity: RepoIdentity, source: str, probe: str, files: tuple[str, ...], own: tuple[str, ...] = ()):
     def children(oid):
         def load():
             data, result, offset = _reader(identity)(oid, kind=b"tree"), {}, 0
@@ -234,8 +235,11 @@ def _source_input(identity: RepoIdentity, source: str, probe: str, files: tuple[
         for part in (() if name == "." else name.split("/")):
             value = children(value[1]).get(part) if value and value[0] == "040000" else None
         return value
-    entries = {path: value for path, value in _tree_entries(identity, source).items() if not is_test_path(path)}
-    frozen = _sample_input(("frozen", identity.root, probe, files), lambda: {name: value for name in files
+    source_entries = _tree_entries(identity, source)
+    own_set = set(own)
+    entries = {path: value for path, value in source_entries.items() if not is_test_path(path) or path in own_set}
+    frozen_files = tuple(name for name in files if name not in own_set) if own_set else files
+    frozen = _sample_input(("frozen", identity.root, probe, frozen_files), lambda: {name: value for name in frozen_files
                            if (value := (_tree_entries(identity, probe).get(name) if probe == source else native(probe, name))) is not None})
     entries.update(frozen)
     return json.dumps(entries, sort_keys=True).encode()
@@ -334,11 +338,11 @@ LAUNCH = ("__file__=__import__('sys').argv.pop(1);__import__('sys').argv[0]=__fi
           "exec(compile(open(__file__,'rb').read(),__file__,'exec'))")
 
 
-def _execution_key(identity: RepoIdentity, source: str, probe: str, files: list[str], command: list[str] | tuple[str, ...], timeout: float, execution: JsonObject) -> str:
+def _execution_key(identity: RepoIdentity, source: str, probe: str, files: list[str], command: list[str] | tuple[str, ...], timeout: float, execution: JsonObject, own: tuple[str, ...] = ()) -> str:
     launcher = (LAUNCH,) if _case_launch(identity, command)[1] is not None else ()
     config = json.dumps([list(command), timeout, *launcher, {key: value for key, value in execution.items()
                                                              if key not in {"search", "lookup", "assignments"}}], sort_keys=True).encode()
-    return hashlib.sha256(config + _source_input(identity, source, probe, tuple(files))).hexdigest()
+    return hashlib.sha256(config + _source_input(identity, source, probe, tuple(files), own)).hexdigest()
 
 
 def _trace_path(value: str) -> str:
@@ -579,7 +583,7 @@ def _write_entry(root: Path, name: str, mode: str, data: bytes, previous: int = 
         _advance_timestamp(path, previous)
 
 
-def _prepared_tree(identity: RepoIdentity, scope, source: str, probe: str, files: list[str], *, isolated=False):
+def _prepared_tree(identity: RepoIdentity, scope, source: str, probe: str, files: list[str], *, isolated=False, own: tuple[str, ...] = ()):
     key = (source, "growth") if isolated else source
     if key not in scope["sources"]:
         cache = scope.get("kept", {}).get(key)
@@ -623,11 +627,16 @@ def _prepared_tree(identity: RepoIdentity, scope, source: str, probe: str, files
         metadata = {str(path.relative_to(root)): ("100755" if path.stat().st_mode & 0o111 else "100644", path.read_bytes())
                     for path in (root / ".git").rglob("*") if path.is_file()}
         scope["sources"][key] = {"root": root, "base": base, "managed": entries, "metadata": metadata,
+                                 "entries": entries,
                                  "directories": [str(path.relative_to(root)) for path in (root / ".git").rglob("*") if path.is_dir()],
                                  "ignore": None, "read": _reader(identity), "resources": scope["resources"],
                                  "cache": cache, "source": source, "wait": wait, "measure": measure, "times": [], "temporary": scope["root"]}
+    state, own_set = scope["sources"][key], set(own)
     frozen = _tree_entries(identity, probe)
-    return scope["sources"][key], {path: frozen[path] for path in files}
+    overlay = {path: frozen[path] for path in files if path not in own_set and path in frozen}
+    if own_set:
+        overlay.update({path: state["entries"][path] for path in own if path in state["entries"]})
+    return state, overlay
 
 
 def _finish_kept_trees():
@@ -902,15 +911,19 @@ def _counts(encoded: bytes) -> dict:
     return value
 
 
-def _protocol(raw: bytes, growth: bool, failed: bool) -> dict:
-    """Extract the last declaration of each kind before cutting the diagnostic tail."""
+def _protocol(raw: bytes, growth: bool, failed: bool, stderr: bytes = b"") -> dict:
+    """Extract the last declaration of each kind from stdout cleanly before cutting the diagnostic tail."""
     fields = {}
     diagnostic = raw
     for field in ("result", "metrics"):
         start = ("WORKFLOW_" + field.upper() + "=").encode()
+        stream = raw
         if bounds := _declared(raw, start):
             offset, end = bounds
             encoded = raw[offset:end]
+        elif stderr and (bounds := _declared(stderr, start)):
+            stream, (offset, end) = stderr, bounds
+            encoded = stderr[offset:end]
         elif field == "metrics" and growth:
             encoded = raw
         else:
@@ -921,9 +934,10 @@ def _protocol(raw: bytes, growth: bool, failed: bool) -> dict:
             fields["protocolError"] = f"invalid WORKFLOW_{field.upper()}"
             continue
         fields[field] = value
-        if field == "result" and len(encoded) > 1200:
+        if field == "result" and stream is raw and len(encoded) > 1200:
             diagnostic = raw[max(0, offset - MAX_CAPTURE):offset] + b"(see resultRef)" + raw[max(end, len(raw) - MAX_CAPTURE):]
-    if fields or len(raw) >= MAX_CAPTURE - 3:
+    diagnostic = join_streams(diagnostic, stderr)
+    if fields or len(diagnostic) >= MAX_CAPTURE - 3:
         fields["protocol"] = 1
     if failed and len(diagnostic) > MAX_CAPTURE:
         half = (MAX_CAPTURE - 5) // 2
@@ -940,13 +954,11 @@ def _measured_once(identity: RepoIdentity, bound_command: str, scratch: str | No
     def measure():
         try:
             words, _, environment = case_environment(identity, bound_command, scratch)
-            raw, code, _ = _run(words, identity, MAX_CASE_SECONDS, env=environment, declared=b"WORKFLOW_METRICS=")
+            raw, err, code, _ = _run(words, identity, MAX_CASE_SECONDS, env=environment, declared=b"WORKFLOW_METRICS=", split=True)
         except (OSError, ValueError) as exc:
             return _tail(str(exc).encode()), None, None
-        bounds = _declared(raw, b"WORKFLOW_METRICS=")
-        with suppress(ValueError):
-            return _tail(raw), code, bounds and _counts(raw[slice(*bounds)])
-        return _tail(raw), code, {}
+        doc = _protocol(raw, False, code != 0, stderr=err)
+        return doc["output"], code, {} if "protocolError" in doc else doc.get("metrics")
     return _sample_input(("measured", identity.root, bound_command, scratch), measure)
 
 
@@ -1007,23 +1019,24 @@ def _execute_case(identity: RepoIdentity, source_tree: str, root: Path,
         launched = time.monotonic()
         session = _SessionWatch(trace, offset)
         stop = SimpleNamespace(is_set=lambda: cancel.is_set() or time.monotonic() - launched >= (SESSION_SECONDS if session.seen() else timeout))
-        raw, code, timed_out = _run([*binding, "--chdir", identity.root, "--", *observer, sys.executable, "-I", "-S", "-c", _CPU_SUPERVISOR, str(cpu_path), str(memory), *launch],
-                                    snapshot, max(timeout, SESSION_SECONDS), env=runner_env, cancel=stop)
+        raw, err, code, timed_out = _run([*binding, "--chdir", identity.root, "--", *observer, sys.executable, "-I", "-S", "-c", _CPU_SUPERVISOR, str(cpu_path), str(memory), *launch],
+                                         snapshot, max(timeout, SESSION_SECONDS), env=runner_env, cancel=stop, split=True)
         cpu = json.loads(cpu_path.read_bytes()) if cpu_path.exists() else [None, None, 0]
         inputs = _observed_inputs(identity, root, Path(temporary), trace, offset, actual, env, binding, timeout, runtimes, named, lower=overlay["lower"] if overlay else None, work_root=cpu[0])
         inputs["work"]["cpuSeconds"] = cpu[1]
         timing = {"totalSeconds": time.perf_counter() - started, "executionSeconds": time.perf_counter() - process_started}
         outcome = "incomplete" if timed_out or cpu[2] else "passed" if code == 0 else "failed"
         memory_error = {"error": f"memory: case held {cpu[2] >> 20} MB over its {memory >> 20} MB share"} if cpu[2] else {}
-        fields = _protocol(raw, "WORKFLOW_GROWTH" in env, outcome != "passed")
-        if outcome != "passed" and raw:
+        fields = _protocol(raw, "WORKFLOW_GROWTH" in env, outcome != "passed", stderr=err)
+        full_output = join_streams(raw, err)
+        if outcome != "passed" and full_output:
             cache_root = (_EXECUTION.get() or {}).get("cache_root")
             if cache_root is not None:
-                kept = secure_dir(cache_root / "output") / f"{hashlib.sha256(raw).hexdigest()[:16]}.txt"
+                kept = secure_dir(cache_root / "output") / f"{hashlib.sha256(full_output).hexdigest()[:16]}.txt"
                 if not kept.exists():
-                    kept.write_bytes(raw)
+                    kept.write_bytes(full_output)
                 fields["outputFile"] = str(kept)
-        return _run_entry(raw, code, timed_out, sourceTree=source_tree, outcome=outcome,
+        return _run_entry(full_output, code, timed_out, sourceTree=source_tree, outcome=outcome,
                           **fields, loadedRoot=identity.root, executedCommand=actual, timing=timing, **inputs, **memory_error,
                           **({"modelSession": True} if session.found else {}))
 
@@ -1254,7 +1267,8 @@ def refresh_proof(identity: RepoIdentity, items: list[JsonObject], workflow_id: 
                 command = _run_words(identity, proof)
                 arms, archived = proof["arms"], _bound(identity, proof, workflow_id)
                 checked = [_input_identity(identity, execution, arm, recorded=True, archived=archived) for arm in arms]
-                contexts = [_execution_key(identity, source, proof.get("probeTree", proof["candidateTree"]), _comparison_files(identity, proof), arm_command, proof["timeout"], execution)
+                contexts = [_execution_key(identity, source, proof.get("probeTree", proof["candidateTree"]), _comparison_files(identity, proof), arm_command, proof["timeout"], execution,
+                                           tuple(proof.get("armFiles") or ()))
                             for source, arm_command in _arm_commands(command, execution, proof["originalTree"], target)]
                 freshness[key] = {"fresh": all(map(_captured, arms)) and len(arms) == len(contexts)
                                   and all(inputs and arm.get("contextKey") == context and arm.get("inputs") == inputs
@@ -1319,7 +1333,7 @@ def _compare_many(identity: RepoIdentity, original: str, candidate: str, probes:
                     "probeFiles": probe["probeFiles"],
                     "candidateTree": after, "probeTree": tree, "originalTree": before,
                     "captureKey": probe.get("captureKey", probe.get("candidateKey", arms[-1]["key"])),
-                    **{k: probe[k] for k in ("measuring",) if k in probe}}
+                    **{k: probe[k] for k in ("measuring", "armFiles") if k in probe}}
         retained = next((run for run in reversed(runs) if run["candidateTree"] == after
                          and run["arms"] == arms
                          and all(run.get(key) == value for key, value in metadata.items())), None)
@@ -1358,10 +1372,10 @@ def _compare_many(identity: RepoIdentity, original: str, candidate: str, probes:
         return run
     pending, alone = {}, {}
     def schedule(source, probe, prepared, command):
-        files, timeout = _comparison_files(identity, probe), probe["timeout"]
+        files, own, timeout = _comparison_files(identity, probe), tuple(probe.get("armFiles") or ()), probe["timeout"]
         _, execution, environment = prepared
         tree = probe.get("probeTree", probe["candidateTree"])
-        context = _execution_key(identity, source, tree, files, command, timeout, execution)
+        context = _execution_key(identity, source, tree, files, command, timeout, execution, own)
         archived = probe["bound"]
         found = next((arm for arm in reversed(list(cache.get(context, {}).values()))
                       if _captured(arm) and (arm["outcome"] == "passed" or source in probe.get("failing", (source,)))
@@ -1371,7 +1385,7 @@ def _compare_many(identity: RepoIdentity, original: str, candidate: str, probes:
             pending_key = context + "".join(sorted(f"{path}={digest}" for path, digest in archived.items()
                                                    if digest != _sample_input(("read", path), partial(_read_digest, path))))
             if pending_key not in pending:
-                state, frozen = _prepared_tree(identity, scope, source, tree, files, isolated="WORKFLOW_GROWTH" in execution["assignments"])
+                state, frozen = _prepared_tree(identity, scope, source, tree, files, isolated="WORKFLOW_GROWTH" in execution["assignments"], own=own)
                 if scope["pool"] is None:
                     cpus = sorted(os.sched_getaffinity(0))
                     starts = iter(range(os.getpid(), os.getpid() + 8))
@@ -1394,8 +1408,9 @@ def _compare_many(identity: RepoIdentity, original: str, candidate: str, probes:
         prepared = _comparison_input(identity, probe)
         command, execution, _ = prepared
         tree = probe.get("probeTree", probe["candidateTree"])
+        own = tuple(probe.get("armFiles") or ())
         for source, arm_command in _arm_commands(command, execution, original, candidate):
-            contexts[_execution_key(identity, source, tree, _comparison_files(identity, probe), arm_command, probe["timeout"], execution)] = execution
+            contexts[_execution_key(identity, source, tree, _comparison_files(identity, probe), arm_command, probe["timeout"], execution, own)] = execution
         plans.append((probe, tree, prepared))
     def keys_for_arm(arm):
         context = arm["contextKey"]

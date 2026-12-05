@@ -497,7 +497,10 @@ def _settle_executed(state: JsonObject, execution: JsonObject, evidence_id: str)
     for entry, _ in outcomes:  # a finding settles only when every binding case it holds does
         if entry is not None:
             was_pending = entry.get("status") == "pending"
-            new_status = "resolved" if not entry.get("proof") and all(done for other, done in outcomes if other is entry) else "pending"
+            passed = all(done for other, done in outcomes if other is entry)
+            if passed:
+                entry.pop("bindings", None)
+            new_status = "resolved" if not entry.get("proof") and passed else "pending"
             entry.update(status=new_status, dispositionEvidenceId=evidence_id)
             if new_status == "resolved" and was_pending:
                 entry["settledTree"] = execution["measuredTree"]
@@ -507,21 +510,16 @@ def _settle_executed(state: JsonObject, execution: JsonObject, evidence_id: str)
 
 def _settle_accepted(
     state: JsonObject, stage: str, source: str, findings: list[JsonObject], evidence_id: str,
-    every: bool = False, *, verdict: str | None = None,
+    *, verdict: str | None = None,
 ) -> None:
-    """Settle open author findings accepted by their author's verdict.
-
-    When `code-review` returns `verdict == "complete"`, any open author finding that is not re-bound in this verdict
-    and has no remaining live executable bindings closes cleanly (clearing `proof` and `decision`). Other verdicts
-    settle decision-only findings (clearing `decision` alone while `proof` still holds). The finding and its evidence
-    stay in the ledger.
-    """
+    """Settle open author findings accepted by their author's approval verdict (`complete` or `commit-ready`)."""
     settled = {finding["id"] for finding in findings if not finding["material"]}
     still_binding = {finding["id"] for finding in findings if finding["material"]}
+    approving = (stage, verdict) in {("code-review", "complete"), ("final", "commit-ready")}
     for entry in state.get("findingStates", ()):
         if (entry["stage"] == stage and entry["producer"] == source and _finding_unresolved(entry)
-                and entry["findingId"] not in still_binding and (every or entry["findingId"] in settled)):
-            if stage == "code-review" and verdict == "complete" and not entry.get("bindings"):
+                and entry["findingId"] not in still_binding and (approving or entry["findingId"] in settled)):
+            if approving and not entry.get("bindings"):
                 entry.pop("decision", None)
                 entry.pop("proof", None)
                 entry.update(status="resolved", dispositionEvidenceId=evidence_id)
@@ -577,8 +575,7 @@ def commit_findings(
         _settle_executed(state, execution, write.evidence_id)
         if summary_doc["stage"] == "code-review" and "verdict" in summary_doc:  # the verdict that records the review settles what its reviewer accepts
             _settle_accepted(
-                state, "code-review", "code-review", intake, write.evidence_id,
-                every=summary_doc["verdict"] == "complete", verdict=str(summary_doc["verdict"]),
+                state, "code-review", "code-review", intake, write.evidence_id, verdict=str(summary_doc["verdict"]),
             )
         current = _review_current(state, summary_doc if "verdict" in summary_doc else transaction.evidence(
             state.get("codeReviewEvidence"), restore_runs=False) if summary_doc["stage"] == "code-review" else None, execution["measuredTree"])
@@ -1184,7 +1181,7 @@ def record_advisor_result(
                     transaction, state, intake_write.evidence_id, intake, intakes,
                 )
                 _settle_executed(state, execution, intake_reference)
-                _settle_accepted(state, stage, source, intake["findings"], intake_reference, verdict == "commit-ready")
+                _settle_accepted(state, stage, source, intake["findings"], intake_reference, verdict=verdict)
                 state["finalStarted"] = True
                 reviewed = manifest_write(state["workflowId"], "final-review-tree", current_manifest())
                 state["reviewManifestId"] = reviewed.manifest_id

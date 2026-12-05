@@ -211,13 +211,12 @@ _PREFLIGHT = (
     "Verify deletion-scope and reuse claims against original deciding source. "
     "Bind preservation items to exact original results—even apparent defects (report as findings, never alter); approved drafts never authorize changing kept behavior. "
     "Use scratch probes only for deciding assumptions; never write competing production code.\n"
-    "Target the lowest demonstrated whole-system cost delivering the requested behavior and constraints. "
-    "Let the actual operation and caller usage determine the frozen workload, cost units and tradeoffs (including one-shot work; if the base has no such operation, compare credible designs delivering it). "
-    "Bind each demonstrated material improvement (remaining < original when lowering existing work) and any justified resource limit on one shared single-tree command per cost family: "
+    "Own the cheapest credible design, target and runnable case from the task, code and caller usage. "
+    "Bind the real cost of the required operation on the caller's workload in the unit the caller pays; use the same case to verify that the design eliminates the material work it identified and that the saving holds after accounting for setup and resource costs: "
     "print WORKFLOW_RESULT=<deterministic JSON> and WORKFLOW_METRICS=<flat JSON counts keyed by UPPERCASE item id>; set dependsOn ([] for independent limits, [\"BM_KEEP\"] for dependent costs) and optional assert (command judging WORKFLOW_OBSERVATION JSON). "
-    "Verify caller benefit; when using a proxy, validate that proxy gains track end-to-end improvement above noise. "
-    "Let the lead implement against that target first; appeal only when a measurement exposes a conflict. Unmapped keys are diagnostics only. "
-    "Apply all edits directly in draft (changed authoritativeContract, changed items by id with changed fields only or null to drop optional fields, new items, removed ids), state cost model and deciding evidence in findings, and return verdict=approved in checkpoint JSON only."
+    "The original supplies a baseline; required behavior and chosen design set the target (a competing implementation is optional; a proxy alone never establishes caller benefit). "
+    "Let the lead implement against the published design and case first; appeal only when a measurement exposes a conflict. Unmapped keys are diagnostics only. "
+    "Apply all edits directly in draft (changed authoritativeContract, changed items by id with changed fields only or null to drop optional fields, new items, removed ids), state design, cost model and deciding evidence in findings, and return verdict=approved in checkpoint JSON only."
 )
 _PREFLIGHT_DECLINE = (
     "Checkpoint Interface: preflight-advice, the lead's declines\n"

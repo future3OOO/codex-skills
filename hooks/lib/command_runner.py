@@ -165,24 +165,30 @@ def interruptible():
         signal.signal(signal.SIGTERM, previous)
 
 
+def join_streams(out: bytes, err: bytes) -> bytes:
+    return out + (b"\n" if out and not out.endswith(b"\n") else b"") + err if err else out
+
+
 def run(
     command: list[str], identity: RepoIdentity, timeout: float,
     env: dict[str, str] | None = None,
     cancel: threading.Event | None = None, declared: bytes | None = None,
-) -> tuple[bytes, int, bool]:
+    split: bool = False,
+):
     """Run one command; a command is complete when its owned process group is.
 
-    Output goes to a regular file, so the timeout cannot be extended by a
+    Stdout and stderr go to separate regular files so streams never interleave
+    mid-line and the timeout cannot be extended by a
     descendant that escaped the group while holding the inherited stdout. With
     `declared`, read a diagnostic tail. A nonempty prefix also needs its last declared line on success.
     """
     deadline = time.monotonic() + timeout
-    with interruptible(), tempfile.TemporaryFile() as output:
+    with interruptible(), tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors:
         process = subprocess.Popen(
             command,
             cwd=str(identity.root),
             stdout=output,
-            stderr=subprocess.STDOUT,
+            stderr=errors,
             start_new_session=os.name == "posix",
             env=env,
         )
@@ -200,7 +206,12 @@ def run(
             output.seek(0)
             # End the declaration even at EOF. A truncated first diagnostic line is not a declaration.
             raw = b"".join(deque((line for line in output if line.startswith(declared)), 1)) + b"\n " + raw
-    return raw, code, timed_out
+        err_start = max(0, errors.seek(0, os.SEEK_END) - MAX_CAPTURE - 3) if declared is not None else 0
+        errors.seek(err_start)
+        err = errors.read()
+    if split:
+        return raw, err, code, timed_out
+    return join_streams(raw, err), code, timed_out
 
 
 def _group_exits_by(process: subprocess.Popen[bytes], deadline: float, cancel: threading.Event | None = None) -> bool:

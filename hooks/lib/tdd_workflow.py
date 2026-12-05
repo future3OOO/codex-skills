@@ -171,10 +171,10 @@ def _run_probe(identity: RepoIdentity, probe: object, candidate: str, original: 
         return {"kind": "probe", "error": f"probe: {exc}"}
 
 
-def _maintained_tests(identity: RepoIdentity, batches: list[JsonObject], before: str, after: str, cached: list[JsonObject], validation: JsonObject) -> tuple[list[tuple[JsonObject, JsonObject]], str | None]:
-    changed = set(_changed_entries(identity, before, after))
-    if not any(is_test_path(path) for path in changed):
+def _maintained_tests(identity: RepoIdentity, batches: list[JsonObject], before: str, after: str, cached: list[JsonObject], changed_tests: list[str]) -> tuple[list[tuple[JsonObject, JsonObject]], str | None]:
+    if not changed_tests:
         return [], None
+    changed = set(changed_tests)
     def live(run: JsonObject, tree: str, present: set[str]) -> JsonObject | None:
         selected = _command_files(identity, run) or (set(run["probeFiles"]) & changed)
         if not selected & present:
@@ -182,11 +182,11 @@ def _maintained_tests(identity: RepoIdentity, batches: list[JsonObject], before:
         return {**run, "probeTree": tree, "probeFiles": [path for path in run["probeFiles"] if path in present]}
     refusal = lambda run, delivery: "required surviving named case fails: " + run["command"] + "\n" + str(delivery.get("output") or "")[-800:]
     present = set(_tree_entries(identity, after))
-    probes = [(run, probe) for run in [*batches, validation] if (probe := live(run, after, present))]
+    probes = [(run, probe) for run in batches if (probe := live(run, after, present))]
     failed = []
     for (run, _), compared in zip(probes, _compare_many(identity, after, after, [probe for _, probe in probes], cached) if probes else ()):
         delivery = compared["arms"][-1]
-        if delivery["outcome"] == "failed" and not delivery["timedOut"] and run is not validation:
+        if delivery["outcome"] == "failed" and not delivery["timedOut"]:
             failed.append((run, delivery))
         elif delivery["outcome"] != "passed":
             if failed:
@@ -219,10 +219,12 @@ def _run_change(identity: RepoIdentity, maintained: list[JsonObject], change: ob
         before, after = candidate, changed
     except RuntimeError:
         return {"kind": "change", "error": "change does not apply to the candidate"}
-    maintenance = any(is_test_path(path) for path in _changed_entries(identity, before, after))
+    changed_tests = sorted(path for path in _changed_entries(identity, before, after) if is_test_path(path))
+    maintenance = bool(changed_tests)
     if not maintenance and tested["candidate"] not in {"failed", "passed"}:
         return {"kind": "change", "error": "a cause's test did not finish on the candidate"}
-    cost = _compare(identity, candidate, after, tested["comparison"], cached)
+    repair_probe = {**tested["comparison"], "armFiles": changed_tests} if changed_tests else tested["comparison"]
+    cost = _compare(identity, candidate, after, repair_probe, cached)
     counts = {}
     if tested["candidate"] == "passed" and cost["valid"]:
         if not (counts := cost.get("counts")):
@@ -231,7 +233,9 @@ def _run_change(identity: RepoIdentity, maintained: list[JsonObject], change: ob
             return {"kind": "change", "error": f"the repair lowers a count and raises none: {counts}", "comparison": cost}
     elif (not cost["valid"] or not cost.get("sensitive")) and not maintenance:
         return {"kind": "change", "error": "a cause's test does not pass with the repair", "comparison": cost}
-    broken, error = _maintained_tests(identity, batches, before, after, cached, tested["comparison"])
+    elif maintenance and cost["arms"][-1]["outcome"] != "passed":
+        return {"kind": "change", "error": "a cause's test does not pass with the repair", "comparison": cost}
+    broken, error = _maintained_tests(identity, batches, before, after, cached, changed_tests)
     if error:
         return {"kind": "change", "error": error}
     if broken:
@@ -405,11 +409,6 @@ def execute_verdict(identity: RepoIdentity, state: JsonObject, verdict: JsonObje
     items, current = current_map(identity, state) if named or retiring_any else (None, None)
     current = current or {}
     proved = behavior_map.item_keys(items or [], current.get("runs", []), named) if named else {}
-    open_own = {
-        entry["findingId"]
-        for entry in state.get("findingStates", ())
-        if _finding_unresolved(entry) and entry.get("stage") == stage and entry.get("producer") == producer
-    }
     repair = verdict.get("repair")
     if repair is not None:
         if (path := Path(repair).resolve()).is_file() and not path.is_relative_to(identity.root):
@@ -465,8 +464,8 @@ def execute_verdict(identity: RepoIdentity, state: JsonObject, verdict: JsonObje
     for item in resolved_findings:
         if item.get("rejected"):
             lines.append({**item, "execution": {"kind": "claim"}, "material": False})
-        elif decision_verdict == "complete" and item["id"] in open_own and item["id"] not in binding_causes and not item.get("decision"):
-            lines.append({**{k: v for k, v in item.items() if k != "items"}, "execution": {"kind": "claim"}, "material": False})
+        elif decision_verdict in {"complete", "commit-ready"} and item["id"] not in binding_causes and not item.get("decision"):
+            lines.append({**item, "execution": {"kind": "claim"}, "material": False})
         elif item.get("quote") and " ".join(item["quote"].split()) not in request:
             report(item, "its quote is not in the request")
         elif missing := [name for name in item.get("items", ()) if name not in proved]:
