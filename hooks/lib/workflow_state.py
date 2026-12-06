@@ -1078,19 +1078,14 @@ def record_advisor_result(
                 if intake is None or preflight_draft is None:
                     raise WorkflowError("draft advice requires its reviewed preflight artifact")
                 intake["preflightDraft"] = preflight_draft
-                if submitted_draft not in (None, preflight_draft):
-                    sent = {entry["id"]: entry for entry in submitted_draft["behaviorMap"]}
-                    changed = {entry["id"]: {key: entry.get(key) for key in sorted(entry.keys() | sent.get(entry["id"], {}).keys())
-                                             if key != "id" and entry.get(key) != sent.get(entry["id"], {}).get(key)}
-                               for entry in preflight_draft["behaviorMap"]}
-                    edits: JsonObject = {"items": {name: fields for name, fields in changed.items() if fields}}
-                    if preflight_draft["authoritativeContract"] != submitted_draft["authoritativeContract"]:
-                        edits["authoritativeContract"] = preflight_draft["authoritativeContract"]
-                    if gone := [name for name in sent if name not in changed]:
+                if submitted_draft not in (None, preflight_draft):  # bound items run as the receipt's cases and open names each unbound one
+                    kept = {entry["id"] for entry in preflight_draft["behaviorMap"]}
+                    edits: JsonObject = {"authoritativeContract": preflight_draft["authoritativeContract"]} if (
+                        preflight_draft["authoritativeContract"] != submitted_draft["authoritativeContract"]) else {}
+                    if gone := [entry["id"] for entry in submitted_draft["behaviorMap"] if entry["id"] not in kept]:
                         edits["removed"] = gone
-                    intake["draftEdits"] = edits
-                    if added := [name for name in changed if name not in sent]:
-                        intake["added"] = added
+                    if edits:
+                        intake["draftEdits"] = edits
                 findings_state = "none"
             if intake is not None:
                 intake_write = evidence_write(
@@ -1651,7 +1646,7 @@ def _derived_readiness(identity: RepoIdentity, state: JsonObject, items: list[Js
     return items, (evaluation, observations), _review_current(state, review, candidate)
 
 def next_operation(identity: RepoIdentity, state: JsonObject, readiness: JsonObject | None = None, *,
-                   preflight_file: str | None = None, explicit_tdd: bool = False) -> JsonObject:
+                   preflight_file: str | None = None, explicit_tdd: bool = False, open_listed: bool = False) -> JsonObject:
     """Bind the selected operation once: `workflow.py next` and a stale context refresh run its command."""
     scripts = Path(__file__).resolve().parents[2] / "skills"
     cli = WORKFLOW
@@ -1710,17 +1705,20 @@ def next_operation(identity: RepoIdentity, state: JsonObject, readiness: JsonObj
         stale = bool(run) or (not work and state.get("tdd") == "passed" and retained_stale(identity, state))
         settles = not work and any(row.get("proof") for row in pending)  # bare tdd settles a finding whose named items have no open work
         operation = {"command": shlex.join(command) if stale or settles or not (work or pending) else None}
-        instructions, advice = [], {}
+        grouped, advice = {}, {}  # each instruction once, naming every item it holds
         decisions = rejections(state, "item") if work and not run else {}
         for name, issues in (() if run else work.items()):
-            for issue in issues:
-                label = "" if issue.action in {"ceiling", "metric"} else f"{name}: "
-                command = display_case_command(identity, issue.command, scratch_path(identity, state)) if issue.command else ""
-                instructions.append(label + issue.message + (": " + command if command else ""))
+            for issue in () if open_listed else issues:  # a receipt listing open says each there once
+                names = grouped.setdefault((issue.message, issue.command), [])
+                if issue.action not in {"ceiling", "metric"} and name not in names:
+                    names.append(name)
             record = decisions.get(name, {})
             if record.get("status") == "kept" and any(issue.action == "ceiling" for issue in issues):
                 if ref := record.get("advice"):
                     advice.setdefault(ref, []).append(name)
+        scratch = scratch_path(identity, state) if grouped else None
+        instructions = [(", ".join(names) + ": " if names else "") + message + (": " + display_case_command(identity, command, scratch) if command else "")
+                        for (message, command), names in grouped.items()]
         for ref, targets in advice.items():
             document = evidence_document(identity, ref, restore_runs=False) or {}
             reason = " ".join(f["claim"] for f in document.get("findings", ()) if f.get("claim"))
@@ -1809,10 +1807,11 @@ def operation_receipt(state: JsonObject, identity: RepoIdentity, *, readiness: J
     """Return the committed operation's result and its current continuation."""
     if CHECK_ONLY.get():
         return details
-    if obligations and (details.get("kind") == "tdd" or state.get("nextAction") in {"tdd", "address-review-findings"}):
+    if listed := obligations and (details.get("kind") == "tdd" or state.get("nextAction") in {"tdd", "address-review-findings"}):
         readiness = readiness if readiness is not None else _readiness_lines(identity, state)
         details["open"] = readiness["open"]  # whether review is current is the state's
-    return {"nextAction": state.get("nextAction"), "next": next_step(identity, state, readiness, selected=selected), "phase": state.get("phase"), **details}  # no identifier: the lead sends none back
+    return {"nextAction": state.get("nextAction"), "next": next_step(identity, state, readiness, selected=selected, open_listed=listed),
+            "phase": state.get("phase"), **details}  # no identifier: the lead sends none back
 
 
 @comparison_scope()

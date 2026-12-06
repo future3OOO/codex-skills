@@ -11,9 +11,9 @@ execution procedure without redefining them.
 Judge code the change edits or its requested operation runs through. Cite the
 diff, contract and concrete proof. The Hard Production Invariants govern proof, risk and root-cause rules.
 
-On every task, before any design or cost target, profile the whole original operation once with the runtime's profiler (`cProfile`, Node `--cpu-prof`, Go `pprof`, `perf`) on a frozen realistic caller workload: setup once, then calls at real reuse frequency, at least 50 ms. Read the busiest internal functions across the whole call path, not only edited lines; give each term its Amdahl share w_T (speedup at most 1/(1-w_T)) and derive the analytical floor: minimum rows, bytes, calls and allocations the result needs.
+On every task, before any design or cost target, profile the whole original operation once, in one fast script, with the runtime's profiler (`cProfile`, Node `--cpu-prof`, Go `pprof`, `perf`) on a frozen realistic caller workload: setup once, then calls at real reuse frequency, at least 50 ms. Read the busiest internal functions across the whole call path; give each term its Amdahl share w_T (speedup at most 1/(1-w_T)) and derive the analytical floor: minimum rows, bytes, calls and allocations the result needs.
 
-Remove the highest-w_T avoidable work class first: 10x structurally by default (tuning work that should not exist is a defect); when the user asks for performance, 100x, taking every surviving tier (algorithm, data layout, allocations, write-time precomputation, zero-copy) to the physical floor, bottleneck after bottleneck, correctness, preservation and footprint ceilings intact. A low-w_T or edited-branch fix never excuses the dominant cost; keeping it needs a measurement showing removal costs more (patch size, a broader rewrite, avoiding a cache or schema change is not evidence). Bind hot-loop work on that workload (calls, rows visited, allocations), never static or wrapper counts, as measured counts with a numeric remaining (0 for avoidable scans, rebuilds and repeated work), emitting storage footprint from the same command. The original is a baseline, not the target.
+Remove the highest-w_T avoidable work class first: 10x structurally by default (tuning work that should not exist is a defect); when the user asks for performance, 100x, taking every surviving tier (algorithm, data layout, allocations, write-time precomputation, zero-copy) to the physical floor, bottleneck after bottleneck, correctness, preservation and footprint ceilings intact. A low-w_T or edited-branch fix never excuses the dominant cost; keeping it needs a measurement showing removal costs more (patch size, a broader rewrite, avoiding a cache or schema change is not evidence). Bind hot-loop work on that workload (calls, rows visited, allocations), never static or wrapper counts, as measured counts with a numeric remaining (0 for avoidable scans, rebuilds and repeated work), emitting storage footprint from the same command, its ceiling at most the original's (aim smaller; growth needs an evidenced appeal after simplifying). The original is a baseline, not the target.
 
 Each fix shifts the shares: the next bottleneck dominates while old counters stay green, so reviews read each measured case's `work.cpuSeconds` and `proxyDivergence` against the floor and final review re-profiles the candidate's whole operation; a surviving or newly dominant avoidable class is an open failure, ceiling met or not. Reuse existing owners, never repeat work that depends only on stored data, and keep measurement scripts frozen, read-only and invariant across trees, diagnostics under keys naming no item.
 
@@ -43,7 +43,6 @@ Rank outcomes: correct required behavior, then the caller's operational cost (wo
 
 - Does every claimed proof satisfy the canonical mock ban?
 - Did the change suppress, swallow, disable, or bypass a real failure?
-- Are failures corrected at their source rather than muted?
 
 ### 5. Cleanup discipline
 
@@ -68,8 +67,8 @@ Rank outcomes: correct required behavior, then the caller's operational cost (wo
 
 ## Language checks
 
-For Python, retain useful public-boundary types, validate external input at the
-boundary, and report broad exception swallowing or unjustified type ignores.
+For Python, retain useful public-boundary types and report broad exception
+swallowing or unjustified type ignores.
 
 For TypeScript/JavaScript, narrow untrusted values, reject unsafe `any`, broad
 casts and suppressions, and make exhaustive state handling fail closed.

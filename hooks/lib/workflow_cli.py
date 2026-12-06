@@ -532,7 +532,7 @@ def main(argv: list[str] | None = None, *, replace: bool = True, evidence_file: 
                         and ws.retained_stale(identity, state)):
                     state = check_retained(identity, state["slug"], state["workflowId"])
                     readiness = ws._readiness_lines(identity, state, keys=True) if state.get("nextAction") in {"tdd", "address-review-findings"} else None
-                operation = ws.next_operation(identity, state, readiness, explicit_tdd=explicit)
+                operation = ws.next_operation(identity, state, readiness, explicit_tdd=explicit, open_listed=True)  # a receipt it emits lists open
                 bound = operation.get("command")
                 if not bound:  # the step is a judgment or a delegation: say what it needs
                     _emit_json(_receipt(state, identity, readiness=readiness, selected=operation))

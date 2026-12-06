@@ -420,14 +420,11 @@ def _digest(identity, stage: str, receipt: dict, scratch_dir: str, suppress_tail
         tail = f"{unfinished}nextAction={receipt['nextAction']} next: {nxt.get('tool')}{args_text}\n" + (f"input: {needed}\n" if needed else "")
         if stage == "preflight" and os.path.isdir(scratch_dir) and (left := sorted(os.scandir(scratch_dir), key=lambda e: e.name)):
             tail += f"This consult left in {scratch_dir}: " + ", ".join(e.name + ("/" if e.is_dir(follow_symlinks=False) else "") for e in left) + "\n"
-    room = max(0, (1900 - len((head_text + tail).encode())) // max(1, len(shown)) - 1)
-    run_str = lambda item: " ".join(f"{k}={v}" for k, v in (item.get("execution") or {"kind": "none"}).items())
-    def fmt(item: dict) -> str:
-        prefix = f"{item['id']} material={str(item['material']).lower()} execution=[{run_str(item)}]: "
-        claim = str(item["claim"])
-        if not item["material"]:
-            claim = claim.encode("utf-8", "replace")[:max(0, room - len(prefix.encode("utf-8", "replace")))].decode("utf-8", "ignore")
-        return prefix + claim + "\n"
+    def fmt(item: dict) -> str:  # whole: the advisor's proseWords bounds its findings; only a non-default flag is named
+        execution = item.get("execution") or {"kind": "none"}
+        flags = (" material=true" if item["material"] else "") + ("" if execution == {"kind": "none"} else
+                                                                 " execution=[" + " ".join(f"{k}={v}" for k, v in execution.items()) + "]")
+        return f"{item['id']}{flags}: {item['claim']}\n"
     return head_text + "".join(map(fmt, shown)) + tail
 
 

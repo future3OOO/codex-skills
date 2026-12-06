@@ -1194,12 +1194,13 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
         if divergence := behavior_map.proxy_divergence(run, owner_id) if entry is not None else None:
             divergent.append(divergence)
         errors, failure = _unexpected(entry, run, baseline, behavior_map.shared_changes(entry, run, cases) if entry is not None else ())
-        if run.get("differs") and (refs := run.get("resultRefs")):
+        if run.get("differs") and (refs := run.get("resultRefs")) and (entry is None or behavior_map.matches_result(entry)):
             row["resultRefs"] = refs
         if errors:
             row["unexpected"] = errors
             if (first := merged.setdefault((source, json.dumps([row["exits"], errors])), row)) is not row:
-                first.setdefault("items", [first["caseKey"].rpartition(":")[0]]).append(owner_id)
+                if owner_id != first["caseKey"].rpartition(":")[0] and owner_id not in (names := first.setdefault("items", [first["caseKey"].rpartition(":")[0]])):
+                    names.append(owner_id)
                 listed.add(pair_key)
                 continue
             if failure and diagnostic:
@@ -1213,6 +1214,13 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
         elif run.get("bindingError") or pair_key in called or divergence:
             rows.append((row, run))
             listed.add(pair_key)
+    if readiness is not None and not selected_only:  # the receipt's open states each item's failure: a row keeps what it does not say
+        stated = {(name, issue.message) for name, issues in readiness["work"].items() for issue in issues}
+        for row, _ in rows:
+            names = row.get("items") or [row["caseKey"].rpartition(":")[0]]
+            if kept := [error for error in row.pop("unexpected", ())
+                        if not (any((name, error) in stated for name in names) and all(name in readiness["work"] for name in names))]:
+                row["unexpected"] = kept
     receipt = operation_receipt(state, identity, kind="tdd", readiness=readiness, obligations=not selected_only,
                                 otherCases=len(recorded_runs.keys() - listed),
                                 **({"proxyDivergence": list(dict.fromkeys(divergent))} if divergent else {}),
@@ -1225,7 +1233,8 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
     else:
         grouped = {}
         for row in refused:
-            grouped.setdefault((row["case"], row["refused"]), []).append(row["item"] or "-")
+            if (name := row["item"] or "-") not in (names := grouped.setdefault((row["case"], row["refused"]), [])):
+                names.append(name)
         refusal_rows = [({"refused": case and reason.partition(case)[0].rstrip(" :-") or reason, **({"items": names} if names[1:] else {})}, case)
                         for (case, reason), names in grouped.items()]
         receipt["cases"], paths = _stateless_rows(identity, scratch, [*rows, *refusal_rows])
@@ -1247,8 +1256,8 @@ def approved_items(identity: RepoIdentity, state: JsonObject) -> dict[str, JsonO
 def qualify_cases(identity: RepoIdentity, state: JsonObject, items: list[JsonObject], *, scratch: str | None = None) -> tuple[list[str], list[JsonObject]]:
     """Qualify preflight cases on frozen `passStartOid^{tree}` through TDD's own runner, returning `(errors, runs)`.
     The approved map is the one TDD judges: a count a case reports for an item is that item's measured target with a
-    numeric remaining; a declared case that cannot prove its item, or a preservation result that also carries a
-    requested change, is refused, never dropped."""
+    numeric remaining; a declared case that cannot prove its item, or a whole-result item (behavior_map.matches_result) whose
+    case also carries a requested output change, is refused, never dropped."""
     _execution_cache(identity, state)
     original = _git(identity, "rev-parse", f"{state['passStartOid']}^{{tree}}").decode().strip()
     inventory, runs, compared_by_key, errors = _probe_files([], identity, []), [], {}, []
@@ -1323,12 +1332,12 @@ def qualify_cases(identity: RepoIdentity, state: JsonObject, items: list[JsonObj
     for entry in active:
         for cmd in entry.get("cases") or ([counted[entry["id"]]] if entry.get("id") in counted else ()):
             owners.setdefault(cmd, []).append(entry)
-    for cmd, group in owners.items():  # a preservation item matches its case's whole result: a requested change there reads as its regression
-        changes = [e["id"] for e in group if e.get("kind") == "contract"]  # a requested output change; a cost item only lowers counts
+    for cmd, group in owners.items():  # a whole-result item reads a requested output change on its case as its own regression
+        changes = [e["id"] for e in group if behavior_map._changes_result(e)]
         if changes and cmd in passed and passed[cmd]["arms"][0].get("resultRef"):
             errors.extend(f"{e['id']}: its case {cmd} also proves {', '.join(changes)} and prints WORKFLOW_RESULT, which {e['id']} must match whole: "
                           f"keep the requested change out of that result, or judge {e['id']} by its own count (measured, remaining, dependsOn)"
-                          for e in group if e.get("kind") == "preservation" and not e.get("assert") and not (e.get("measured") is True and "dependsOn" in e))
+                          for e in group if behavior_map.matches_result(e))
     if not errors and any(e.get("assert") for e in items):
         stamp_assertions(identity, items, scratch)
         staged = (_EXECUTION.get() or {}).get("resultEvidence", {})
