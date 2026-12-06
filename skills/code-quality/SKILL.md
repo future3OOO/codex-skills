@@ -11,17 +11,19 @@ execution procedure without redefining them.
 Judge code the change edits or its requested operation runs through. Cite the
 diff, contract and concrete proof. The Hard Production Invariants govern proof, risk and root-cause rules.
 
-For every first design, functional ones included, start from the physical floor of what the caller needs (work, latency, allocations, footprint) and remove whole classes of avoidable work, 10x structurally, before tuning any; tuning work that should not exist is a defect. In a governed pass the preflight advisor owns the design, target and runnable case, binding the caller's real cost in the unit it pays as measured counts with a numeric remaining. The original is a baseline, not the target; a proxy improvement alone never establishes caller benefit.
+On every task, before any design or cost target, profile the whole original operation once with the runtime's profiler (`cProfile`, Node `--cpu-prof`, Go `pprof`, `perf`) on a frozen realistic caller workload: setup once, then calls at real reuse frequency, at least 50 ms. Read the busiest internal functions across the whole call path, not only edited lines; give each term its Amdahl share w_T (speedup at most 1/(1-w_T)) and derive the analytical floor: minimum rows, bytes, calls and allocations the result needs.
 
-Derive the work each result needs, reuse existing owners, and never repeat work that depends only on stored data. Attribute dominant cost to its real internal owner rather than wrapper pass-counts; patch size, a stored field, or an earlier design choice is not cost evidence. Keep measurement scripts frozen, read-only and invariant across trees, with diagnostics under keys naming no item. Avoidable work left between candidate and floor is an open failure, ceiling met or not.
+Remove the highest-w_T avoidable work class first: 10x structurally by default (tuning work that should not exist is a defect); when the user asks for performance, 100x, taking every surviving tier (algorithm, data layout, allocations, write-time precomputation, zero-copy) to the physical floor, bottleneck after bottleneck, correctness, preservation and footprint ceilings intact. A low-w_T or edited-branch fix never excuses the dominant cost; keeping it needs a measurement showing removal costs more (patch size, a broader rewrite, avoiding a cache or schema change is not evidence). Bind hot-loop work on that workload (calls, rows visited, allocations), never static or wrapper counts, as measured counts with a numeric remaining (0 for avoidable scans, rebuilds and repeated work), emitting storage footprint from the same command. The original is a baseline, not the target.
 
-Rank outcomes: correct required behavior; then the caller's operational cost (work, queries, scans, latency, payload, retries), ratcheting down on a bound case that distinguishes keeping the dominant work from removing it, with storage measured on the same workload; then structural simplicity, judged in review. Raw token or branch counts never ratchet: deleting help text, comments or annotations lowers a count, not a cost.
+Each fix shifts the shares: the next bottleneck dominates while old counters stay green, so reviews read each measured case's `work.cpuSeconds` and `proxyDivergence` against the floor and final review re-profiles the candidate's whole operation; a surviving or newly dominant avoidable class is an open failure, ceiling met or not. Reuse existing owners, never repeat work that depends only on stored data, and keep measurement scripts frozen, read-only and invariant across trees, diagnostics under keys naming no item.
+
+Rank outcomes: correct required behavior, then the caller's operational cost (work, queries, scans, latency, payload, retries), then structural simplicity, judged in review. Deleting help text, comments or annotations lowers a count, not a cost.
 
 ## Seven principles
 
 ### 1. Minimal whole-system cost
 
-- Does the design reach the caller's floor at fixed required behavior, leaving no avoidable work class?
+- Does the design reach the caller's floor, leaving no avoidable work class?
 - Did it remove code it made obsolete?
 - Did it avoid one-off wrappers, pass-through modules, and speculative options?
 

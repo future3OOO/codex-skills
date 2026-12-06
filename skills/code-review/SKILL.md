@@ -20,7 +20,6 @@ A demonstrated cheaper correct design across the whole requested path (existing 
 
 - A benchmark-only or production-unsafe shortcut (an input-keyed cache, a disabled safety or concurrency guard) is a defect however fast it is.
 - Probe input shapes the hot-path fixture never reaches, and cleanup and cancellation lifecycles.
-- Read each measured case's `work.cpuSeconds` and any `proxyDivergence` against the analytical floor: dominant work that survives a falling count is unfinished.
 
 ## Record
 

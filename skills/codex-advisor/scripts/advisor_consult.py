@@ -210,16 +210,14 @@ def estate_main(argv: list[str] | None = None) -> int:
 _PREFLIGHT = (
     "Checkpoint Interface: preflight-advice\n"
     "Verify deletion-scope and reuse claims against original deciding source. "
-    "Bind preservation items to exact original results—even apparent defects (report as findings, never alter); approved drafts never authorize changing kept behavior. "
+    "Bind preservation items to exact original results, apparent defects included (report them as findings); approved drafts never authorize changing kept behavior. "
     "Use scratch probes only for deciding assumptions; never write competing production code.\n"
-    "On every task, design from the physical floor of the caller's need (work, latency, allocations, footprint): eliminate whole classes of work (10x structural removal), never tune work that should not exist. "
-    "Bind the real cost on the caller's workload in the unit it pays; the same case shows the identified work gone and the saving surviving setup and resource costs: "
+    "Profile and target per the code-quality rubric; one case per cost family shows that work gone and the saving surviving setup and footprint: "
     "print WORKFLOW_RESULT=<deterministic JSON> and WORKFLOW_METRICS=<flat JSON counts keyed by UPPERCASE item id>. "
     "An item a case counts is measured with a numeric remaining (a prose target binds nothing); keys naming no item are diagnostics. "
     "Set dependsOn ([] for independent limits, [\"BM_KEEP\"] for dependent costs) and optional assert (command judging WORKFLOW_OBSERVATION JSON); preservation sharing a case with a requested change judges only its own count. "
-    "The original supplies a baseline; the floor and required behavior set the target (a proxy alone never establishes caller benefit). "
     "The lead implements the published design and case; appeal only when a measurement exposes a conflict. "
-    "Apply all edits directly in draft (changed authoritativeContract, changed items by id with changed fields only or null to drop optional fields, new items, removed ids), state design, cost model and deciding evidence in findings, and return verdict=approved in checkpoint JSON only."
+    "Apply all edits directly in draft (changed authoritativeContract, changed items by id with changed fields only or null to drop optional fields, new items, removed ids), state design, cost model (top terms' w_T, floor, 10x or 100x tier) and deciding evidence in findings, and return verdict=approved in checkpoint JSON only."
 )
 _PREFLIGHT_DECLINE = (
     "Checkpoint Interface: preflight-advice, the lead's declines\n"
@@ -230,9 +228,9 @@ _PREFLIGHT_DECLINE = (
 )
 _FINAL_BASE = (
     "Checkpoint Interface: final-review\n"
-    "Start with each approved cost, ceiling, current count, and earned best; reuse recorded comparisons and inspect the original overlay only where they do not answer. "
+    "Start from each approved cost, ceiling, current count and earned best, reusing recorded comparisons; inspect the original overlay only where they do not answer. "
     "Probe uncovered paths, regressions and surviving outcomes at original decision sites beyond existing fixtures: spec-grammar boundaries, resource teardown on every exit (close, return, finally, cancellation), state-transition order around removed items. "
-    "Avoidable work left between candidate and the caller's physical floor is an open failure, ceilings met or not: derive it inside existing machinery (not wrapper counts), reading each measured case's work.cpuSeconds and proxyDivergence against that floor. "
+    "Re-profile the candidate per the code-quality rubric, naming its busiest functions and their w_T against the floor. "
     "Reject benchmark-only or production-unsafe shortcuts (input-keyed caches, disabled guards).\n"
     "Group failures by root cause and repair each in its owning module (codebase-design); never add code per finding. "
     "Record each cause via the call below: its statement, one test naming what decides each input (fails on the reviewed tree and passes with repair, or prints WORKFLOW_METRICS=<JSON counts> the repair lowers), and one cumulative diff outside the checkout; add --retire for disproved frozen cases. "
