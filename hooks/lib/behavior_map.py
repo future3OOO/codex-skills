@@ -339,8 +339,21 @@ def _assert_run_issue(entry: JsonObject, run: JsonObject, is_measured: bool) -> 
     return None
 
 
-def _proof_issue(entry: JsonObject, run: JsonObject, is_measured: bool, *, check_count: bool = True) -> Issue | None:
-    """Sole owner of per-requirement proof judgment on a recorded run (excluding map metadata and numeric ceilings)."""
+def _changes_result(entry: JsonObject, is_measured: bool | None = None) -> bool:
+    """True when this item requests an output change (`contract`, or unmeasured `conformance`), not a cost count on kept output."""
+    measured = (entry.get("measured") is True) if is_measured is None else is_measured
+    return entry.get("kind") == "contract" or (entry.get("kind") == "conformance" and not measured)
+
+
+def shared_changes(entry: JsonObject, run: JsonObject, entries: list[JsonObject]) -> tuple[str, ...]:
+    """The requested output changes whose case is this preservation item's command: their outputs may sit in its result."""
+    return tuple(sorted({other["id"] for other in entries if _changes_result(other) and other["id"] != entry["id"]
+                         and (other.get("comparison") or {}).get("command") == run.get("command")})) if entry.get("kind") == "preservation" else ()
+
+
+def _proof_issue(entry: JsonObject, run: JsonObject, is_measured: bool, *, check_count: bool = True, shared: tuple[str, ...] = ()) -> Issue | None:
+    """Sole owner of per-requirement proof judgment on a recorded run (excluding map metadata and numeric ceilings).
+    A requested change is judged by its exit and count, never by equality with the defective original's result."""
     idx, arms, guard, protected, cmd = run.get("runIndex"), run.get("arms", ()), bool(entry.get("guard")), has_saving(entry), run.get("command", "")
     if entry.get("assert") and not guard:
         if pre := _assert_run_issue(entry, run, is_measured):
@@ -366,11 +379,16 @@ def _proof_issue(entry: JsonObject, run: JsonObject, is_measured: bool, *, check
     if guard:
         return (Issue("results differ at " + str(run["differs"]), index=idx) if run.get("differs")
                 else Issue("retained workload guard did not produce a valid measurement" + RERUN, "measure", idx, cmd, bool(run.get("measuring"))))
+    if (_changes_result(entry, is_measured) and run.get("resultRefs") and arms and not run.get("timedOut") and not run.get("bindingError")
+            and all(arm.get("outcome") == "passed" and not arm.get("protocolError") for arm in arms) and not work_errors(run) and metric_gap(arms[0], arms[-1]) is None):
+        run = {**{key: value for key, value in run.items() if key != "differs"}, "valid": True}
     if run.get("differs"):
         refs = run.get("resultRefs", [])
         detail = f" (resultRef expected {refs[0]} vs observed {refs[1]})" if len(refs) == 2 else ""
         return Issue(f"results differ{detail} at " + run["differs"] + ("; print each count on both trees, a zero included" if run["differs"].startswith("WORKFLOW_METRICS")
-                                                                      else "; change the code until the candidate's result there is the original's"), index=idx)
+                                                                      else f"; its case also proves {', '.join(shared)}: keep that change and give {entry['id']} a case whose "
+                                                                           f"result holds only kept behavior (tdd --case CASEKEY 'NEW'), or tdd --dispute {entry['id']} 'REASON'"
+                                                                      if shared and refs else "; change the code until the candidate's result there is the original's"), index=idx)
     bound = entry if entry.get("comparison") is run else {**entry, "comparison": run}
     if not producer_proved(bound):
         if run.get("valid") is False and arms and run.get("obligation", obligation(entry))[1:4] == obligation(entry)[1:4]:
@@ -392,7 +410,7 @@ def _proof_issue(entry: JsonObject, run: JsonObject, is_measured: bool, *, check
     return None
 
 
-def _case_issue(entry: JsonObject, *, measured: bool | None = None) -> Issue | None:
+def _case_issue(entry: JsonObject, *, measured: bool | None = None, shared: tuple[str, ...] = ()) -> Issue | None:
     """Judge the frozen case once, keeping the action separate from its display references."""
     is_measured = (entry.get("measured") is True) if measured is None else measured
     protected = has_saving(entry)
@@ -422,7 +440,7 @@ def _case_issue(entry: JsonObject, *, measured: bool | None = None) -> Issue | N
             return Issue(f"the earned {entry['id']} saving on {saving['tree'][:12]} needs a comparable measurement ({', '.join(parts)}): {CORRECT}", index=idx)
         if (best := own[1]) > saving["best"]:
             return Issue(f"the earned {entry['id']} saving on {saving['tree'][:12]} regressed: {saving['best']} -> {best} (original {own[0]}); restore that removal in the code", index=idx)
-    return _proof_issue(entry, run, is_measured)
+    return _proof_issue(entry, run, is_measured, shared=shared)
 
 
 def _case_question(entry: JsonObject, *, measured: bool | None = None) -> list[str]:
@@ -449,7 +467,7 @@ def _question(entry: JsonObject, proofs: list[JsonObject], measured: tuple[str, 
     reasons, is_measured = [], (entry["id"] in measured or entry.get("measured") is True)
     for proof in candidates:
         run = proof["comparison"]
-        issue = _case_issue(_with_rules(proof, entry, include_kind=True), measured=is_measured)
+        issue = _case_issue(_with_rules(proof, entry, include_kind=True), measured=is_measured, shared=shared_changes(entry, run, proofs))
         if issue:
             reasons.append(issue)
             if issue.runnable or issue.action in {"ceiling", "metric"}:
@@ -509,7 +527,7 @@ def open_obligations(items: list[JsonObject], evaluation: list[JsonObject] | Non
     lines, rerun_items, rerun_cases = [], 0, 0
     proofs = [*(current if current is not None else items), *(evaluation or [])]
     item_reasons = {entry["id"]: _question(entry, proofs, measured) for entry in items}
-    eval_reasons = [(entry, [issue]) for entry in (evaluation or []) if (issue := _case_issue(entry))]
+    eval_reasons = [(entry, [issue]) for entry in (evaluation or []) if (issue := _case_issue(entry, shared=shared_changes(entry, entry.get("comparison") or {}, proofs)))]
     present_ids = {entry["id"] for entry in items}
     open_ids = {name for name, rs in item_reasons.items() if rs} | {entry["id"] for entry, _ in eval_reasons}
     unmet = lambda dep: dep not in present_ids or dep in open_ids

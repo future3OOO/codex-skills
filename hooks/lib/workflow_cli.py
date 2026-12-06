@@ -360,7 +360,7 @@ def record_advisor(identity: RepoIdentity, *, slug: str | None, workflow_id: str
             if changes is not None or state.get("heldDraft") is not None else ([], base_draft, list(base_draft["behaviorMap"]))
         )
         scratch = ws.scratch_path(identity, state)
-        case_errors: list[str] = []  # a case that cannot start or measure: the one error its advisor corrects in session
+        case_errors: list[str] = []
         for entry in candidate_items:
             if not isinstance(entry, dict):
                 continue
@@ -377,13 +377,13 @@ def record_advisor(identity: RepoIdentity, *, slug: str | None, workflow_id: str
                 entry["cases"] = ok_cases
         preflight_runs: list[dict[str, object]] = []
         if verdict == "approved" and draft is not None and not errors and not case_errors:
-            case_errors, preflight_runs = tdd.qualify_cases(identity, state, draft["behaviorMap"], submitted_draft["behaviorMap"], scratch=scratch)
+            case_errors, preflight_runs = tdd.qualify_cases(identity, state, draft["behaviorMap"], scratch=scratch)
         if errors or case_errors:
             held_msg = ""
             if draft is not None:
                 ws.hold_draft(identity, draft, slug, workflow_id, findings=intake["findings"] if intake else [])
                 held_msg = "; this draft is held: its advisor answers with only what it corrects"
-            raise (ValueError if errors else Unstartable)("; ".join([*errors, *case_errors]) + held_msg)
+            raise (Unstartable if draft is not None else ValueError)("; ".join([*errors, *case_errors]) + held_msg)  # a held draft its advisor corrects in session
         if preflight_runs and intake is not None:
             intake["runs"] = preflight_runs
     state = ws.record_advisor_result(
@@ -502,7 +502,8 @@ def main(argv: list[str] | None = None, *, replace: bool = True, evidence_file: 
     try:
         # The TDD verb's parsing travels with its implementation.
         first = values[0] if values else None
-        if first in (set(ws.STEPS) | ws.FINAL_ACTIONS) - {"tdd"}:  # a step's name used as the command runs the pass's next step
+        named = first if first in (set(ws.STEPS) | ws.FINAL_ACTIONS) - {"tdd"} else None
+        if named:  # a step's name used as the command runs the pass's next step
             values[0] = first = "next"
         if first == "tdd":
             if not _repo(argparse.ArgumentParser(add_help=False, allow_abbrev=False), instance=True).parse_known_args(values[1:])[1]:  # no selection: rerun and verify
@@ -515,6 +516,12 @@ def main(argv: list[str] | None = None, *, replace: bool = True, evidence_file: 
             with comparison_scope():
                 identity = resolve_repo_identity(".")
                 state = _require_state(read_workflow(identity))
+                action, end = state.get("nextAction"), values.index("--") if "--" in values else len(values)
+                if (any(word.partition("=")[0] == "--preflight-file" for word in values[1:end]) and state.get("preflightLatestEvidence")
+                        or named and len(values) > 1 and named != action and not {named, action} <= ws.FINAL_ACTIONS):  # its options belong to another step
+                    raise WorkflowError((f"{named} is not this pass's next step" if named and named != action else "preflight is recorded, so --preflight-file starts no step")
+                                        + f": nextAction is {action}, which args [] run"
+                                        + ("; an approved requirement changes only through tdd --dispute ID 'REASON'" if state.get("preflightLatestEvidence") else ""))
                 tdd_phase = state.get("nextAction") in {"tdd", "address-review-findings"}
                 explicit = tdd_phase and len(values) > 1 and bool(_repo(argparse.ArgumentParser(add_help=False, allow_abbrev=False),
                                                                       instance=True).parse_known_args(values[1:])[1])
@@ -532,7 +539,6 @@ def main(argv: list[str] | None = None, *, replace: bool = True, evidence_file: 
                     return 0
                 step = shlex.split(bound)
                 options = next(index for index, word in enumerate(step) if word.startswith("-"))
-                end = values.index("--") if "--" in values else len(values)
                 # The caller's options go first: the step's own binding is parsed last and stands, however theirs is spelled.
                 command = [*step[:options], *values[1:end], *step[options:], *values[end:]]
                 if step[:2] == WORKFLOW:  # a workflow step runs in this call's process and comparison scope

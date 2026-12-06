@@ -18,12 +18,12 @@ The advisor derives required work and outcomes using the proposed owners and reu
 paths as inputs, profiles on a frozen read-only workload, applies all edits directly in
 `draft`, and returns `approved` in one consultation so the wrapper publishes the approved map
 and starts ready baselines in that same lead call. Derivable fields (`basis`, `seam`,
-`expected`) are filled in; a case that cannot start or measure holds the merged draft for one
-in-turn correction on the same session, and any other error ends the consult. `--reconsult`
-resumes the preflight session only for post-preflight measured-item declines (changing or
+`expected`) are filled in; a case that cannot start, measure or prove its item, or an unmeasured
+count, holds the merged draft for one in-turn correction, and any other error ends the consult.
+`--reconsult` resumes the preflight session only for post-preflight item declines (changing or
 removing an agreed requirement); unchanged requirements settle mechanically in TDD. A resumed
-consult carries only the sections whose content changed, ignoring tree, run and evidence ids,
-since its session last received them.
+consult carries only sections changed since its session last received them, ignoring tree, run
+and evidence ids.
 
 Preflight records the governing-design declaration: `--design-file` with the
 durable design artifact of a planned stack, or `--design-absent` with a reason; a

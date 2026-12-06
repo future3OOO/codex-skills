@@ -5,23 +5,23 @@ description: Apply the seven quality principles when choosing the first design f
 
 # Code Quality Rubric
 
-This skill owns the seven quality principles below. `production-code` extends
-them with execution procedure; it does not redefine them.
+This skill owns the seven quality principles below; `production-code` adds
+execution procedure without redefining them.
 
 Judge code the change edits or its requested operation runs through. Cite the
 diff, contract and concrete proof. The Hard Production Invariants govern proof, risk and root-cause rules.
 
-For a first design, choose the cheapest credible design from the task, code and caller usage. In a governed pass, the preflight advisor owns that design, target and runnable case: bind the real cost of the required operation on the caller's workload in the unit the caller pays, and use the same case to verify that the design eliminates the material work it identified and that the saving holds after accounting for setup and resource costs. The original supplies a baseline; required behavior and chosen design set the target (a competing implementation is optional; a proxy improvement alone never establishes caller benefit).
+For every first design, functional ones included, start from the physical floor of what the caller needs (work, latency, allocations, footprint) and remove whole classes of avoidable work, 10x structurally, before tuning any; tuning work that should not exist is a defect. In a governed pass the preflight advisor owns the design, target and runnable case, binding the caller's real cost in the unit it pays as measured counts with a numeric remaining. The original is a baseline, not the target; a proxy improvement alone never establishes caller benefit.
 
-Derive the work each result actually needs, reuse existing owners, and avoid repeating work that depends only on stored data. Attribute dominant cost to its real internal owner rather than wrapper pass-counts; patch size, a stored field, or an earlier design choice is not cost evidence. Keep measurement scripts frozen, read-only and invariant across trees, emit open-ended diagnostics unmapped, and check candidate residual work against the implementation and real caller cost.
+Derive the work each result needs, reuse existing owners, and never repeat work that depends only on stored data. Attribute dominant cost to its real internal owner rather than wrapper pass-counts; patch size, a stored field, or an earlier design choice is not cost evidence. Keep measurement scripts frozen, read-only and invariant across trees, with diagnostics under keys naming no item. Avoidable work left between candidate and floor is an open failure, ceiling met or not.
 
-Rank outcomes in this order: correct required behavior; then the operational cost the caller pays (work, queries, scans, latency, payload, retries), which ratchets down on a bound case that distinguishes keeping the dominant work from removing it, with storage measured on the same workload; then structural simplicity, judged in review. Raw token or branch counts are never a downward ratchet: deleting help text, comments or type annotations lowers a count, not a cost.
+Rank outcomes: correct required behavior; then the caller's operational cost (work, queries, scans, latency, payload, retries), ratcheting down on a bound case that distinguishes keeping the dominant work from removing it, with storage measured on the same workload; then structural simplicity, judged in review. Raw token or branch counts never ratchet: deleting help text, comments or annotations lowers a count, not a cost.
 
 ## Seven principles
 
 ### 1. Minimal whole-system cost
 
-- Does the design minimize whole-system cost at fixed required behavior, including runtime and resources, even for a functional-only request?
+- Does the design reach the caller's floor at fixed required behavior, leaving no avoidable work class?
 - Did it remove code it made obsolete?
 - Did it avoid one-off wrappers, pass-through modules, and speculative options?
 
@@ -45,17 +45,16 @@ Rank outcomes in this order: correct required behavior; then the operational cos
 
 ### 5. Cleanup discipline
 
-- Are temporary artifacts, leaked state, obsolete branches, and
-  change-created dead code removed?
-- Is cleanup deterministic where the change creates external or temporary state?
-- If an Interface promises cleanup, rollback, or atomicity around caller-controlled work, is it proved for success, ordinary failure, and supported interruption/cancellation paths?
+- Are temporary artifacts, leaked state, obsolete branches and change-created
+  dead code removed, deterministically where the change creates external state?
+- Does every acquired resource (iterator, generator, handle, subscription, lock) close on every exit (return, throw, finally, cancellation), with promised rollback and atomicity proved there?
 - Are no placeholders, broad catch/pass paths, or blanket suppressions left?
 
 ### 6. Consequence coverage
 
 - Were callers, callees, adjacent consumers, no-change surfaces, and persisted
   contracts traced where the change affects them?
-- For stateful edits, does proof cross the combined behavior surface?
+- For stateful edits, does proof cross the combined behavior surface, keep the original state-transition order around reset or removed items, and reach the spec's grammar boundaries beyond existing fixtures?
 - Are required coupled updates included in the same change?
 
 ### 7. Simple implementation

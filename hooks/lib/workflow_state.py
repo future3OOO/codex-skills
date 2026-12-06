@@ -191,8 +191,15 @@ def _require_predecessor(state: JsonObject, phase: str) -> None:
 
 
 def declined(state: JsonObject) -> set[str]:
-    """The measured items whose decline its advisor has not judged yet."""
+    """The approved items whose decline its advisor has not judged yet."""
     return {record["target"] for record in state.get("rejections", []) if record.get("status") == "pending"}
+
+
+def released_measured_items(current: list[str], items: list[JsonObject], released: set[str], decided: set[str]) -> list[str]:
+    """Derive `measuredItems` after a decline decision releases or revises items."""
+    flags = {entry["id"]: entry.get("measured") is True for entry in items if entry["id"] in decided}
+    return [*(name for name in current if name not in released and flags.get(name, True)),
+            *(name for name, measured in flags.items() if measured and name not in current)]
 
 
 def _derive_next_action(state: JsonObject) -> str:
@@ -416,17 +423,17 @@ def commit_tdd(identity: RepoIdentity, slug: str, workflow_id: str | None, summa
         summary_doc["evaluation"] = {key: {**entry, "runIndex": positions[entry["runIndex"]]}
                                      for key, entry in summary_doc["evaluation"].items()}
         summary_doc.pop("comparedRuns", None)
-        readiness = None if selected_only else _readiness_lines(identity, state, summary_doc["behaviorMap"],
-                    documents=(summary_doc, None), candidate=candidate, keys=True)
-        pending = readiness is None or bool(readiness["open"])
         advice = []
-        if release:
+        if release:  # the decision settles before readiness reads measuredItems
             advice.append(evidence_write(state["workflowId"], "finding-intake-preflight", release["intake"]))
             for record in state["rejections"]:
                 if record.get("status") == "pending":
                     record.update(status="released" if record["target"] in release["released"] else "decided" if record["target"] in release["decided"] else "kept",
                                   advice=advice[0].evidence_id)
-            state["measuredItems"] = [name for name in state["measuredItems"] if name not in release["released"]]
+            state["measuredItems"] = released_measured_items(state["measuredItems"], summary_doc["behaviorMap"], release["released"], release["decided"])
+        readiness = None if selected_only else _readiness_lines(identity, state, summary_doc["behaviorMap"],
+                    documents=(summary_doc, None), candidate=candidate, keys=True)
+        pending = readiness is None or bool(readiness["open"])
         write = evidence_write(state["workflowId"], "tdd", summary_doc)
         state["tddEvidence"] = write.evidence_id
         if finding_updates and not drift:
@@ -671,7 +678,7 @@ def rejection_rows(state: JsonObject) -> list[JsonObject]:
 
 
 def rejections(state: JsonObject, kind: str) -> dict[str, JsonObject]:
-    """The lead's latest rejection of each final finding ("finding") or decline of each measured map item ("item"), by target."""
+    """The lead's latest rejection of each final finding ("finding") or decline of each approved map item ("item"), by target."""
     return {record["target"]: record for record in rejection_rows(state) if record["kind"] == kind}
 
 
@@ -1373,7 +1380,7 @@ def checkpoint(identity: RepoIdentity, phase: str, *, reconsult: bool = False,
     declining = reconsult and declined(state)  # a consult on the lead's declines
     if phase == "preflight-advice" and not declining:
         if reconsult:
-            missing.append("--reconsult is only for pending measured-item declines")
+            missing.append("--reconsult is only for pending item declines")
         if preflight_draft is None:
             missing.append("preflight draft (--preflight-file)")
         if state.get("preflightLatestEvidence"):

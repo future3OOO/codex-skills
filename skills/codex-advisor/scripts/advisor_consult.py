@@ -212,30 +212,34 @@ _PREFLIGHT = (
     "Verify deletion-scope and reuse claims against original deciding source. "
     "Bind preservation items to exact original results—even apparent defects (report as findings, never alter); approved drafts never authorize changing kept behavior. "
     "Use scratch probes only for deciding assumptions; never write competing production code.\n"
-    "Own the cheapest credible design, target and runnable case from the task, code and caller usage. "
-    "Bind the real cost of the required operation on the caller's workload in the unit the caller pays; use the same case to verify that the design eliminates the material work it identified and that the saving holds after accounting for setup and resource costs: "
-    "print WORKFLOW_RESULT=<deterministic JSON> and WORKFLOW_METRICS=<flat JSON counts keyed by UPPERCASE item id>; set dependsOn ([] for independent limits, [\"BM_KEEP\"] for dependent costs) and optional assert (command judging WORKFLOW_OBSERVATION JSON). "
-    "The original supplies a baseline; required behavior and chosen design set the target (a competing implementation is optional; a proxy alone never establishes caller benefit). "
-    "Let the lead implement against the published design and case first; appeal only when a measurement exposes a conflict. Unmapped keys are diagnostics only. "
+    "On every task, design from the physical floor of the caller's need (work, latency, allocations, footprint): eliminate whole classes of work (10x structural removal), never tune work that should not exist. "
+    "Bind the real cost on the caller's workload in the unit it pays; the same case shows the identified work gone and the saving surviving setup and resource costs: "
+    "print WORKFLOW_RESULT=<deterministic JSON> and WORKFLOW_METRICS=<flat JSON counts keyed by UPPERCASE item id>. "
+    "An item a case counts is measured with a numeric remaining (a prose target binds nothing); keys naming no item are diagnostics. "
+    "Set dependsOn ([] for independent limits, [\"BM_KEEP\"] for dependent costs) and optional assert (command judging WORKFLOW_OBSERVATION JSON); preservation sharing a case with a requested change judges only its own count. "
+    "The original supplies a baseline; the floor and required behavior set the target (a proxy alone never establishes caller benefit). "
+    "The lead implements the published design and case; appeal only when a measurement exposes a conflict. "
     "Apply all edits directly in draft (changed authoritativeContract, changed items by id with changed fields only or null to drop optional fields, new items, removed ids), state design, cost model and deciding evidence in findings, and return verdict=approved in checkpoint JSON only."
 )
 _PREFLIGHT_DECLINE = (
     "Checkpoint Interface: preflight-advice, the lead's declines\n"
-    "The behavior map lists declined measured items with output and reason. "
-    "Release an item in draft.removed only when its measurement proves keeping that cost is cheaper in real use than removing it, or revise its requirement/ceiling in draft.items (id, remaining); otherwise keep it. "
-    "TDD judges candidate compliance against the revised requirement. "
+    "The behavior map lists declined items with reason, and a measured one's output. "
+    "Revise an item's requirement in draft.items (id, changed fields) when the reason holds; release it in draft.removed only when measurement proves keeping that cost cheaper in real use; otherwise keep it. "
+    "TDD judges the revised requirement. "
     "Return approved with reasons in findings."
 )
 _FINAL_BASE = (
     "Checkpoint Interface: final-review\n"
     "Start with each approved cost, ceiling, current count, and earned best; reuse recorded comparisons and inspect the original overlay only where they do not answer. "
-    "Investigate uncovered paths, dominant original work no item covers, regressions, and surviving outcomes at original decision sites; derive remaining material work inside existing machinery/collaborators (not wrapper counts)—a demonstrated cheaper correct design blocks commit-ready even if candidate beat original.\n"
-    "Reject benchmark-only or production-unsafe shortcuts (input-keyed caches, disabled guards); probe unseen shapes and cleanup/cancellation; read each measured case's work.cpuSeconds and proxyDivergence against the analytical floor.\n"
+    "Probe uncovered paths, regressions and surviving outcomes at original decision sites beyond existing fixtures: spec-grammar boundaries, resource teardown on every exit (close, return, finally, cancellation), state-transition order around removed items. "
+    "Avoidable work left between candidate and the caller's physical floor is an open failure, ceilings met or not: derive it inside existing machinery (not wrapper counts), reading each measured case's work.cpuSeconds and proxyDivergence against that floor. "
+    "Reject benchmark-only or production-unsafe shortcuts (input-keyed caches, disabled guards).\n"
     "Group failures by root cause and repair each in its owning module (codebase-design); never add code per finding. "
-    "Record each cause via the call below: its statement, one test naming what decides each input (fails on reviewed tree and passes with repair, or passes on both printing WORKFLOW_METRICS=<JSON counts> with no threshold), and one cumulative diff outside the checkout; add --retire for disproved frozen cases. "
-    "The workflow runs tests and recorded cases on the diff—do not run comparisons yourself; keep total tests under 1 minute and note cut bounds. "
+    "Record each cause via the call below: its statement, one test naming what decides each input (fails on the reviewed tree and passes with repair, or prints WORKFLOW_METRICS=<JSON counts> the repair lowers), and one cumulative diff outside the checkout; add --retire for disproved frozen cases. "
+    "A test passing there that no repair moves is coverage: name it in your verdict. "
+    "The workflow runs tests and recorded cases on the diff, not you; keep total tests under 1 minute and note cut bounds. "
     "Report missing coverage via executable causes or items (bound proof closes mechanically on pass). "
-    "Return only verdict and report lines (never recorded causes); omit decision unless an unanswered semantic question remains, and on return reviews address only changed evidence and open questions. "
+    "Return only verdict and report lines (never recorded causes); omit decision unless an unanswered semantic question remains. "
     "commit-ready only when every material obligation is settled; context-mismatch only for mismatched identities."
 )
 
@@ -600,7 +604,7 @@ def main(argv: list[str] | None = None) -> int:
                                 input_path=str(out_file), design=decl,
                                 expected_candidate_tree=str(cur_cp.get("activeCandidateTree", "")),
                                 tdd_evidence=str(cur_cp.get("tddEvidence") or ""), submitted_draft=submitted_draft)
-                    retries = 2 if stage == "final" else 1  # a preflight answer is corrected in session only for a case that cannot start or measure
+                    retries = 2 if stage == "final" else 1  # a preflight answer is corrected in session only while its draft is held
                     for attempt in range(retries + 1):
                         try:
                             return commit_answer()

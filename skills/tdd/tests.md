@@ -22,7 +22,7 @@ inputs the requirement measures, including repeated units.
 
 The runner checks the replay against both recorded arms. A covering replacement
 keeps its own ordinary command, results and measurements. Missing evidence
-keeps the earlier workload active. Use a measured-item appeal to change the
+keeps the earlier workload active. Use `tdd --dispute ID 'REASON'` to change the
 requirement itself.
 
 Recorded comparison probes need not be committed: immutable `probeTree` files and
