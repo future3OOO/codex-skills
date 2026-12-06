@@ -13,7 +13,6 @@ import uuid
 from pathlib import Path
 from functools import cache
 from typing import Callable, Sequence
-from itertools import chain
 
 from . import behavior_map
 from ._workflow_db import (
@@ -190,13 +189,15 @@ def _derive_next_action(state: JsonObject) -> str:
         return "tdd"
     if phase == "final-review":
         review = state.get("finalReview", {})
-        if _stage_unresolved(state, "final", review.get("source") or "codex-advisor", decisions=False):
+        source = review.get("source") or "codex-advisor"
+        if _stage_unresolved(state, "final", source, decisions=False):
             return "address-review-findings"
-        if state.get("finalStarted") and (review.get("status") == "pending" or review.get("findings") == "addressed"):
+        if isinstance(review, dict) and review.get("status") == "commit-ready" and not review.get("checked"):
+            return "complete-workflow"
+        if state.get("finalStarted") and (review.get("status") == "pending" or review.get("findings") == "addressed" or not _stage_unresolved(state, "final", source)):
             return "re-consult-final-review"
         if isinstance(review, dict) and review.get("status") not in {None, "pending"}:
-            # a ready verdict's open findings settle at `complete` unless its retained check has already left them open
-            return "complete-workflow" if review.get("status") == "commit-ready" and not review.get("checked") else "address-review-findings"
+            return "address-review-findings"
     return phase
 
 
@@ -608,6 +609,18 @@ def finding_references(state: JsonObject) -> str:
             for ref in [{"evidenceId": entry["intakeEvidenceId"], "id": entry["findingId"]}, *entry.get("observations", [])]], sort_keys=True).encode()).hexdigest()
 
 
+def retained_stale(identity: RepoIdentity, state: JsonObject, candidate: str | None = None) -> bool:
+    """Whether active material findings need (re-)checking on `candidate`."""
+    if not any(entry.get("status") != "rejected" and entry.get("material") is not False for entry in state.get("findingStates", ())):
+        return False
+    checked = (state.get("retainedChecks") or {}).get(candidate or active_candidate_tree(identity))
+    cached = evidence_document(identity, checked, restore_runs=False) or {}
+    if "results" not in cached or cached.get("findingRefs") != finding_references(state):
+        return True
+    return any(r["execution"].get("candidate") == "failed" and "failures" not in r["execution"]
+               for r in cached["results"] if isinstance(r.get("execution"), dict))
+
+
 def commit_retained_checks(identity: RepoIdentity, slug: str, workflow_id: str, execution: JsonObject,
                            references: str) -> JsonObject:
     with _ledger_mutation(identity, expected_candidate_tree=execution["measuredTree"]) as transaction:
@@ -617,7 +630,7 @@ def commit_retained_checks(identity: RepoIdentity, slug: str, workflow_id: str, 
         document = {"workflowId": workflow_id, "candidateTree": execution["measuredTree"], "findingRefs": references,
                     "tddEvidence": execution["measuredEvidence"], "runs": execution["runs"],
                     "results": [{"evidenceId": row["evidenceId"], "id": row["id"], "execution": {key: value for key, value in row["execution"].items()
-                                 if key in ("kind", "candidate", "applied", "error", "counts")}} for row in execution["reexecuted"]]}
+                                 if key in ("kind", "candidate", "applied", "error", "counts", "failures")}} for row in execution["reexecuted"]]}
         write = evidence_write(workflow_id, "retained-checks", document)
         _settle_executed(state, execution, write.evidence_id)
         final = state.get("finalReview", {})
@@ -1555,10 +1568,7 @@ def complete(
         prelim = _require_state(read_workflow(identity))
         _require_instance(prelim, slug, workflow_id)
         candidate = expected_candidate_tree or active_candidate_tree(identity)
-        step_missing = [field for field, ready in STEPS.values() if not ready(prelim)]
-        if (not step_missing and not _finding_state_blockers(prelim)
-                and any(entry.get("status") != "rejected" and entry.get("material") is not False for entry in prelim.get("findingStates", ()))
-                and candidate not in prelim.get("retainedChecks", ())):
+        if prelim.get("tdd") == "passed" and prelim.get("verification") == "passed" and retained_stale(identity, prelim, candidate):
             recheck()
     with mutation(identity, expected_candidate_tree=expected_candidate_tree) as transaction:
         state = _require_state(transaction.state)
@@ -1858,7 +1868,8 @@ def next_operation(identity: RepoIdentity, state: JsonObject, readiness: JsonObj
         pending = open_findings(identity, state)
         readiness = readiness if readiness is not None else _readiness_lines(identity, state, keys=True)
         work, run = readiness["work"], readiness["due"]
-        operation = {"command": shlex.join(command) if run or not (work or pending) else None}
+        stale = bool(run) or (not work and state.get("tdd") == "passed" and retained_stale(identity, state))
+        operation = {"command": shlex.join(command) if stale or not (work or pending) else None}
         instructions, advice = [], {}
         decisions = rejections(state, "item") if work and not run else {}
         for name, issues in (() if run else work.items()):
@@ -1887,8 +1898,13 @@ def next_operation(identity: RepoIdentity, state: JsonObject, readiness: JsonObj
                 )
                 if owed and state.get("verification") == "passed":
                     operation["proofOwed"] = owed
-            else:
-                operation["input"] = "A final finding closes when its repair passes, or at its advisor's return review; tdd --reject ID 'COMMAND' disproves its premise, --report 'REASON' gives a user rule or decision."
+            elif not stale:
+                reasons = [*(f"{r['findingId']} failed {f['check']}: observed {f['observed']}, required {f['required']}" + (f" ({f['detail']})" if f.get("detail") else "")
+                             for r in pending for f in r.get("failures", ())),
+                           *(f"{r['findingId']}: bind {', '.join(r['proof'])} via tdd --case ITEM 'COMMAND'" for r in pending if r.get("proof")),
+                           *(f"{r['findingId']} decision: {r['decision']}; edit the code or run tdd --report 'REASON'" for r in pending if r.get("decision"))]
+                if reasons:
+                    operation["input"] = "\n".join(dict.fromkeys(reasons))
         if instructions:
             if operation.get("input"):
                 instructions.append(operation["input"])
@@ -1909,17 +1925,17 @@ def review_commands(identity: RepoIdentity, state: JsonObject, candidate: str, *
 
 def open_findings(identity: RepoIdentity, state: JsonObject) -> list[JsonObject]:
     """Each unresolved finding as its author recorded it where it bound, stateless and self-contained."""
-    rows, scratch = [], scratch_path(identity, state)
+    rows, scratch, checks = [], scratch_path(identity, state), {}
     for entry in state.get("findingStates", []):
         if not _finding_unresolved(entry):
             continue
-        finding = None
-        for ref in chain(reversed(entry.get("observations", ())), ({"id": entry["findingId"], "evidenceId": entry["intakeEvidenceId"]},)):
+        finding = bound_finding = None
+        refs = [*reversed(entry.get("observations", ())), {"id": entry["findingId"], "evidenceId": entry["intakeEvidenceId"]}]
+        for ref in refs:
             document = evidence_document(identity, ref["evidenceId"], restore_runs=False) or {}
             if match := next((item for item in reversed(document.get("findings", ())) if item["id"] == ref["id"]), None):
-                finding = match
-                if finding.get("material"):
-                    break
+                finding = match if finding is None or (match.get("material") and not finding.get("material")) else finding
+                bound_finding = bound_finding or (match if match.get("execution", {}).get("comparison") else None)
         if finding is None:
             continue
         row = {"findingId": entry["findingId"], "claim": finding["claim"]}
@@ -1927,11 +1943,24 @@ def open_findings(identity: RepoIdentity, state: JsonObject) -> list[JsonObject]
             row["proof"] = sorted(entry["proof"])
         if entry.get("decision") and finding.get("decision"):
             row["decision"] = finding["decision"]
-        if run := finding.get("execution", {}).get("comparison"):
+        source = bound_finding or finding
+        if run := source.get("execution", {}).get("comparison"):
             row["probe"] = display_case_command(identity, run["command"], scratch)
-            sides = ("candidate", "with the diff") if "change" in finding else ("original", "candidate")
+            sides = ("candidate", "with the diff") if "change" in source else ("original", "candidate")
             row["results"] = [f"{sides[arm['source'] == 'current']} {arm['outcome']} (exit {arm['exitCode']})" + (": " + arm["outputTail"].strip() if arm.get("outputTail") else "")
                               for arm in behavior_map.comparison_view(run)["arms"]]
+        if (disp := entry.get("dispositionEvidenceId")):
+            if disp not in checks:
+                checks[disp] = {(r["evidenceId"], r["id"]): r["execution"]
+                                for r in (evidence_document(identity, disp, restore_runs=False) or {}).get("results", ())}
+            for ref in refs:
+                if ex := checks[disp].get((ref["evidenceId"], ref["id"])):
+                    if ex.get("counts"):
+                        row["counts"] = ex["counts"]
+                    if ex.get("failures"):
+                        row["failures"] = [*row.get("failures", ()), *ex["failures"]]
+                    elif ex.get("error"):
+                        row["failures"] = [*row.get("failures", ()), {"check": "probe", "observed": ex["error"], "required": "valid passing run"}]
         rows.append(row)
     return rows
 

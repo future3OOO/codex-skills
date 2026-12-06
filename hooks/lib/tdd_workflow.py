@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -201,23 +200,53 @@ def _maintained_tests(identity: RepoIdentity, batches: list[JsonObject], before:
     return broken, None
 
 
+def _cost_failures(counts: JsonObject, now: JsonObject | None = None, *, limits: JsonObject | None = None) -> list[JsonObject]:
+    """One acceptance rule for a cost repair and its recheck: approved workload limits hold and the cost saving remains."""
+    if now is None:
+        if not counts or not any(a < b for b, a in counts.values()) or any(a > b for b, a in counts.values()):
+            return [{"check": "WORKFLOW_METRICS", "observed": counts, "required": "lower a count and raise none"}]
+        return [{"check": name, "observed": after, "required": f"<= {limit}"}
+                for name, (_, after) in counts.items() if (limit := (limits or {}).get(name)) is not None and after > limit]
+    failures = [{"check": name, "observed": now.get(name), "required": f"<= {limit}"}
+                for name, limit in (limits or {}).items() if now.get(name) is None or now[name] > limit]
+    if not failures and not any(now.get(name) is not None and now[name] < before
+                                for name, (before, repaired) in counts.items() if repaired < before):
+        failures = [{"check": name, "observed": now.get(name), "required": f"< {before}"}
+                    for name, (before, repaired) in counts.items() if repaired < before]
+    return failures
+
+
 def _run_change(identity: RepoIdentity, maintained: list[JsonObject], change: object, candidate: str, probe: object,
-                timeout: float, cached: list[JsonObject], frozen: JsonObject | None, cost_recheck: bool) -> JsonObject:
+                timeout: float, cached: list[JsonObject], frozen: JsonObject | None, cost_recheck: bool,
+                prior_counts: JsonObject | None = None) -> JsonObject:
     batches = list({entry["comparison"]["runIndex"]: entry["comparison"] for entry in maintained}.values())
     if not isinstance(change, str) or not change.strip():
         return {"kind": "change", "error": "change must be a unified diff"}
     if not batches:
         return {"kind": "change", "error": "no recorded comparison batch to rerun"}
     tested = _run_probe(identity, probe, candidate, None, timeout, cached, frozen)
-    if cost_recheck:
-        return tested
-    if "error" in tested:
+    if "error" in tested and not cost_recheck:
         return {"kind": "change", "error": tested["error"]}
     patch = change.encode("utf-8", "replace") + (b"" if change.endswith("\n") else b"\n")
     try:
         changed = cr._indexed(identity, candidate, (("apply", "--cached", "-"), patch))
         before, after = candidate, changed
     except RuntimeError:
+        if cost_recheck:
+            changed = None
+        else:
+            return {"kind": "change", "error": "change does not apply to the candidate"}
+    if cost_recheck:
+        if not prior_counts or tested.get("candidate") != "passed":
+            return tested
+        now = {k: a for k, (_, a) in (tested["comparison"].get("counts") or {}).items()}
+        limits = {e["id"]: e["remaining"] for e in maintained if "remaining" in e and (e.get("comparison") or {}).get("command") == probe["command"]}
+        failures = _cost_failures(prior_counts, now, limits=limits)
+        if not failures and changed and changed != candidate and (again := _compare(identity, candidate, changed, frozen or probe, cached)).get("valid") and not _cost_failures(again.get("counts") or {}):
+            failures = [{"check": k, "observed": b, "required": f"< {b}"} for k, (b, a) in again["counts"].items() if a < b]
+        return {**tested, "counts": {k: [b, now.get(k)] for k, (b, _) in prior_counts.items()},
+                **({"candidate": "failed", "failures": failures} if failures else {})}
+    if changed is None:
         return {"kind": "change", "error": "change does not apply to the candidate"}
     changed_tests = sorted(path for path in _changed_entries(identity, before, after) if is_test_path(path))
     maintenance = bool(changed_tests)
@@ -229,7 +258,7 @@ def _run_change(identity: RepoIdentity, maintained: list[JsonObject], change: ob
     if tested["candidate"] == "passed" and cost["valid"]:
         if not (counts := cost.get("counts")):
             return {"kind": "change", "error": "a cause's test fails on the reviewed tree and passes with the repair, or passes on both and prints WORKFLOW_METRICS=<JSON object of counts>", "comparison": cost}
-        if not any(a < b for b, a in counts.values()) or any(a > b for b, a in counts.values()):
+        if _cost_failures(counts):
             return {"kind": "change", "error": f"the repair lowers a count and raises none: {counts}", "comparison": cost}
     elif (not cost["valid"] or not cost.get("sensitive")) and not maintenance:
         return {"kind": "change", "error": "a cause's test does not pass with the repair", "comparison": cost}
@@ -327,13 +356,14 @@ def execute_findings(identity: RepoIdentity, state: JsonObject, findings: list[J
         frozen = prior or (captured or {}).get(finding["probe"]["command"])
         counts = finding.get("execution", {}).get("counts") if not fresh else None
         recheck = bool(not fresh and prior and prior.get("arms") and (prior["arms"][0]["outcome"] == "failed" or counts))
-        result = (_run_change(identity, maintained, finding["change"], candidate, finding["probe"], timeout, cached, frozen, recheck)
+        result = (_run_change(identity, maintained, finding["change"], candidate, finding["probe"], timeout, cached, frozen, recheck, counts)
                   if "change" in finding
                   else _run_probe(identity, finding["probe"], candidate, original, timeout, cached, frozen))
-        if recheck and counts and result.get("candidate") == "passed":
-            now = {name: after for name, (_, after) in (result["comparison"].get("counts") or {}).items()}
-            if any(now.get(name, math.inf) > repaired for name, (_, repaired) in counts.items()):
-                result = {**result, "candidate": "failed"}
+        if not fresh and result.get("candidate") not in {"passed", None} and not result.get("failures"):
+            arm = (result.get("comparison") or {}).get("arms", [{}])[-1]
+            detail = behavior_map.failure_line(arm) if arm else ""
+            result = {**result, "failures": [{"check": "exitCode", "observed": arm.get("exitCode") if arm else result.get("candidate"),
+                                              "required": 0, **({"detail": detail} if detail else {})}]}
         return result
     for replacement in (False, True):
         probes = [captured[finding["probe"]["command"]] for finding in findings if captured and "probe" in finding and ("change" in finding) == replacement]
@@ -501,14 +531,16 @@ def check_retained(identity: RepoIdentity, slug: str | None, workflow_id: str | 
     tree, references = active_candidate_tree(identity), ws.finding_references(state)
     checked = state.get("retainedChecks", {}).get(tree)
     cached = evidence_document(identity, checked, restore_runs=False) or {}
+    rejudge = {(row["evidenceId"], row["id"]) for row in cached.get("results", ())
+               if row["execution"].get("candidate") == "failed" and "failures" not in row["execution"]}
     known = {key: row for row in cached.get("results", ()) if (entry := _finding_state(state, *(key := (row["evidenceId"], row["id"]))))
-             and entry.get("status") != "rejected"}
+             and entry.get("status") != "rejected" and key not in rejudge}
     restore = any(_finding_state(state, *key).get("dispositionEvidenceId") != checked for key in known)
     reports = [{"evidenceId": entry["intakeEvidenceId"], "id": entry["findingId"], "execution": {"kind": "claim"}}
                for entry in state.get("findingStates", []) if _finding_unresolved(entry) and not entry.get("decision") and not entry.get("proof")
-               and (entry["intakeEvidenceId"], entry["findingId"]) not in known]
+               and not entry.get("bindings") and (entry["intakeEvidenceId"], entry["findingId"]) not in known]
     execution = {"measuredTree": tree, "measuredEvidence": state.get("tddEvidence"), "findings": [], "reexecuted": list(known.values()), "runs": []}
-    if "results" in cached and cached["findingRefs"] == references and not reports:
+    if "results" in cached and cached["findingRefs"] == references and not reports and not ws.retained_stale(identity, state, tree):
         return commit_retained_checks(identity, state["slug"], state["workflowId"], execution, references) if restore else state
     results, stale = [], []
     for entry, finding in _retained(identity, state):

@@ -559,6 +559,12 @@ def main(argv: list[str] | None = None, *, replace: bool = True, evidence_file: 
                 explicit = tdd_phase and len(values) > 1 and bool(_repo(argparse.ArgumentParser(add_help=False, allow_abbrev=False),
                                                                       instance=True).parse_known_args(values[1:])[1])
                 readiness = ws._readiness_lines(identity, state, keys=True) if tdd_phase and not explicit else None
+                if (not explicit and not (readiness and (readiness["due"] or readiness["work"]))
+                        and state.get("tdd") == "passed" and state.get("verification") == "passed"
+                        and ws._binding_drift(identity, state, "quality-gate", ignore_final=True) is None
+                        and ws.retained_stale(identity, state)):
+                    state = check_retained(identity, state["slug"], state["workflowId"])
+                    readiness = ws._readiness_lines(identity, state, keys=True) if state.get("nextAction") in {"tdd", "address-review-findings"} else None
                 operation = ws.next_operation(identity, state, readiness, explicit_tdd=explicit)
                 bound = operation.get("command")
                 if not bound:  # the step is a judgment or a delegation: say what it needs
