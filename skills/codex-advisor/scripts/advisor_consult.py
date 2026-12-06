@@ -24,6 +24,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from hooks.lib._workflow_db import LedgerError, WorkflowError  # noqa: E402
+from hooks.lib.case_runner import Unstartable  # noqa: E402
 from hooks.lib.repo_identity import RepoIdentityError, try_resolve_repo_identity  # noqa: E402
 from hooks.lib.state_store import _flock, _git, atomic_write_bytes, comparison_scope, read_json as _read_json_opt, secure_dir, state_root  # noqa: E402
 from hooks.lib.workflow_cli import prepare_checkpoint, record_advisor, record_preflight  # noqa: E402
@@ -57,7 +58,7 @@ def user_hooks(document: dict, homes: list[Path], source: Path, target: Path) ->
                                             lambda m: shlex.quote(os.getenv("CODEX_HOME") or m[2]) + m[1], hook.get("command", "")))
                 command = tokens[1] if len(tokens) > 1 and Path(tokens[0]).name == "python3" else next(iter(tokens), "")
                 path = Path(command.replace("$HOME", home)).expanduser()
-                if path.name in {"code-quality-gate.py", "skill-discipline-rearm.py", "rcf-intake-gate.py", "review-handoff.py"} and path.parent in directories:
+                if path.name == "skill-discipline-rearm.py" and path.parent in directories:
                     continue
                 identities[f"{source}:{event_key}:{group_index}:{hook_index}"] = f"{target}:{event_key}:{len(kept)}:{len(hooks)}"
                 hooks.append(hook)
@@ -229,6 +230,7 @@ _FINAL_BASE = (
     "Checkpoint Interface: final-review\n"
     "Start with each approved cost, ceiling, current count, and earned best; reuse recorded comparisons and inspect the original overlay only where they do not answer. "
     "Investigate uncovered paths, dominant original work no item covers, regressions, and surviving outcomes at original decision sites; derive remaining material work inside existing machinery/collaborators (not wrapper counts)—a demonstrated cheaper correct design blocks commit-ready even if candidate beat original.\n"
+    "Reject benchmark-only or production-unsafe shortcuts (input-keyed caches, disabled guards); probe unseen shapes and cleanup/cancellation; read each measured case's work.cpuSeconds and proxyDivergence against the analytical floor.\n"
     "Group failures by root cause and repair each in its owning module (codebase-design); never add code per finding. "
     "Record each cause via the call below: its statement, one test naming what decides each input (fails on reviewed tree and passes with repair, or passes on both printing WORKFLOW_METRICS=<JSON counts> with no threshold), and one cumulative diff outside the checkout; add --retire for disproved frozen cases. "
     "The workflow runs tests and recorded cases on the diff—do not run comparisons yourself; keep total tests under 1 minute and note cut bounds. "
@@ -470,7 +472,8 @@ def main(argv: list[str] | None = None) -> int:
             if design_absent and len(design_absent.encode("utf-8")) > 2000:
                 raise _ConsultError("--design-absent reason exceeds 2000 bytes")
             if not re.fullmatch(r"(?:(?:>(?: .*)?|[ \t]*)(?:\n|$))*", question_str):
-                raise _ConsultError('phased consults carry no lead text: pass only user instructions given after begin, each line quoted verbatim after "> "')
+                raise _ConsultError('phased consults carry no lead text: pass only user instructions given after begin, each line quoted verbatim '
+                                    'after "> "; mcp__workflow__run args [] runs the pass\'s next step')
         else:
             if args.design_file or design_absent:
                 raise _ConsultError("--design-file/--design-absent requires --phase")
@@ -597,11 +600,12 @@ def main(argv: list[str] | None = None) -> int:
                                 input_path=str(out_file), design=decl,
                                 expected_candidate_tree=str(cur_cp.get("activeCandidateTree", "")),
                                 tdd_evidence=str(cur_cp.get("tddEvidence") or ""), submitted_draft=submitted_draft)
-                    for attempt in range(3):
+                    retries = 2 if stage == "final" else 1  # a preflight answer is corrected in session only for a case that cannot start or measure
+                    for attempt in range(retries + 1):
                         try:
                             return commit_answer()
                         except (WorkflowError, LedgerError, RepoIdentityError, ValueError, OSError) as exc:
-                            if attempt == 2:
+                            if attempt == retries or stage == "preflight" and not isinstance(exc, Unstartable):
                                 raise _ConsultError(str(exc), 2, final_answerless=phase == "final-review") from exc
                             runner.ask(f"The workflow could not use your answer:\nerror: {exc}\nReturn the corrected answer in the same response form.\n", out_file)
                     raise AssertionError("unreachable")

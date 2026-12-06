@@ -68,21 +68,18 @@ def _parse_diff(raw: str) -> dict[str, object]:
             "raw_diff": "\0".join(fields)}
 
 
-def _resolve_base(repo: Path, base_ref: str | None, git_paths: tuple[str, ...]) -> tuple[str, str, list[str], dict[str, str]]:
-    """The one base commit for the comparison: (sha, source, errors, the
-    caller's git paths resolved by the same rev-parse). The caller Adapter
-    selects the base; this module captures the commit it was given. Choosing a
-    different one here would drop the very difference the caller asked about."""
+def _resolve_base(repo: Path, base_ref: str | None) -> tuple[str, str, list[str]]:
+    """The one base commit for the comparison: (sha, source, errors). The caller
+    Adapter selects the base; this module captures the commit it was given.
+    Choosing a different one here would drop the very difference the caller asked about."""
     source = "caller" if base_ref else "HEAD"
-    out, failure = git_read(repo, ["rev-parse", *(arg for path in git_paths for arg in ("--git-path", path)),
-                                   "--verify", f"{base_ref or 'HEAD'}^{{commit}}"])
+    out, failure = git_read(repo, ["rev-parse", "--verify", f"{base_ref or 'HEAD'}^{{commit}}"])
     if not failure:
-        *located, sha = out.splitlines()
-        return sha, source, [], dict(zip(git_paths, located))
+        return out.strip(), source, []
     if base_ref:
-        return "", source, [f"base-ref not found: {base_ref}"], {}
+        return "", source, [f"base-ref not found: {base_ref}"]
     empty, failure = git_read(repo, ["mktree"])
-    return ("", source, ["cannot resolve an empty base tree"], {}) if failure else (empty.strip(), source, [], {})
+    return ("", source, ["cannot resolve an empty base tree"]) if failure else (empty.strip(), source, [])
 
 
 def _capture_worktree(repo: Path, identity) -> tuple[str, list[str]]:
@@ -116,17 +113,15 @@ def _diff_scope(repo: Path, base: str, tree: str) -> tuple[dict[str, object], li
     return _parse_diff(raw), errors
 
 
-def collect_scope(repo: Path, base_ref: str | None, *, staged_only: bool = False, identity=None,
-                  git_paths: tuple[str, ...] = ()) -> dict[str, object]:
+def collect_scope(repo: Path, base_ref: str | None, *, staged_only: bool = False, identity=None) -> dict[str, object]:
     """One collection flow: resolve the base, capture the candidate tree, diff
     the captured pair. `staged_only` selects the capture strategy — the exact
-    Git index instead of a worktree snapshot — not a second collection path.
-    `git_paths` ride on the base's rev-parse; scope["git_paths"] holds those resolved."""
+    Git index instead of a worktree snapshot — not a second collection path."""
     source = "index" if staged_only else "worktree-snapshot"
     unresolved = f"index-tree:{base_ref}...unresolved" if staged_only else f"commit-range:{base_ref}...worktree"
     if staged_only and not base_ref:
         return _scope("", "caller", "index-tree:unresolved", ["staged-only mode requires --base-ref"], source)
-    base, base_source, errors, located = _resolve_base(repo, base_ref, git_paths)
+    base, base_source, errors = _resolve_base(repo, base_ref)
     if errors:
         return _scope("", base_source, unresolved, errors, source)
     if staged_only:
@@ -138,11 +133,10 @@ def collect_scope(repo: Path, base_ref: str | None, *, staged_only: bool = False
     else:
         tree, capture_errors = _capture_worktree(repo, identity)
     if capture_errors:
-        return _scope(base, base_source, unresolved if staged_only else f"commit-range:{base}...worktree", capture_errors, source,
-                      git_paths=located)
+        return _scope(base, base_source, unresolved if staged_only else f"commit-range:{base}...worktree", capture_errors, source)
     diff, errors = _diff_scope(repo, base, tree)
     return _scope(base, base_source, f"index-tree:{base[:12]}...{tree[:12]}" if staged_only
-                  else f"commit-range:{base[:12]}...worktree-snapshot", errors, source, tree, diff, git_paths=located)
+                  else f"commit-range:{base[:12]}...worktree-snapshot", errors, source, tree, diff)
 
 
 def _scope(
@@ -153,7 +147,6 @@ def _scope(
     candidate_source: str,
     candidate_tree: str = "",
     diff: dict[str, object] | None = None,
-    git_paths: dict[str, str] | None = None,
 ) -> dict[str, object]:
     return {
         "base_commit": base_commit,
@@ -163,5 +156,4 @@ def _scope(
         "errors": errors,
         "candidate_source": candidate_source,
         "candidate_tree": candidate_tree,
-        "git_paths": git_paths or {},
     }

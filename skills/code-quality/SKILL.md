@@ -15,6 +15,8 @@ For a first design, choose the cheapest credible design from the task, code and 
 
 Derive the work each result actually needs, reuse existing owners, and avoid repeating work that depends only on stored data. Attribute dominant cost to its real internal owner rather than wrapper pass-counts; patch size, a stored field, or an earlier design choice is not cost evidence. Keep measurement scripts frozen, read-only and invariant across trees, emit open-ended diagnostics unmapped, and check candidate residual work against the implementation and real caller cost.
 
+Rank outcomes in this order: correct required behavior; then the operational cost the caller pays (work, queries, scans, latency, payload, retries), which ratchets down on a bound case that distinguishes keeping the dominant work from removing it, with storage measured on the same workload; then structural simplicity, judged in review. Raw token or branch counts are never a downward ratchet: deleting help text, comments or type annotations lowers a count, not a cost.
+
 ## Seven principles
 
 ### 1. Minimal whole-system cost

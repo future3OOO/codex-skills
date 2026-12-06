@@ -22,7 +22,7 @@ from .case_runner import (
 )
 from .command_runner import case_command_identity, compact_case_command, emit_json as _emit_json, interruptible, parse_case_command
 from .repo_identity import RepoIdentity, resolve_repo_identity
-from .state_store import _EXECUTION, _candidate_matches, _git, active_candidate_tree, comparison_scope, is_test_path, tree_manifest, utc_timestamp
+from .state_store import _EXECUTION, _candidate_matches, _git, active_candidate_tree, comparison_scope, is_test_path, utc_timestamp
 from .workflow_documents import advisor_envelope
 from . import workflow_state as ws
 from .workflow_state import (
@@ -31,6 +31,7 @@ from .workflow_state import (
 )
 
 JsonObject = dict[str, object]
+CASE_KEY = re.compile(r"[0-9a-f]{32}")
 
 
 def _assert_digests(identity: RepoIdentity, command: str, scratch: str | None) -> dict[str, str]:
@@ -88,7 +89,7 @@ def _evaluate_assertions(identity: RepoIdentity, state: JsonObject, items: list[
             observed = {**digests, **{p: cr._read_digest(p) for p in expected.keys() - digests.keys()}}
             if observed != expected:
                 record(run, entry["id"], {"command": str(cmd_text), "key": "", "passed": False,
-                                          "error": "approved assertion input changed on disk; restore it or ask the advisor via tdd --reject"})
+                                          "error": "approved assertion input changed on disk; restore it or ask the advisor via tdd --dispute ITEM 'REASON'"})
                 continue
             digests = observed
         key, prior = key_for(cmd_text, digests, arms), (run.get("assertions") or {}).get(entry["id"])
@@ -438,7 +439,7 @@ def execute_verdict(identity: RepoIdentity, state: JsonObject, verdict: JsonObje
     retiring_any = any(cause.get("retires") for cause in causes)
     items, current = current_map(identity, state) if named or retiring_any else (None, None)
     current = current or {}
-    proved = behavior_map.item_keys(items or [], current.get("runs", []), named) if named else {}
+    mapped = {entry["id"] for entry in items or []}
     repair = verdict.get("repair")
     if repair is not None:
         if (path := Path(repair).resolve()).is_file() and not path.is_relative_to(identity.root):
@@ -498,10 +499,10 @@ def execute_verdict(identity: RepoIdentity, state: JsonObject, verdict: JsonObje
             lines.append({**item, "execution": {"kind": "claim"}, "material": False})
         elif item.get("quote") and " ".join(item["quote"].split()) not in request:
             report(item, "its quote is not in the request")
-        elif missing := [name for name in item.get("items", ()) if name not in proved]:
+        elif missing := [name for name in item.get("items", ()) if name not in mapped]:
             report(item, "it names no recorded map item: " + ", ".join(missing))
         elif "items" in item:
-            lines.append({**item, "execution": {"kind": "claim"}, "material": True, "proof": {name: proved[name] for name in item["items"]}})
+            lines.append({**item, "execution": {"kind": "claim"}, "material": True, "proof": list(item["items"])})
         elif item["id"] not in covered and item.get("decides") and not item.get("decision"):
             report(item, "a finding its input decides needs a cause and the repair, or the user's decision")
         elif item["id"] not in covered:
@@ -520,14 +521,13 @@ def apply_repair(identity: RepoIdentity, execution: JsonObject, reviewed: str) -
     except RuntimeError as exc:
         return f"not applied: {exc}"
     _EXECUTION.get()["candidates"].pop(identity.root, None)
-    ws.invalidate_after_edit(identity, None)
     return "applied to the checkout"
 
 
 @comparison_scope()
 def check_retained(identity: RepoIdentity, slug: str | None, workflow_id: str | None) -> JsonObject:
     """Check each retained observation on the current tree, restoring already-recorded results for this tree."""
-    state = _bound_instance_state(read_active(identity), slug, workflow_id)
+    state = _bound_instance_state(ws.read_workflow(identity), slug, workflow_id)
     tree, references = active_candidate_tree(identity), ws.finding_references(state)
     checked = state.get("retainedChecks", {}).get(tree)
     cached = evidence_document(identity, checked, restore_runs=False) or {}
@@ -676,7 +676,7 @@ def _retire_keys(items: list[JsonObject], runs: list[JsonObject], evaluation: Js
         ev_name = ev_by_key.get(key)
         if ev_name and evaluation[ev_name].get("measured"):
             if not behavior_map.has_saving(evaluation[ev_name]):
-                protected.append(f"{key}: measured workload (runIndex {evaluation[ev_name]['runIndex']}); replace with a covering case using tdd --correct")
+                protected.append(f"{key}: measured workload (runIndex {evaluation[ev_name]['runIndex']}); replace it with a covering case: tdd --case {key} 'NEW'")
                 continue
             ev = evaluation[ev_name]
             protected.append(f"{key}: protected earned saving on {ev['saving']['tree'][:12]} (runIndex {ev['runIndex']}, original {ev['saving']['original']}, best {ev['saving']['best']}) cannot be retired")
@@ -687,7 +687,7 @@ def _retire_keys(items: list[JsonObject], runs: list[JsonObject], evaluation: Js
             if len(kept) < len(case_runs):
                 removed_run = next(runs[idx] for idx in case_runs.values() if behavior_map.case_key(target_id, runs[idx]) == key)
                 if _protected_live(entry, removed_run):
-                    protected.append(f"{key}: measured workload (runIndex {removed_run['runIndex']}); replace with a covering case using tdd --correct")
+                    protected.append(f"{key}: measured workload (runIndex {removed_run['runIndex']}); replace it with a covering case: tdd --case {key} 'NEW'")
                     continue
                 entry["comparison"] = behavior_map.binding(proof, runs[max(kept.values())], kept) if kept else None
                 if entry["comparison"] is None:
@@ -700,6 +700,42 @@ def _retire_keys(items: list[JsonObject], runs: list[JsonObject], evaluation: Js
     return gone, protected
 
 
+def _case_entries(entries: list[tuple[bool, list[str]]], only: list[str]) -> tuple[list[list[str]], list[str] | None]:
+    """--case/--correct words in call order as additions [ITEM, COMMAND] and the last replacement [ITEMS, OLD?, NEW].
+    ITEM COMMAND adds; ITEM OLD COMMAND and ITEM:KEY COMMAND replace; ITEM:COMMAND adds; a lone ITEM or ITEM:KEY joins
+    the next itemless command; an itemless command binds under a sole --only item. --correct ITEM COMMAND replaces the
+    item's sole failing case, as recorded leads use it."""
+    items = lambda word: all(behavior_map.IDENTIFIER.match(name) for name in word.split(","))
+    adds, replacing, pending = [], None, None
+    for implicit, words in entries:
+        if len(words) > 3:
+            raise WorkflowError(f"--case takes ITEM[,ITEM] [OLD] COMMAND: {words[0]!r} is followed by {len(words) - 1} values")
+        head, colon, tail = words[0].partition(":")
+        keyed = bool(colon and items(head) and CASE_KEY.fullmatch(tail))
+        if len(words) == 1 and (keyed or items(words[0])):
+            pending = (head, words[0], implicit) if keyed else (words[0], None, implicit)
+            continue
+        if len(words) == 3:
+            item, old, command = words
+        elif len(words) == 2:
+            (item, old), command = ((head, words[0]) if keyed else (words[0], pending[1] if pending and pending[0] == words[0] else None)), words[1]
+            implicit = implicit or bool(pending and pending[0] == item and pending[2])
+        elif colon and (head == "-" or items(head)) and tail.strip():
+            item, old, command = head, None, tail
+        elif pending or len(only) == 1:
+            (item, old, implicit), command = (pending if pending else (only[0], None, implicit)), words[0]
+        else:
+            raise WorkflowError(f"--case needs the case's item, or - for none, before its command: {words[0]!r} names none")
+        pending = None
+        if old or implicit:
+            replacing = [item, *([old] if old else []), command]
+        else:
+            adds.extend([name, command] for name in item.split(","))
+    if pending:
+        raise WorkflowError(f"--case {pending[1] or pending[0]} needs the command that replaces or binds it")
+    return adds, replacing
+
+
 @interruptible()
 @comparison_scope()
 def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
@@ -708,6 +744,9 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
     class Forms(argparse.HelpFormatter):
         def _format_args(self, action, default_metavar):
             return action.metavar if isinstance(action.metavar, str) and action.nargs == "+" else super()._format_args(action, default_metavar)
+    class Entry(argparse.Action):  # --case and --correct share one grammar; their order joins a lone item to its command
+        def __call__(self, parser, namespace, words, option_string=None):
+            namespace.case.append((option_string == "--correct", words))
     parser = argparse.ArgumentParser(prog="workflow tdd", description="Compare and record probes; the reviewer records its verdict from its checkpoint command",
                                      epilog=binds.__doc__, formatter_class=Forms)
     parser.add_argument("--repo", "--cwd", dest="repo", default=".")
@@ -716,32 +755,25 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
     parser.add_argument("--expected-candidate-tree")
     parser.add_argument("--tdd-evidence", default=argparse.SUPPRESS)
     parser.add_argument("--verdict", help="reviewer verdict (complete or incomplete) from checkpoint")
-    parser.add_argument("--report", action="append", default=[], help="reason for --retire/--reject, or cause for --as final")
+    parser.add_argument("--report", action="append", default=[], help="reason for --retire, or cause for --as final")
     parser.add_argument("--change", help="with --as final: unified diff outside the checkout")
-    parser.add_argument("--reject", action="append", nargs="+", default=[], metavar="ID ['COMMAND']", help="reject a final finding, decline a measured item, or withdraw")
+    parser.add_argument("--dispute", action="append", nargs="+", default=[], metavar="ID 'REASON' ['COMMAND']",
+                        help="reject a final or decision finding, or decline a measured item to its advisor; COMMAND's output disproves its premise")
+    parser.add_argument("--reject", action="append", nargs="+", default=[], metavar="EVIDENCE:ID=REASON", help="with --as review: withdraw an observation")
     parser.add_argument("--retire", action="append", nargs="+", default=[], metavar="CASE [CASE ...] | ITEM COMMAND", help="retire recorded cases by caseKey or item+command")
     parser.add_argument("--as", dest="author", choices=("review", "final"), help="reviewer verdict/withdrawal or final advisor cause recording")
     parser.add_argument("--input", help="with --as review --verdict: verdict JSON file")
-    parser.add_argument("--behavior-id", action="append", nargs="+", default=[], metavar="ITEM", help="map item(s) for trailing command or selective replay")
-    parser.add_argument("--case", action="append", nargs="+", default=[], metavar="ITEM[,ITEM] COMMAND | ITEM:COMMAND", help="additive case declaration; '-' is unbound")
+    parser.add_argument("--only", "--behavior-id", dest="behavior_id", action="append", nargs="+", default=[], metavar="ID",
+                        help="replay these map items, or rerun these findings' and causes' tests on the current tree")
+    parser.add_argument("--case", "--correct", dest="case", action=Entry, nargs="+", default=[], metavar="ITEM[,ITEM] [OLD] COMMAND",
+                        help="bind COMMAND under ITEM, replacing OLD (a case key or command) when named; ITEM:COMMAND and ITEM:KEY COMMAND "
+                             "also work; a new ITEM is a preservation item; '-' binds none; --correct ITEM COMMAND replaces its one failing case")
     parser.add_argument("--support", action="append", default=[], help="in-checkout test file overlaid on candidate bytes")
-    parser.add_argument("--correct", action="append", nargs="+", default=[], metavar="ITEM[,ITEM] [DECLARATION] COMMAND", help="replace explicit OLD, exact match, or sole non-holding binding")
-    args = parser.parse_args(values[:dash])
+    args, extra = parser.parse_known_args(values[:dash])
+    if any(word.startswith("-") for word in extra):
+        parser.error("unrecognized arguments: " + " ".join(extra))
     args.behavior_id = [name for group in args.behavior_id for word in group for name in word.split(",") if name]
-    parsed_cases = []
-    for words in args.case:
-        if len(words) > 2:
-            raise WorkflowError(f"--case takes its command as one value after the item: {words[0]!r} is followed by {len(words) - 1}")
-        if len(words) == 1:
-            item, colon, written = words[0].partition(":")
-            if not (colon and written.strip() and (item == "-" or all(map(behavior_map.IDENTIFIER.match, item.split(","))))):
-                raise WorkflowError(f"--case needs the case's item, or - for none, before its command: {words[0]!r} names none")
-            words = [item, written]
-        parsed_cases.extend([item, words[1]] for item in words[0].split(","))
-    args.case = parsed_cases
-    if any(len(words) not in (2, 3) for words in args.correct):
-        raise WorkflowError("--correct takes an item, an optional OLD command, and the NEW command")
-    args.correct = args.correct[-1] if args.correct else None
+    args.case, args.correct = _case_entries([*args.case, *((False, [word]) for word in extra)], args.behavior_id)
     if len(args.behavior_id) > 1 and values[dash + 1:]:
         raise WorkflowError("one Behavior Map item per case command")
     command = values[dash + 1:]
@@ -751,10 +783,11 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
         raise WorkflowError("tdd requires recorded preflight evidence")
     slug, workflow_id = state["slug"], state["workflowId"]
     scratch = scratch_path(identity, state)
-    if args.reject and not args.author:
-        if any((command, args.case, args.retire, args.change, args.verdict, args.behavior_id)):
-            raise WorkflowError("a rejection call carries only --reject ID ['COMMAND'] and --report 'REASON'")
-        emit(_reject(identity, state, args.reject, " ".join(args.report).strip() or None))
+    disputes = args.dispute or [[words[0], " ".join(args.report), *words[1:]] for words in args.reject if not args.author]
+    if disputes:
+        if args.author or any(len(words) not in (2, 3) for words in disputes) or any((command, args.case, args.correct, args.retire, args.change, args.verdict, args.behavior_id)):
+            raise WorkflowError("a dispute call carries only --dispute ID 'REASON' ['COMMAND'], one per disputed id")
+        emit(_reject(identity, ws.read_workflow(identity), disputes))
         return 0
     if args.author:
         recording = args.author == "final"
@@ -799,7 +832,7 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
         state, evidence = ws.commit_findings(identity, slug, workflow_id, document, execution) if not unusable and (document["findings"] or args.verdict) else (state, None)
         applied = None
         if not recording and (applied := apply_repair(identity, execution, candidate)):
-            state = read_active(identity)
+            state = ws.read_workflow(identity)
         receipt = operation_receipt(state, identity, kind="tdd", obligations=False,
                                     **({"repair": applied} if applied else {}),
                                     **({"notRecorded": unusable} if unusable else {}))
@@ -834,13 +867,27 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
                 receipt["paths"] = paths
         _emit_json(receipt)
         return 0
-    if args.case and (command or args.behavior_id):
+    if args.case and command:
         raise WorkflowError("use repeated --case entries or one trailing command")
     _execution_cache(identity, state)
     recorded, current = current_map(identity, state)
     items = update if update is not None else recorded
     if items is None:
         raise WorkflowError("tdd requires a recorded probe list")
+    known = {entry["id"] for entry in items}
+    if named := [name for name in args.behavior_id if name not in known]:  # findings and causes: their items, or their own tests
+        refs = {ref["id"]: entry for entry in state.get("findingStates", ()) for ref in ({"id": entry["findingId"]}, *entry.get("observations", ()))}
+        if unknown := [name for name in named if name not in refs]:
+            raise WorkflowError("unknown Behavior Map item or finding: " + ", ".join(unknown))
+        args.behavior_id = list(dict.fromkeys([*(name for name in args.behavior_id if name in known),
+                                               *(item for name in named for item in refs[name].get("proof", ()) if item in known)]))
+        if not (args.behavior_id or args.case or args.correct or command):
+            state = check_retained(identity, slug, workflow_id)
+            status = {entry["findingId"]: entry["status"] for entry in state.get("findingStates", ())}
+            pending = {row["findingId"]: row for row in ws.open_findings(identity, state)}
+            emit({**operation_receipt(state, identity, kind="tdd"), "cases": [
+                pending.get(found) or {"findingId": found, "status": status.get(found)} for found in dict.fromkeys(refs[name]["findingId"] for name in named)]})
+            return 0
     signature = json.dumps(recorded, sort_keys=True)
     runs = list((current or {}).get("runs", []))
     evaluation = behavior_map.evaluation_map(state, current)
@@ -896,7 +943,7 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
                 args.case.append([identifier, corrected])
     frozen_signature = json.dumps(evaluation, sort_keys=True)
     candidate = active_candidate_tree(identity)
-    before = tree_manifest(identity) if tree_before is None else tree_before
+    before = candidate if tree_before is None else tree_before
     original = _git(identity, "rev-parse", f"{state['passStartOid']}^{{tree}}").decode().strip()
     retired = behavior_map.retired_keys(state)
     # Reconcile superseded bindings BEFORE scheduling any arms so obsolete setups never launch or linger.
@@ -930,6 +977,10 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
             if names - eligible:
                 raise WorkflowError("recorded replay support must name a captured test or command input; supply a command to capture new support")
             selected = [(entry, support_overrides[probe["runIndex"]], is_live) for entry, probe, is_live in selected]
+    created = list(dict.fromkeys(name for name, _ in specs if name and name not in known))
+    for name in created:  # a new item is the lead's standalone preservation probe
+        items.append(behavior_map.validate_items([{"id": name, "kind": "preservation", "behavior": "the original's results of its cases stay unchanged",
+                                                   "seam": next(value for owner, value in specs if owner == name)}], allow_runtime=False)[0])
     inventory = _probe_files([], identity, args.support or []) if specs or drafted else None
     refused, asked, captures, captured_pairs = [], [], {}, set()
     for identifier, value in dict.fromkeys([*specs, *drafted]):
@@ -953,6 +1004,9 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
         captured_pairs.add((identifier, value))
         selected.append((entry, captured, entry is not None))
         asked += [captured] if (identifier, value) in specs else []
+    for name in created:  # a new item stands only on a captured case
+        if not any(owner == name for owner, _ in captured_pairs):
+            items.remove(behavior_map.item(items, name))
     verified_correct = [key for key, pair in correct_retire.items() if pair in captured_pairs]
     if plain_correct := [key for key in verified_correct if key not in prot_keys]:
         gone.extend(_retire_keys(items, runs, evaluation, plain_correct)[0])
@@ -1116,14 +1170,16 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
     recorded_runs.update(((case["id"], case["comparison"]["runIndex"]), (case, case["comparison"])) for case in cases)
     shown_runs = {**{k: pair for k, pair in recorded_runs.items() if pair[1]["candidateTree"] == candidate},
                   **{("-", run["runIndex"]): (None, run) for (owner, probe, _), run in zip(selected, compared) if owner is None and id(probe) in asked_ids}}
-    listed, failing, merged = set(), False, {}
+    listed, failing, merged, divergent = set(), False, {}, []
     diagnostic = True
     for pair_key, (entry, run) in shown_runs.items():
         owner_id = entry["id"] if entry is not None else "-"
         key, source = behavior_map.case_key(owner_id, run), run["command"]
         row = {"caseKey": key, "exits": [arm["exitCode"] for arm in run["arms"]]}
         if run.get("counts"):
-            row["counts"] = run["counts"]
+            row.update(counts=run["counts"], work=behavior_map.comparison_view(run)["work"])
+        if divergence := behavior_map.proxy_divergence(run, owner_id) if entry is not None else None:
+            divergent.append(divergence)
         errors, failure = _unexpected(entry, run, baseline)
         if run.get("differs") and (refs := run.get("resultRefs")):
             row["resultRefs"] = refs
@@ -1141,16 +1197,17 @@ def _run_tdd(values: list[str], *, update: list[JsonObject] | None = None,
             failing = True
             rows.append((row, run))
             listed.add(pair_key)
-        elif run.get("bindingError") or pair_key in called:
+        elif run.get("bindingError") or pair_key in called or divergence:
             rows.append((row, run))
             listed.add(pair_key)
     receipt = operation_receipt(state, identity, kind="tdd", readiness=readiness, obligations=not selected_only,
                                 otherCases=len(recorded_runs.keys() - listed),
+                                **({"proxyDivergence": list(dict.fromkeys(divergent))} if divergent else {}),
                                 **({"retired": [done["caseKey"] for done in gone]} if gone else {}),
                                 **({"protected": list(dict.fromkeys(protected_retire))} if protected_retire else {}),
                                 **({"unmatched": missing} if (missing := [key for key in dict.fromkeys(args.retire) if key not in retiring]) else {}))
     code = 2 if refused or any(run.get("bindingError") for _, run in shown_runs.values()) else 1 if failing else 0
-    if update is None and not any((code, receipt.get("open"), specs, args.behavior_id, args.retire, args.correct, args.support)):
+    if update is None and not any((code, receipt.get("open"), specs, args.behavior_id, args.retire, args.correct, args.support, rows)):
         receipt["cases"] = []
     else:
         grouped = {}
@@ -1283,7 +1340,7 @@ def map_update(identity: RepoIdentity, state: JsonObject, value: object) -> Json
             locked = bound | {field for field in behavior_map.READING_FIELDS if prior.get(field)}
             if changed := [field for field in sorted(locked) if field in entry and norm(entry[field]) != norm(prior.get(field))]:
                 return _lead_reply(identity, state, reused=True,
-                                   kept=[f"{name} is approved ({', '.join(changed)} locked): edit the code or its test and rerun tdd; tdd --reject {name} asks its advisor to change the requirement"])
+                                   kept=[f"{name} is approved ({', '.join(changed)} locked): edit the code or its test and rerun tdd; tdd --dispute {name} 'REASON' asks its advisor to change the requirement"])
     scratch = scratch_path(identity, state)
     declared = [entry for entry in incoming if isinstance(entry.get("cases"), list)]
     if declared:
@@ -1309,13 +1366,10 @@ def map_update(identity: RepoIdentity, state: JsonObject, value: object) -> Json
         if "runIndex" in (prior or {}).get("comparison", {}):
             entry["comparison"] = {**prior["comparison"], "obligation": prior["comparison"].get("obligation", behavior_map.obligation(prior))}
     kept = [name for name in value.get("removed", []) if name in added]
-    notice = {"kept": [f"{name} stays: an approved obligation remains bound; a measured rejection uses tdd --reject {name}" for name in kept]} if kept else {}
+    notice = {"kept": [f"{name} stays: an approved obligation remains bound; tdd --dispute {name} 'REASON' declines a measured one" for name in kept]} if kept else {}
     if items == previous and not superseded:
         return {**_lead_reply(identity, state, reused=True), **notice}
-    try:
-        before = tree_manifest(identity)
-    except RuntimeError as exc:
-        raise WorkflowError(str(exc)) from exc
+    before = active_candidate_tree(identity)
     document = {"workflowId": state["workflowId"], "slug": state["slug"], "kind": "comparison",
                 "behaviorMap": items, "runs": runs, "updatedAt": utc_timestamp(),
                 **({"retired": current["retired"]} if (current or {}).get("retired") else {})}
@@ -1366,7 +1420,7 @@ def release(identity: RepoIdentity, state: JsonObject, draft: JsonObject, intake
                       release={"released": released, "decided": set(edits), "intake": intake}, finding_updates=finding_updates)[0]
 
 
-def _reject(identity: RepoIdentity, state: JsonObject, requests: list[list[str]], reason: str | None) -> JsonObject:
+def _reject(identity: RepoIdentity, state: JsonObject, requests: list[list[str]]) -> JsonObject:
     """Reject a final finding or decline explicitly named measured map items with a compact settlement receipt."""
     all_items, current = current_map(identity, state)
     items = {entry["id"]: entry for entry in all_items or [] if entry["id"] in state.get("measuredItems", [])}
@@ -1379,11 +1433,11 @@ def _reject(identity: RepoIdentity, state: JsonObject, requests: list[list[str]]
     def resolve(name: str, explicit: str) -> tuple[str, str]:
         cmd = keyed.get(explicit, explicit)
         return (name.rpartition(":")[0], cmd or keyed[name]) if name in keyed else (name, cmd or (str(by_item_cmd.get(name) or (items[name].get("cases") or [""])[0]) if name in items else ""))
-    raw_commands = [resolve(name, (words[0] if len(words) == 1 else shlex.join(words)).strip())
-                    for target, *words in requests for name in target.split(",")]
-    commands = dict(raw_commands).items()
+    commands = {resolved: (cmd, reason_text.strip() or None)
+                for target, reason_text, *words in requests for name in target.split(",")
+                for resolved, cmd in (resolve(name, (words[0] if len(words) == 1 else shlex.join(words)).strip()),)}
     refuse = lambda why, **fields: rows.append({"target": target, **fields, "open": why})
-    for target, command in commands:
+    for target, (command, reason) in commands.items():
         item = items.get(target)
         if not item and target not in findings:
             refuse("no measured map item or final finding has this id")
@@ -1391,8 +1445,8 @@ def _reject(identity: RepoIdentity, state: JsonObject, requests: list[list[str]]
         target = target if item else findings[target]["findingId"]
         record = {"target": target, **({"kind": "item", "status": "pending"} if item else {"kind": "finding"}), **({"reason": reason} if reason else {})}
         if not command and (item or not reason):
-            refuse(f"{target} has no recorded case; pass tdd --reject {target} 'COMMAND' to run the measurement" if item
-                   else f"tdd --reject {target} 'COMMAND' runs a command that disproves its premise; --report 'REASON' gives the user rule or decision instead")
+            refuse(f"{target} has no recorded case; pass tdd --dispute {target} 'REASON' 'COMMAND' to run the measurement" if item
+                   else f"tdd --dispute {target} 'REASON' 'COMMAND' runs a command that disproves its premise; without a command the reason gives the user's rule or decision")
             continue
         if command:
             output, err = measured(identity, command, target if item else None, strict=False, scratch=scratch)
@@ -1408,7 +1462,7 @@ def _reject(identity: RepoIdentity, state: JsonObject, requests: list[list[str]]
         state = ws.commit_rejections(identity, state["slug"], state["workflowId"], records)
         if any(record["kind"] == "item" for record in records):
             consult = subprocess.run(shlex.split(ws.next_operation(identity, state)["command"]), cwd=identity.root, capture_output=True, text=True, check=False)
-            state = read_active(identity)
+            state = ws.read_workflow(identity)
             if (scope := _EXECUTION.get()) is not None:
                 scope["samples"].clear()
             if consult.returncode:

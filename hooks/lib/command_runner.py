@@ -95,7 +95,7 @@ def parse_case_command(
         _PARSED_CACHE[(identity.root, "" if "$" not in bound else effective_scratch, bound)] = cached
     words, leading, env_pos, assignments, bound = cached
     if "WORKFLOW_CASE" in assignments:
-        raise ValueError(f"WORKFLOW_CASE is retired: {bound}: tdd --correct its items to a command that prints WORKFLOW_RESULT=<JSON> and WORKFLOW_METRICS=<JSON counts by item id>")
+        raise ValueError(f"WORKFLOW_CASE is retired: {bound}: replace it (tdd --case CASEKEY 'NEW') with a command that prints WORKFLOW_RESULT=<JSON> and WORKFLOW_METRICS=<JSON counts by item id>")
     if require and env_pos == len(words):
         raise ValueError("probe command must name an executable")
     return words, words[leading:], dict(assignments), bound

@@ -187,7 +187,7 @@ ADVISOR_SHAPES = {
 RECORD_SHAPES = {
     "preflight": f'{{"authoritativeContract":"text","items":[{ITEM_SHAPE}]}}',
     "advisor-result": "; ".join(f"{stage}: {ADVISOR_SHAPES[stage]}" for stage in ("preflight", "final")),
-    "tdd-map": f'{{"items":[{ITEM_SHAPE}],"removed":["BM_X"]}}; use tdd --case or --correct for case-only changes; approved requirements stay locked',
+    "tdd-map": f'{{"items":[{ITEM_SHAPE}],"removed":["BM_X"]}}; use tdd --case for case-only changes; approved requirements stay locked',
 }
 
 
@@ -317,10 +317,7 @@ def graph_evidence_document(
     source_root: str,
     canonical_source_repo: str | None,
     snapshot: JsonObject | None = None,
-    snapshot_gap: str | None = None,
 ) -> JsonObject:
-    if snapshot is not None and snapshot_gap is not None:
-        raise ValueError("a snapshot binding and a snapshot gap are mutually exclusive")
     packet = load_json(path, label="packet")
     real_root = os.path.realpath(source_root)
     target = packet.get("target_state") if isinstance(packet.get("target_state"), dict) else {}
@@ -382,31 +379,4 @@ def graph_evidence_document(
         "advisorProjection": projection,
         "recordedAt": utc_timestamp(),
     }
-    if snapshot is not None:
-        document["gateContext"] = {
-            "base": str(snapshot["base"]).strip(),
-            "candidate": str(snapshot["candidate"]).strip(),
-            "repo": str(gitnexus.get("repo") or ""),
-        }
-    elif snapshot_gap is not None:
-        if not _text(snapshot_gap):
-            raise ValueError("a snapshot gap requires its measured reason")
-        document["gateContextGap"] = snapshot_gap.strip()
     return document
-
-
-
-
-def quality_candidates(report: JsonObject) -> list[str]:
-    lines = []
-    for finding in report.get("findings", []):
-        if finding.get("status") != "finding" or finding.get("region", {}).get("scope") == "evaluation":
-            continue
-        regions = finding.get("region", {}).get("regions") or [region for group in finding.get("evidence", {}).get("duplicates", []) for region in group["regions"]]
-        if not regions:
-            continue
-        locations = sorted({str(region["path"]) + ":" + str(region["displayLine"]) for region in regions})
-        rules = finding.get("matchingRules") or [{"ruleId": finding["ruleId"]}]
-        matched = sorted({rule["ruleId"] + (":" + rule["evidenceClass"] if rule.get("evidenceClass") else "") for rule in rules})
-        lines.append("[" + finding["findingId"] + "] " + " <> ".join(locations) + " — " + ", ".join(matched))
-    return lines

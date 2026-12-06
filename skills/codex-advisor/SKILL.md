@@ -17,8 +17,9 @@ checking preservation against executed original results and challenging change e
 The advisor derives required work and outcomes using the proposed owners and reuse
 paths as inputs, profiles on a frozen read-only workload, applies all edits directly in
 `draft`, and returns `approved` in one consultation so the wrapper publishes the approved map
-and starts ready baselines in that same lead call. Schema or case-qualification errors hold
-the merged draft and retry in-turn on the same session without a second round. `--reconsult`
+and starts ready baselines in that same lead call. Derivable fields (`basis`, `seam`,
+`expected`) are filled in; a case that cannot start or measure holds the merged draft for one
+in-turn correction on the same session, and any other error ends the consult. `--reconsult`
 resumes the preflight session only for post-preflight measured-item declines (changing or
 removing an agreed requirement); unchanged requirements settle mechanically in TDD. A resumed
 consult carries only the sections whose content changed, ignoring tree, run and evidence ids,

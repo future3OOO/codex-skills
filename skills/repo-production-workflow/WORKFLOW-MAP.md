@@ -15,10 +15,10 @@ completeness. The request and original operations govern preserved behavior.
 
 ## Hook roles
 
-Hook behavior belongs to the configured scripts in `hooks/`; inspect that owner
-when a hook and a receipt disagree. Do not maintain a second readiness rule here.
-Edit observation can invalidate evidence; it cannot replace comparison execution
-or an independent judgment.
+The only hook is the read-only `SessionStart(compact)` re-arm, which prints the
+pass's summary. Nothing observes edits: every read of the pass judges its evidence
+against the live candidate tree, so an edit that changes a reviewable path reopens
+the steps whose tree it changed.
 
 ## Delivery is separate
 

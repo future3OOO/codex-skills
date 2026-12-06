@@ -73,7 +73,7 @@ Related corrections stay in this pass; reuse untouched proof.
 
 ### 6. Exercise the first decisive slice
 
-Run `tdd --behavior-id ITEM [ITEM ...]` (or `tdd`) on the smallest decisive public behavior before editing (AGENTS.md Real-Seam proof / Attack probes first), reusing its recorded baseline across edits.
+Run `tdd --only ITEM [ITEM ...]` (or `tdd`) on the smallest decisive public behavior before editing (AGENTS.md Real-Seam proof / Attack probes first), reusing its recorded baseline across edits.
 
 ### 7. Production code
 
@@ -94,8 +94,8 @@ candidate. Follow the receipt for stale comparisons, failed checks and continuat
 
 ### 10. Delegate code review
 
-When verification passes and its receipt says `code-review`, delegate immediately: the
-host runs no other call first. Afterwards reopen work only for a specific uncovered
+When verification passes and its receipt says `code-review`, delegate immediately and
+make no other call first. Afterwards reopen work only for a specific uncovered
 outcome or an invalidated result, reusing current test and performance evidence.
 
 Before final advisor review, obtain independent `code-review` of the original
@@ -161,8 +161,8 @@ Missing or corrupt workflow state is pending, never success. A genuinely unavail
 preflight advisor is recorded `unavailable` with the measured reason and approves nothing;
 final review has no such exception.
 Incoming findings can be recorded while verification is pending; that receipt
-does not certify review. [Hook roles](WORKFLOW-MAP.md#hook-roles) owns edit observation
-and documentation exceptions. Use the task repository as the tool workdir.
+does not certify review. Readiness is judged when state is read ([hook roles](WORKFLOW-MAP.md#hook-roles)).
+Use the task repository as the tool workdir.
 
 Locate the file or symbol first; read the returned path, never a filename inferred
 from its concept. Retain that owner path with its supported command across resumes.

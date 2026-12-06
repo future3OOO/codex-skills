@@ -19,8 +19,7 @@ The project is the source of truth; the estate is an install artifact.
 - `skills/` — custom skills, one directory per skill. Codex-only extras that
   do not exist upstream: `codex-advisor` (the codex-side advisor name),
   `frontend-design`, `setup-pre-commit`, `.system/` is excluded.
-- `hooks/` — lifecycle hooks (workflow state lib, quality gate, discipline
-  re-arm).
+- `hooks/` — the workflow state lib and the read-only compaction re-arm hook.
 - `hooks.json` — managed hook entries; install merges them into the live
   `~/.codex/hooks.json` without dropping entries it does not own (the
   GitNexus hook stays live-managed).
@@ -113,9 +112,8 @@ selected paths and backup location; run the relevant existing probe against the
 installed entrypoint. Leave other estate paths unchanged.
 
 Update `hooks/` and `skills/` together when a change migrates the workflow ledger:
-the first new-estate read migrates it, and an old post-edit hook
-(`code-quality-gate.py`) then exits 1 with a traceback, where the old CLI refuses
-by name.
+the first new-estate read migrates it, where the old CLI refuses by name.
+`install.sh` retires the per-tool hooks earlier estates registered.
 
 ### Advisor estate
 
@@ -181,8 +179,7 @@ Diverged files (manual merge — sync will not overwrite):
   `spawn_agent`/`agent_type` subagent policy, RCF path)
 - `config.toml` / `hooks.json` — TOML config and live-managed hook entries
 - `README.md`, `install.sh`, `decisions.md`, `mcp_config.json`
-- `hooks/lib/hook_input.py` — codex payload dialect (`apply_patch` patch
-  headers, `Bash` write-target detection)
+- `hooks/lib/hook_input.py` — codex payload dialect (`cwd`, `working_directory`)
 - `skills/codex-advisor/` — codex's own advisor skill (upstream's
   `codex-advisor` is the same role under the other harness's name)
 - `skills/code-review/SKILL.md` — codex delegate frontmatter
@@ -208,17 +205,13 @@ Codex fires the full Claude event set with the same payload contract
 `tool_use_id`, `source`) and the same output envelope
 (`hookSpecificOutput.additionalContext`). Differences that matter:
 
-- Edit surfaces: `apply_patch` carries the patch text in
-  `tool_input.command`; writes through shell arrive as `Bash` with the
-  command in `tool_input.command`. Gate matchers must cover both.
 - `SessionStart` matchers filter `source` directly: `startup|resume|compact|clear`.
-- A shell call is handed back to the model after at most 30 s and no hook
-  fires for the polls that follow (`write_stdin`, `wait`). An MCP tool call
-  returns when the tool does, so workflow commands other than `begin` run
-  through the `workflow` server's one tool
+- No workflow hook observes edits: readiness is decided when the workflow reads
+  its state. A shell call is handed back to the model after at most 30 s; an MCP
+  tool call returns when the tool does, so workflow commands run through the
+  `workflow` server's one tool
   (`skills/repo-production-workflow/scripts/workflow_tool.py`), which
-  `install.sh` registers as a direct tool. Hooks matched on `Bash` do not fire
-  for it.
+  `install.sh` registers as a direct tool.
 - Hooks require trust approval (`/hooks`, or `--dangerously-bypass-hook-trust`
   for automation).
 

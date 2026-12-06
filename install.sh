@@ -54,7 +54,8 @@ def expand(value):
 managed = expand(json.loads(Path(sys.argv[1]).read_text())["hooks"])
 ours = {h.get("command") for gs in managed.values() for g in gs for h in g.get("hooks", [])}
 ours.update(f"{run} {prefix}/hooks/{script}" for prefix in (home + "/.codex", str(live_path.parent)) for run, script in (
-    ("python3", "rcf-intake-gate.py"), ("sh", "workflow-command.sh"), ("sh", "workflow-command.sh answered")))
+    ("python3", "rcf-intake-gate.py"), ("python3", "code-quality-gate.py"), ("python3", "review-handoff.py"),
+    ("sh", "workflow-command.sh"), ("sh", "workflow-command.sh answered")))
 
 for event, groups in live.setdefault("hooks", {}).items():
     for group in groups:
@@ -63,9 +64,10 @@ for event, groups in live.setdefault("hooks", {}).items():
 for event, groups in managed.items():
     live["hooks"].setdefault(event, []).extend(groups)
 live_path.write_text(json.dumps(live, indent=2) + "\n")
-for script in ("rcf-intake-gate.py", "workflow-command.py", "workflow-command.sh"):
+for script in ("rcf-intake-gate.py", "code-quality-gate.py", "review-handoff.py", "workflow-command.py", "workflow-command.sh"):
     (live_path.parent / "hooks" / script).unlink(missing_ok=True)
-shutil.rmtree(Path(os.environ.get("CODEX_WORKFLOW_STATE_ROOT") or live_path.parent / "state") / "_running", ignore_errors=True)
+for retired in ("_running", "_advisories", "_handoff"):  # sidecars of retired hooks
+    shutil.rmtree(Path(os.environ.get("CODEX_WORKFLOW_STATE_ROOT") or live_path.parent / "state") / retired, ignore_errors=True)
 PY
 
 # config.toml: append the GitNexus MCP server and the workflow's blocking tool if absent: a

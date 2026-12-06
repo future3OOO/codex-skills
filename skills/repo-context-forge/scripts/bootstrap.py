@@ -375,46 +375,30 @@ def _overlay_mismatch(root: Path, analysis_repo: Path, head_sha: str, tree: str)
     return ""
 
 
-def _snapshot_binding(
-    root: Path,
-    packet_path: Path,
-    tree_before: str,
-) -> tuple[dict[str, str] | None, str]:
-    """The measured claim "this analysis covered snapshot tree T", or its gap.
+def _snapshot_binding(root: Path, packet_path: Path, tree_before: str) -> dict[str, str] | None:
+    """The measured claim "this analysis covered snapshot tree T", or None.
 
     The binding is asserted only from measurements taken here: the source tree
     held still across the producer run, the packet's base ref resolves, and the
-    analysis worktree demonstrably materialized the snapshot. Anything less
-    records the named gap instead — the gate then reports the honest absence.
+    analysis worktree demonstrably materialized the snapshot. The advisor
+    projection must then name that tree; anything less leaves it unchecked.
     """
     tree_after, failure = _worktree_snapshot(root)
-    if failure:
-        return None, f"snapshot capture failed after the producer run: {failure}"
-    if tree_after != tree_before:
-        return None, (
-            "the worktree changed during the producer run "
-            f"({tree_before[:12]} then {tree_after[:12]})"
-        )
+    if failure or tree_after != tree_before:
+        return None
     try:
         packet = json.loads(packet_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        return None, f"the machine packet could not be read: {exc}"
+    except (OSError, ValueError):
+        return None
     target = packet.get("target_state") if isinstance(packet, dict) else None
     target = target if isinstance(target, dict) else {}
-    head_sha = str(target.get("head_sha") or "")
-    analysis_repo = str(target.get("analysis_repo") or "")
-    base_ref = str(target.get("base_ref") or "")
-    if not head_sha or not analysis_repo:
-        return None, "the packet names no analyzed head or analysis worktree"
-    if not base_ref:
-        return None, "the packet names no base ref to declare the evidence against"
+    head_sha, analysis_repo, base_ref = (str(target.get(key) or "") for key in ("head_sha", "analysis_repo", "base_ref"))
+    if not (head_sha and analysis_repo and base_ref):
+        return None
     base_sha, failure = _git(root, "rev-parse", "--verify", f"{base_ref}^{{commit}}")
-    if failure:
-        return None, f"the packet base ref does not resolve to a commit: {base_ref}"
-    mismatch = _overlay_mismatch(root, Path(analysis_repo), head_sha, tree_before)
-    if mismatch:
-        return None, mismatch
-    return {"base": base_sha.strip(), "candidate": tree_before}, ""
+    if failure or _overlay_mismatch(root, Path(analysis_repo), head_sha, tree_before):
+        return None
+    return {"base": base_sha.strip(), "candidate": tree_before}
 
 
 def main(argv: list[str]) -> int:
@@ -429,7 +413,7 @@ def main(argv: list[str]) -> int:
         )
     revalidate = "--revalidate" in argv
     if revalidate:
-        # Fast post-intake revalidation (issue #182): the typed gate needs a
+        # Fast post-intake revalidation (issue #182): an advisor checkpoint needs a
         # candidate-bound graph projection, not another SoulForge map build.
         # These wrapper-owned refusals run before the producer-existence
         # check, so they hold in every environment — CI without the producer
@@ -541,10 +525,7 @@ def main(argv: list[str]) -> int:
         code = _run_producer([*args, "--packet-json-out", str(packet)])
         if code != 0:
             return code
-        if capture_failure:
-            snapshot, snapshot_gap = None, f"snapshot capture failed: {capture_failure}"
-        else:
-            snapshot, snapshot_gap = _snapshot_binding(Path(identity.root), packet, tree_before)
+        snapshot = None if capture_failure else _snapshot_binding(Path(identity.root), packet, tree_before)
         try:
             commit_evidence_phase(
                 identity,
@@ -558,7 +539,6 @@ def main(argv: list[str]) -> int:
                     source_root=str(identity.root),
                     canonical_source_repo=canonical_repo_identity(Path(identity.root)),
                     snapshot=snapshot,
-                    snapshot_gap=snapshot_gap or None,
                 ),
             )
             payload = json.loads(packet.read_text(encoding="utf-8"))

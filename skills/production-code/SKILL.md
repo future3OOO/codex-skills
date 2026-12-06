@@ -21,7 +21,6 @@ telemetry needs no action.
   batched direct probe; these standards govern which observed changes are authorized.
   Exercise cross-owner recovery through its real owner and independently observe the durable
   continuation when that responsibility is affected.
-- For a duplicate or owner-competition warning, keep one owner and delete the copies or competing surface, or call the survivor; one left unresolved is unfinished work. For owner-competition warnings, inspect the named regions' callers/callees with GitNexus MCP or local search before deciding; distinct authorities, real adapters, and genuinely different lifecycles are the legitimate negative cases the disposition contract records.
 - Treat the gate as changed-scope evidence, not as a substitute for the repo's own lint, typecheck, tests, build, and domain-specific quality gates.
 - Reconcile closure through the Lowest-Cost Implementation Decision. Compare the final diff against the preflight module shape; delete or inline shallow wrappers/helpers and verify tests cross the public interface.
 - Do not mark work done while blockers, follow-ups, dead-letter gaps, retry gaps, or state-regression risks remain.
@@ -61,7 +60,7 @@ with observed outcomes; behavior the requested operation does not run through st
 [implementation loop](#execution-checklist) tests the responsibilities exposed by
 the actual edit before independent review.
 
-Use the request/map already in context; load missing evidence once at implementation entry and refresh only on material change. An edit-hook reminder cannot supply reasoning for already-generated edit arguments.
+Use the request/map already in context; load missing evidence once at implementation entry and refresh only on material change.
 
 Resolve ownership placement inside that decision:
 

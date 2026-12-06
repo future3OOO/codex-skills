@@ -96,10 +96,15 @@ def default_expected(entry: JsonObject) -> str | None:
 
 
 def _normalize_raw(raw: object) -> object:
-    """Normalize omitted `expected`, infer `measured=True` for cost ceilings, and drop redundant `measured=True` on unceilinged preservation."""
+    """Derive omitted `basis` (from kind), `seam` (from the first case) and `expected` (from behavior), infer
+    `measured=True` for cost ceilings, and drop redundant `measured=True` on unceilinged preservation."""
     if not isinstance(raw, dict):
         return raw
     out = dict(raw)
+    if not _text(out.get("basis")):
+        out["basis"] = "the original's result" if out.get("kind") == "preservation" else "the request"
+    if not _text(out.get("seam")) and (cases := _strings(out.get("cases"))):
+        out["seam"] = cases[0]
     if not _text(out.get("expected")) and (synthesized := default_expected(out)):
         out["expected"] = synthesized
     if out.get("kind") == "preservation" and out.get("measured") is True and "remaining" not in out:
@@ -263,7 +268,7 @@ def original_outcome(run: JsonObject) -> str:
 
 
 RERUN = "; tdd reruns it"  # the fix of a reason the next bare tdd settles
-CORRECT = "edit the case and rerun tdd (or tdd --correct ITEM 'NEW')"
+CORRECT = "edit the case and rerun tdd (or replace it: tdd --case CASEKEY 'NEW')"
 
 
 def has_saving(entry: JsonObject) -> bool:
@@ -815,6 +820,15 @@ def retain_savings(
         for new_run in candidates:
             if new_run["command"] == older_run["command"] and _comparable(earned, new_run, oid):
                 continue
+            if (earned["tree"] != candidate and evaluate_tree is not None and (checked := once(
+                    ("meter", earned["tree"], new_run["runIndex"]), lambda new_run=new_run, tree=earned["tree"]: evaluate_tree(new_run, tree))) is not None
+                    and not passed_run(checked)):
+                # The tree that earned the floor fails the replacing probe: the floor names no state the current
+                # probe accepts, so it lapses here rather than waiting on an appeal.
+                older.pop("saving", None)
+                if valid_measured_run(older, older_run) and _own_count(oid, older_run) == "saving":
+                    earn(older, older_run)
+                break
             covered = covers(older_run, new_run, oid, earned.get("originalRef"))
             target = next((e for e in retained.values() if e["id"] == oid and e["runIndex"] == new_run["runIndex"]), None)
             if not covered and (new_run["runIndex"] != (live_by_id[oid].get("comparison") or {}).get("runIndex") or not target):
@@ -853,19 +867,6 @@ def _comparable(saving: JsonObject, run: JsonObject, identifier: str) -> bool:
     """A measurement of the earned workload: its original count and stored original result."""
     counts = run.get("counts", {}).get(identifier)
     return bool(counts) and counts[0] == saving["original"] and run["arms"][0].get("resultRef") == saving.get("originalRef")
-
-
-def item_keys(items: list[JsonObject], runs: list[JsonObject], named: set[str], valid: bool = False,
-              measured: tuple[str, ...] = ()) -> dict[str, list[str]]:
-    """Project the named items' bindings once, keeping only TDD-proved captures on settlement."""
-    if not named:
-        return {}
-    return {
-        entry["id"]: sorted(
-            case_key(entry["id"], runs[i]) for i in set(entry.get("comparison", {}).get("caseRuns", {}).values())
-            if not valid or _case_issue({**entry, "comparison": runs[i]}, measured=entry["id"] in measured or entry.get("measured") is True or "remaining" in entry) is None
-        ) for entry in items if entry["id"] in named
-    }
 
 
 def case_key(identifier: str, run: JsonObject) -> str:
@@ -925,12 +926,14 @@ def group_rejections(rows: list[JsonObject]) -> list[JsonObject]:
 
 
 def comparison_view(run: JsonObject, *, detail: bool = False, show_output: bool = True) -> JsonObject:
-    """One compact exit-code comparison, shared by receipts, evidence reads and review input; detail adds its item and its first failed arm's line."""
+    """One compact exit-code comparison, shared by receipts, evidence reads and review input; detail adds its item and
+    its first failed arm's line. A measured comparison carries each side's observed work (CPU seconds, processes)."""
     arms = run.get("arms", ())
     failed = next((arm for arm in arms if arm.get("outcome") != "passed"), None) if detail and show_output else None
     return {"comparison": run.get("comparison", "incomplete"), "valid": run.get("valid", False),
             "runIndex": run.get("runIndex"), "command": run.get("command"),
             **{key: run[key] for key in ("differs", "counts") if run.get(key)},
+            **({"work": {"original": arms[0].get("work", {}), "candidate": arms[-1].get("work", {})}} if run.get("counts") and arms else {}),
             **({"failedOnSameCode": True} if run.get("failedOnSameCode") else {}),
             "probeTree": run.get("probeTree"),
             "sensitive": run.get("sensitive", False),
@@ -940,6 +943,20 @@ def comparison_view(run: JsonObject, *, detail: bool = False, show_output: bool 
                       **({"outputTail": failure_line(arm)} if arm is failed else {})}
                      for index, arm in enumerate(arms)],
             **({"limitations": [run["bindingError"]]} if run.get("bindingError") else {})}
+
+
+def proxy_divergence(run: JsonObject, identifier: str) -> str | None:
+    """A non-blocking diagnostic: the bound count fell by at least a quarter on a workload clearing the 0.05 s CPU noise
+    floor, while the case's relative CPU saving stayed under 40% of the count's, so the count is no faithful proxy for
+    the work the caller pays for. Measured: such bindings delivered 18-24% CPU against 67-100% count savings."""
+    counts, arms = (run.get("counts") or {}).get(identifier), run.get("arms") or ()
+    cpu = [(arm.get("work") or {}).get("cpuSeconds") for arm in arms[:1] + arms[-1:]]
+    if not counts or not counts[0] or len(cpu) < 2 or None in cpu or cpu[0] < .05:
+        return None
+    saved, paid = 1 - counts[1] / counts[0], 1 - cpu[1] / cpu[0]
+    if saved < .25 or paid >= .4 * saved:
+        return None
+    return f"{identifier} {counts[0]:g} -> {counts[1]:g} ({-saved:+.0%}) while case CPU {cpu[0]:.3f}s -> {cpu[1]:.3f}s ({-paid:+.0%})"
 
 
 def compact(value: object) -> object:
@@ -976,7 +993,8 @@ def settle_finding_proof(
     *, evaluation: JsonObject | None = None, measured: tuple[str, ...] = (), retired: set[str] | None = None,
     candidate: str | None = None,
 ) -> dict[tuple[str, str], JsonObject]:
-    """Compute mechanical `proof` settlements from TDD's authoritative obligations without mutating state."""
+    """Compute mechanical `proof` settlements from TDD's authoritative obligations without mutating state: a finding
+    whose obligation is named map items settles once none of them has open work on the candidate."""
     owed = [e for e in finding_states if e.get("material") is not False and e.get("status") == "pending" and e.get("proof")]
     if not owed:
         return {}
@@ -991,15 +1009,11 @@ def settle_finding_proof(
     observations = [{**case, "comparison": fresh(case["comparison"])} for case in current_cases(items, runs, retired_set)]
     work: dict[str, list[Issue]] = {}
     open_obligations(items, eval_entries, observations, measured=measured, work=work)
-    current = item_keys(items, runs, {n for e in owed for n in e["proof"]}, True, measured=measured)
     by_id = {entry["id"]: entry for entry in items}
     updates: dict[tuple[str, str], JsonObject] = {}
     for orig in owed:
         entry = copy.deepcopy(orig)
-        entry["proof"] = {
-            n: seen for n, seen in entry["proof"].items()
-            if n not in by_id or n in work or (not (n in measured or by_id[n].get("measured") is True or "remaining" in by_id[n]) and set(seen).issuperset(current.get(n, ())))
-        }
+        entry["proof"] = [name for name in entry["proof"] if name not in by_id or name in work]
         if not entry["proof"]:
             entry.pop("proof", None)
             entry["status"] = "pending" if entry.get("decision") or entry.get("bindings") else "resolved"

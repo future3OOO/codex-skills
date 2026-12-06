@@ -51,10 +51,7 @@ class _LedgerWrite:
     @property
     def evidence_id(self) -> str:
         return self.logical_id
-    @property
-    def manifest_id(self) -> str:
-        return self.logical_id
-EvidenceWrite = ManifestWrite = _LedgerWrite
+EvidenceWrite = _LedgerWrite
 @dataclass(frozen=True)
 class WorkflowRetentionItem:
     workflow_id: str
@@ -73,7 +70,6 @@ def _logical_id(prefix: str, workflow_id: str, kind: str, document: object) -> s
 def _ledger_write(prefix: str, workflow_id: str, kind: str, document: object, *, schema_version: int = 1, recorded_at: str | None = None) -> _LedgerWrite:
     return _LedgerWrite(_logical_id(prefix, workflow_id, kind, document), workflow_id, kind, schema_version, recorded_at or utc_timestamp(), document)
 evidence_write = partial(_ledger_write, "evidence")
-manifest_write = partial(_ledger_write, "manifest")
 def _store_exists(identity: RepoIdentity) -> bool:
     return (state_root(create=False) / identity.key / DATABASE_NAME).exists()
 def _private_sidecars(path: Path) -> None:
@@ -164,12 +160,6 @@ def _schema(connection: sqlite3.Connection) -> None:
             arm_index INTEGER NOT NULL,
             PRIMARY KEY (workflow_id, context_key, arm_key)
         );
-        CREATE TABLE IF NOT EXISTS review_manifests (
-            manifest_id TEXT PRIMARY KEY,
-            workflow_id TEXT NOT NULL REFERENCES workflows(workflow_id) ON DELETE CASCADE,
-            kind TEXT NOT NULL, recorded_at TEXT NOT NULL,
-            schema_version INTEGER NOT NULL, manifest_json TEXT NOT NULL
-        );
         CREATE TABLE IF NOT EXISTS workflow_events (
             event_id INTEGER PRIMARY KEY AUTOINCREMENT,
             workflow_id TEXT NOT NULL REFERENCES workflows(workflow_id) ON DELETE CASCADE,
@@ -184,11 +174,6 @@ def _schema(connection: sqlite3.Connection) -> None:
             event_id INTEGER NOT NULL REFERENCES workflow_events(event_id) ON DELETE CASCADE,
             evidence_id TEXT NOT NULL REFERENCES evidence(evidence_id) ON DELETE RESTRICT,
             PRIMARY KEY(event_id, evidence_id)
-        );
-        CREATE TABLE IF NOT EXISTS event_manifests (
-            event_id INTEGER NOT NULL REFERENCES workflow_events(event_id) ON DELETE CASCADE,
-            manifest_id TEXT NOT NULL REFERENCES review_manifests(manifest_id) ON DELETE RESTRICT,
-            PRIMARY KEY(event_id, manifest_id)
         );
         CREATE INDEX IF NOT EXISTS workflow_events_by_workflow
             ON workflow_events(workflow_id, event_id);
@@ -221,17 +206,6 @@ def _ensure_authority(connection: sqlite3.Connection, identity: RepoIdentity) ->
         raise LedgerError(f"workflow ledger format v{stamped} belongs to the workflow that wrote it; this workflow reads v{LEDGER_FORMAT}")
     if (_metadata(connection, "repo_key"), _metadata(connection, "repo_root")) != (identity.key, str(identity.root)):
         raise LedgerError("workflow database repository identity does not match this checkout")
-def _manifest_from(connection: sqlite3.Connection, manifest_id: str | None) -> dict[str, str] | None:
-    if not manifest_id:
-        return None
-    row = connection.execute(
-        "SELECT manifest_json FROM review_manifests WHERE manifest_id = ?",
-        (manifest_id,),
-    ).fetchone()
-    if row is None:
-        return None
-    value = json.loads(str(row["manifest_json"]))
-    return value if isinstance(value, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in value.items()) else None
 def _insert_workflow(connection: sqlite3.Connection, identity: RepoIdentity, state: JsonObject) -> None:
     _validate_state_identity(identity, state)
     workflow_id = state.get("workflowId")
@@ -316,34 +290,16 @@ def _document(connection: sqlite3.Connection, text: str, *, restore_runs: bool =
             if key == "runs":
                 holder[key] = [{**run, "runIndex": index} for index, run in enumerate(holder[key])]
     return value
-def _insert_manifests(connection: sqlite3.Connection, writes: Sequence[ManifestWrite]) -> None:
-    for write in writes:
-        connection.execute(
-            """INSERT INTO review_manifests(
-                   manifest_id, workflow_id, kind, schema_version, recorded_at, manifest_json
-               ) VALUES (?, ?, ?, ?, ?, ?)
-               ON CONFLICT(manifest_id) DO NOTHING""",
-            (
-                write.manifest_id,
-                write.workflow_id,
-                write.kind,
-                write.schema_version,
-                write.recorded_at,
-                _canonical(write.document),
-            ),
-        )
 def _append_event(
     connection: sqlite3.Connection,
     state: JsonObject,
     kind: str,
-    *, evidence: Sequence[EvidenceWrite] = (),
-    manifests: Sequence[ManifestWrite] = (), activate: bool = False,
+    *, evidence: Sequence[EvidenceWrite] = (), activate: bool = False,
 ) -> None:
     workflow_id = state.get("workflowId")
     if not isinstance(workflow_id, str) or not workflow_id:
         raise LedgerError("event state has no workflowId")
     _insert_evidence(connection, evidence)
-    _insert_manifests(connection, manifests)
     cursor = connection.execute(
         """INSERT INTO workflow_events(
                workflow_id, kind, recorded_at, state_schema_version, policy_version, activates_workflow
@@ -356,10 +312,6 @@ def _append_event(
         "INSERT INTO event_evidence(event_id, evidence_id) VALUES (?, ?)",
         ((event_id, write.evidence_id) for write in evidence),
     )
-    connection.executemany(
-        "INSERT INTO event_manifests(event_id, manifest_id) VALUES (?, ?)",
-        ((event_id, write.manifest_id) for write in manifests),
-    )
     connection.execute("UPDATE workflows SET state_json = ? WHERE workflow_id = ?", (_canonical(state), workflow_id))
 def _state(row: sqlite3.Row) -> JsonObject:
     try:
@@ -370,6 +322,10 @@ def _state(row: sqlite3.Row) -> JsonObject:
             or state.get("schemaVersion") != STATE_SCHEMA_VERSION
             or state.get("workflowId") != row["workflow_id"]):
         raise LedgerError("authoritative workflow contains invalid state")
+    # A ledger written before tree identity binds by manifest id; the candidate tree it last recorded stands for it.
+    for legacy, field in (("qualityGateManifestId", "qualityGateTree"), ("reviewManifestId", "reviewTree")):
+        if state.pop(legacy, None):
+            state.setdefault(field, state.get("activeCandidateTree"))
     return state
 def _active(connection: sqlite3.Connection) -> JsonObject | None:
     row = connection.execute(
@@ -392,7 +348,6 @@ class LedgerMutation:
         kind: str,
         *,
         evidence: Sequence[EvidenceWrite] = (),
-        manifests: Sequence[ManifestWrite] = (),
         activate: bool = False,
     ) -> JsonObject:
         _insert_workflow(self.connection, self.identity, state)
@@ -400,7 +355,7 @@ class LedgerMutation:
             active = _active(self.connection)
             if active is None or active.get("workflowId") != state["workflowId"]:
                 raise LedgerError("workflow instance is no longer active")
-        _append_event(self.connection, state, kind, evidence=evidence, manifests=manifests, activate=activate)
+        _append_event(self.connection, state, kind, evidence=evidence, activate=activate)
         self.state = state
         return state
     def evidence(self, evidence_id: str | None, *, restore_runs: bool = True) -> JsonObject | None:
@@ -413,8 +368,6 @@ class LedgerMutation:
             return None
         value = _document(self.connection, str(row["document_json"]), restore_runs=restore_runs)
         return value if isinstance(value, dict) else None
-    def manifest(self, manifest_id: str | None) -> dict[str, str] | None:
-        return _manifest_from(self.connection, manifest_id)
 @contextlib.contextmanager
 def mutation(
     identity: RepoIdentity, *, expected_candidate_tree: str | None = None,
@@ -486,11 +439,6 @@ def cached_arms(identity: RepoIdentity, workflow_id: str, contexts, keys) -> lis
         return [document(row["part_json"])["arms"][row["arm_index"]] for row in rows]
 
 
-def read_manifest(identity: RepoIdentity, manifest_id: str) -> dict[str, str] | None:
-    if _store_exists(identity):
-        with _connection(identity) as connection:
-            return _manifest_from(connection, manifest_id)
-    return None
 def history(identity: RepoIdentity, workflow_id: str | None = None) -> JsonObject:
     if not _store_exists(identity):
         return {"events": []}
@@ -515,8 +463,6 @@ def history(identity: RepoIdentity, workflow_id: str | None = None) -> JsonObjec
                 "activatesWorkflow": bool(row["activates_workflow"]),
                 "evidenceIds": [str(item[0]) for item in connection.execute(
                     "SELECT evidence_id FROM event_evidence WHERE event_id = ? ORDER BY evidence_id", (event_id,))],
-                "manifestIds": [str(item[0]) for item in connection.execute(
-                    "SELECT manifest_id FROM event_manifests WHERE event_id = ? ORDER BY manifest_id", (event_id,))],
             })
         return {"events": events}
 def _retention_inventory_connection(
