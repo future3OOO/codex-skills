@@ -84,7 +84,6 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("--reconsult", action="store_true", help="resume review of a revised preflight draft")
     command.add_argument("--channel-dir", help="write the advisor evidence channels here")
     command.add_argument("--preflight-file", help="draft artifact reviewed before recording")
-    _repo(commands.add_parser("complete", help="complete a ready workflow"), instance=True)
     commands.add_parser("tdd", help="compare probes on recorded sources")
     commands.add_parser("next", help="run the active pass's next operation")
     commands.add_parser("consult", help="the advisor wrapper, with its arguments")
@@ -365,11 +364,6 @@ def record_advisor(identity: RepoIdentity, *, slug: str | None, workflow_id: str
             if not isinstance(entry, dict):
                 continue
             identifier = str(entry.get("id") or "").strip()
-            if isinstance(entry.get("assert"), str) and entry["assert"].strip():
-                try:
-                    parse_case_command(identity, entry["assert"], scratch, require=True)
-                except ValueError as exc:
-                    errors.append(f"{identifier}: assert: {exc}")
             raw_cases = [c for c in (entry.get("cases") if isinstance(entry.get("cases"), list) else ()) if isinstance(c, str) and c.strip()]
             ok_cases = [parse_case_command(identity, c, scratch)[3] for c in raw_cases
                         if not ((err := unstartable(identity, [{"id": identifier, "cases": [c]}], refuse=False, scratch=scratch)) and case_errors.extend(err) is None)]
@@ -396,6 +390,8 @@ def record_advisor(identity: RepoIdentity, *, slug: str | None, workflow_id: str
         details["repair"] = "not applied: " + why
     if execution and "repair" not in details and not check and (applied := tdd.apply_repair(identity, {**execution, "findings": [repair]}, candidate)):
         state, details["repair"] = read_workflow(identity), applied
+    if stage == "final" and not check and "repair" not in details and state.get("nextAction") == "address-review-findings" and ws._derive_next_action(state) == "complete":
+        state = check_retained(identity, state["slug"], state["workflowId"])  # completion waits only on the retained findings: this reply checks them
     return _receipt(state, identity, obligations=False, **details)
 
 
@@ -482,13 +478,6 @@ def _dispatch(args: argparse.Namespace, *, evidence_file: bool = False) -> int:
     elif args.command == "checkpoint":
         draft = preflight_document(args.preflight_file) if args.preflight_file else None
         _emit_json(prepare_checkpoint(identity, args.phase, reconsult=args.reconsult, channel_dir=args.channel_dir, preflight_draft=draft))
-    elif args.command == "complete":
-        state = ws.complete(identity, slug=args.slug, workflow_id=args.workflow_id,
-                         expected_candidate_tree=active_candidate_tree(identity),
-                         recheck=lambda: check_retained(identity, args.slug, args.workflow_id))
-        reported = behavior_map.group_rejections([{key: value for key, value in row.items() if key != "output"}
-                                                  for row in ws.rejection_rows(state) if row.get("status") != "kept"])
-        _emit_json({**({"finalReportBeginsWith": reported} if reported else {}), **_receipt(state, identity)}, sort_keys=not reported)
     elif args.command == "verify":
         return _verify(args, identity)
     elif args.command == "record":

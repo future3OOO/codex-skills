@@ -7,24 +7,6 @@ A behavior test survives internal refactoring: if observable behavior is unchang
 Record direct operations through `workflow.py tdd`. Reuse the project's runner,
 fixtures and supported execution matrix; use a focused script where none exists.
 
-### Correcting a meter
-
-If a replacement meets the ceiling and its coverage is uncertain, a self-contained
-executable `$SCRATCH/workload-observer` can observe the original and replacement
-commands. TDD freezes the observer and replays the recorded probes on their Git
-trees with their captured inputs. The observer receives the command as separate
-arguments. Run it and record each unit where it actually contributes to the
-metric. Forward its `WORKFLOW_METRICS` and return a replay `WORKFLOW_RESULT`
-such as `{"result":{"ok":true},"units":{"READS":["job-a","job-b","job-b"]}}`.
-The `result` member holds the command’s exact structured result. Omit it if
-the command emitted none. Use stable unit identifiers which distinguish the
-inputs the requirement measures, including repeated units.
-
-The runner checks the replay against both recorded arms. A covering replacement
-keeps its own ordinary command, results and measurements. Missing evidence
-keeps the earlier workload active. Use `tdd --dispute ID 'REASON'` to change the
-requirement itself.
-
 Recorded comparison probes need not be committed: immutable `probeTree` files and
 support remain the proof when their maintained copies are removed. Removing support
 also requires running the affected surviving maintained tests as named cases.

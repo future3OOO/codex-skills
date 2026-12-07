@@ -284,8 +284,8 @@ def run_entry(raw: bytes, exit_code: int, timed_out: bool, **fields: object) -> 
     }
 
 
-def emit_json(value: object, *, sort_keys: bool = True) -> None:
-    print_output(json.dumps(value, sort_keys=sort_keys) + "\n")
+def emit_json(value: object) -> None:
+    print_output(json.dumps(value, sort_keys=True) + "\n")
 
 
 def print_output(raw: str | bytes) -> None:

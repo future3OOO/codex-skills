@@ -299,12 +299,3 @@ def is_test_path(path: str) -> bool:
     """Test inputs by filename; an unavailable policy stays production."""
     module = _path_policy_module()
     return module is not None and module.is_test_path(path.replace("\\", "/"))
-
-
-def is_governance_path(path: str) -> bool:
-    normalized = path.replace("\\", "/")
-    return (
-        Path(normalized).name in {"AGENTS.md", "CLAUDE.md"}
-        or normalized.startswith("skills/")
-        or normalized.startswith("docs/agents/")
-    )

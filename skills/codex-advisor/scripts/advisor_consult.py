@@ -30,7 +30,7 @@ from hooks.lib.state_store import _flock, _git, atomic_write_bytes, comparison_s
 from hooks.lib.workflow_cli import prepare_checkpoint, record_advisor, record_preflight  # noqa: E402
 from hooks.lib import behavior_map  # noqa: E402
 from hooks.lib.workflow_documents import preflight_document, validate_design_declaration  # noqa: E402
-from hooks.lib.workflow_state import WORKFLOW, bound_state, evidence_document, open_findings, read_workflow, safe_slug  # noqa: E402
+from hooks.lib.workflow_state import ENDED, WORKFLOW, bound_state, evidence_document, open_findings, read_workflow, safe_slug  # noqa: E402
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 MAX_PROMPT_CHARS = 1048576
@@ -215,7 +215,7 @@ _PREFLIGHT = (
     "Profile and target per the code-quality rubric; one case per cost family shows that work gone and the saving surviving setup and footprint: "
     "print WORKFLOW_RESULT=<deterministic JSON> and WORKFLOW_METRICS=<flat JSON counts keyed by UPPERCASE item id>. "
     "An item a case counts is measured with a numeric remaining (a prose target binds nothing); keys naming no item are diagnostics. "
-    "Set dependsOn ([] for independent limits, [\"BM_KEEP\"] for dependent costs) and optional assert (command judging WORKFLOW_OBSERVATION JSON); preservation sharing a case with a requested change judges only its own count. "
+    "Set dependsOn ([] for independent limits, [\"BM_KEEP\"] for dependent costs); preservation sharing a case with a requested change judges only its own count. "
     "The lead implements the published design and case; appeal only when a measurement exposes a conflict. "
     "Apply all edits directly in draft (changed authoritativeContract, changed items by id with changed fields only or null to drop optional fields, new items, removed ids), state design, cost model (top terms' w_T, floor, 10x or 100x tier) and deciding evidence in findings, and return verdict=approved in checkpoint JSON only."
 )
@@ -228,12 +228,12 @@ _PREFLIGHT_DECLINE = (
 )
 _FINAL_BASE = (
     "Checkpoint Interface: final-review\n"
-    "Start from each approved cost, ceiling, current count and earned best, reusing recorded comparisons; inspect the original overlay only where they do not answer. "
+    "Start from each approved cost, ceiling and current count, reusing recorded comparisons; inspect the original overlay only where they do not answer. "
     "Probe uncovered paths, regressions and surviving outcomes at original decision sites beyond existing fixtures: spec-grammar boundaries, resource teardown on every exit (close, return, finally, cancellation), state-transition order around removed items. "
     "Re-profile the candidate per the code-quality rubric, naming its busiest functions and their w_T against the floor. "
     "Reject benchmark-only or production-unsafe shortcuts (input-keyed caches, disabled guards).\n"
     "Group failures by root cause and repair each in its owning module (codebase-design); never add code per finding. "
-    "Record each cause via the call below: its statement, one test naming what decides each input (fails on the reviewed tree and passes with repair, or prints WORKFLOW_METRICS=<JSON counts> the repair lowers), and one cumulative diff outside the checkout; add --retire for disproved frozen cases. "
+    "Record each cause via the call below: its statement, one test naming what decides each input (fails on the reviewed tree and passes with repair, or prints WORKFLOW_METRICS=<JSON counts> the repair lowers), and one cumulative diff outside the checkout; add --retire for disproved recorded cases. "
     "A test passing there that no repair moves is coverage: name it in your verdict. "
     "The workflow runs tests and recorded cases on the diff, not you; keep total tests under 1 minute and note cut bounds. "
     "Report missing coverage via executable causes or items (bound proof closes mechanically on pass). "
@@ -415,9 +415,11 @@ def _digest(identity, stage: str, receipt: dict, scratch_dir: str, suppress_tail
     if not suppress_tail:
         nxt = receipt["next"]
         needed = behavior_map.bounded_excerpt(str(nxt.get("input") or "").partition("\n")[0], limit=200)
-        unfinished = "final review ends at commit-ready: " if stage == "final" and receipt["nextAction"] != "complete-workflow" else ""
         args_text = f" args: {json.dumps(nxt['args'])}" if "args" in nxt else ""
-        tail = f"{unfinished}nextAction={receipt['nextAction']} next: {nxt.get('tool')}{args_text}\n" + (f"input: {needed}\n" if needed else "")
+        tail = ("nextAction=complete: nothing left to call\n" + (f"finalReportBeginsWith: {json.dumps(receipt['finalReportBeginsWith'])}\n" if "finalReportBeginsWith" in receipt else "")
+                if receipt["nextAction"] == "complete" else
+                ("final review ends at commit-ready: " if stage == "final" else "") + f"nextAction={receipt['nextAction']} next: {nxt.get('tool')}{args_text}\n"
+                + (f"input: {needed}\n" if needed else ""))
         if stage == "preflight" and os.path.isdir(scratch_dir) and (left := sorted(os.scandir(scratch_dir), key=lambda e: e.name)):
             tail += f"This consult left in {scratch_dir}: " + ", ".join(e.name + ("/" if e.is_dir(follow_symlinks=False) else "") for e in left) + "\n"
     def fmt(item: dict) -> str:  # whole: the advisor's proseWords bounds its findings; only a non-default flag is named
@@ -448,7 +450,7 @@ def main(argv: list[str] | None = None) -> int:
             raise _ConsultError(f"--cwd is not inside a Git worktree: {args.cwd}")
         st = read_workflow(identity)
         if not slug or (not phase and not question_str.strip()):
-            if st and st.get("phase") not in {"complete", "abandoned"}:
+            if st and st.get("phase") not in ENDED:
                 slug = slug or str(st["slug"])
                 if not phase and not question_str.strip():
                     phase = "preflight-advice" if st.get("nextAction") in {"repo-context-forge", "preflight"} else "final-review"

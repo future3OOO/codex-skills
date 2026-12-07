@@ -78,8 +78,8 @@ def advisor_envelope(
 ) -> tuple[JsonObject, str]:
     try:
         raw = sys.stdin.buffer.read() if path == "-" else Path(path).read_bytes()
-        body = re.sub(r"\A```[^\n]*\n(.*)\n```\Z", r"\1", raw.decode("utf-8").strip(), flags=re.DOTALL)
-        value = json.loads(body, object_pairs_hook=_unique)
+        # the envelope is the answer's first JSON value, after a code fence's opening line: what follows it is not read
+        value = json.JSONDecoder(object_pairs_hook=_unique).raw_decode(re.sub(r"\A```[^\n]*\n\s*", "", raw.decode("utf-8").strip()))[0]
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"cannot read advisor envelope JSON: {exc}") from exc
     # a reviewer's verdict file carries no verdict, its command does; the recorder binds workflow, tree and evidence, an echoed id is ignored

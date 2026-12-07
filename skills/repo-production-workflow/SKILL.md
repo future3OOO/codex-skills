@@ -129,7 +129,7 @@ acceptance gaps; load only missing evidence, not the verification history.
 The final Codex Advisor investigates in the lead checkout using the recorded project executable and original source; its
 causes are recorded through the workflow while it consults, which runs each cause's test and repair, returns the results and records a cause only when it holds; recording its verdict applies the tested repair while the checkout still is the reviewed tree. After the first final consult, a correction
 needs the affected `tdd` rerun, verification for the new tree, and the final advisor's re-check. Reuse independent review and applicable evidence. Each retained finding runs once per tree, before the review that reads it. Once every
-final finding is settled (`nextAction` `complete-workflow`), a requested
+final finding is settled (`nextAction` `complete`), a requested
 reassessment of the unchanged candidate runs the same `final-review` phase and records
 as a fresh final result.
 
@@ -141,19 +141,14 @@ maintainer authorization; passing checks and reviews do not authorize merge.
 Keep the pass active through reviewer closure; corrections repeat only the
 affected steps.
 
-### 13. Complete the workflow
+### 13. Completion
 
-Complete after the current-head reviewer gate closes, or on the no-PR route below.
-
-`complete` first checks the retained findings its candidate tree has no result for; current candidate proof covers maintained cases.
-
-`complete` refuses inside its transaction unless every current probe has fresh passing comparison evidence, required phases carry producer evidence references, no binding code-review or final finding is open, `context-mismatch` is clear, and the working tree matches the reviewed manifest. It updates workflow state only.
+The pass is complete, with no call left, while every current probe has fresh passing comparison evidence, required phases carry producer evidence references, the final advisor's clean verdict covers the working tree, no finding is open and each retained finding has a result on that tree: the reply that reaches it says so. An edit afterwards continues the same pass.
 
 When the completed work is intentionally not delivered as a PR — local-only
-config, an estate sync, or work the user told you not to push — the no-PR
-route is: complete the workflow, report the change and its verification in the
-final response, and name why no PR exists. The completed state then simply
-remains until the next `begin` replaces it; no reviewer gate applies.
+config, an estate sync, or work the user told you not to push — report the change
+and its verification in the final response and name why no PR exists; no reviewer
+gate applies. The pass remains until the next `begin` replaces it.
 
 ## Failure semantics
 

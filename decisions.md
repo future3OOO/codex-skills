@@ -2006,3 +2006,49 @@ trees with the same measured-cost lines: it reached the quality gate only on the
 The same decision named the quality gate's `gitnexusQueries` projection (`runner.py:172-173` at 72fe5a9e) for removal:
 no reader of the gate report in this repository, Repo Context Forge, the resume kit or the benchmark project uses
 it, and none checks the report's `schemaVersion`, so it is removed within schema v2.
+
+## 2026-12-08 — Root seams pass 1: the engine keeps no memory of a probe
+
+Each run judges the current probes against the current code. Nothing is frozen, retained, archived, traced or
+asserted, and a finished pass is a state rather than a call.
+
+- **Replacing a probe never refuses.** `--retire` and `--case ITEM OLD NEW` remove the named bindings; the
+  `protected` reply, the retained `ITEM:<key>` copies and the archive of the files a measured probe read are
+  gone. An OLD key that names no current case is listed `unmatched` and NEW is bound as an addition.
+- **No system-call tracing.** A run's identity is the environment, the programs it names, the sha256 of the
+  probe's own files outside the checkout and the Python and node package folders. Its own files are each file the
+  command names and the rest of that file's folder, read whole. A tool's folder (on the search path, or a Python
+  environment's) brings nothing more, and in a folder other programs share (`/tmp`, `/var/tmp`, the home folder,
+  any folder holding the checkout or the pass's state) a file brings only the entries its text names. A file the
+  call itself changed leaves the identity. The 300-second allowance comes from the CPU supervisor, which sees a
+  descendant holding a session log open for writing. Gone with the trace: `work.processes`, the stand-in-program
+  refusal, and tool and `PATH`-lookup identities.
+- **Completion is `nextAction` `complete`**, reached by the reply to a clean final review once each retained
+  finding has a result on that tree, which that reply checks; the `complete` subcommand is removed. An edit
+  afterwards continues the same pass with its run folder and final advisor session.
+- **A verdict is the first JSON value of the answer**; text after it is accepted.
+- **`assert` is removed.** An advisor draft that still names it is refused like any unknown field (2026-11-26: no
+  compatibility path); a null `assert` and stored items that carry one load.
+- `LEDGER_FORMAT` stays `3`. An open pass recorded by `3eb3a40d` reruns its probes once, since its stored
+  identities were traced; a pass it stored as complete stays ended.
+
+Measured against `3eb3a40d`: `hooks/lib` 8,404 to 7,325 lines, the tdd entry 496 to 436 with its 16 options kept
+(each remaining one is a tie the next slice removes and recorded calls still use). On the Issue 34 standard run a
+clean `tdd` reply falls from 5.5–5.7 KB to 1.7–2.2 KB (13 rows to 3) and one carrying open work from 5.8–7.2 KB
+to 2.8–3.8 KB; the 2,000 B bar holds only for a clean reply, because open lines and `proxyDivergence` are kept
+whole. One whole call that reruns the pass's probes takes 8–11 s before and 4–7 s after on Issue 34, 10.8 s and
+5.2 s on fmt (C++), 0.94 s and 0.80 s on a gin (Go) coverage build; 20 traced and 20 untraced Go runs crashed
+0 times.
+
+Step 2 replayed every model-free lead call of the two `3eb3a40` Issue 34 runs and of the gin, fmt, msw and
+docusaurus runs on both trees with `run_at.py`, the five final-advisor cause calls, the `58bc425` reviewer
+repair, and seven appeals with the advisor's recorded answer returned by a `codex` first on `PATH`. Failing calls
+of the removed kinds pass (the `protected` refusals at performance lines 263 to 298, the bounced verdict, the
+stop at `complete-workflow`, the archive error "meter inputs changed before they could be archived"); passing
+calls keep their outcome apart from merged rows, the absent retained lines and the `assert` no longer judged. The
+one appeal whose recorded answer sets `assert` is refused and is decided once the field is left out. Step 3
+resumed the standard lead at three cuts with the successor's text: after the clean final review 5 of 5 write the
+final report with no call (3 of 3 call `run([])` on the baseline text); after the first merged-rows reply the
+next calls are of the same kinds; where the baseline's only open line is the advisor's failing assertion 3 of 3
+delegate the reviewer (3 of 3 appeal on the baseline). With the tree installed into restored copies, 3 of 3
+retirements at performance line 263 succeed (3 of 3 `protected` before).

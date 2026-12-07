@@ -252,7 +252,7 @@ def _insert_evidence(connection: sqlite3.Connection, writes: Sequence[EvidenceWr
                     connection.executemany(
                         "INSERT OR IGNORE INTO execution_cache(workflow_id, context_key, arm_key, part_id, arm_index) VALUES (?, ?, ?, ?, ?)",
                         ((write.workflow_id, arm["contextKey"] + suffix,
-                          hashlib.sha256(_canonical([arm.get(name) for name in ("tools", "lookups")]).encode()).hexdigest() if suffix else arm["key"], part_id, index)
+                          hashlib.sha256(_canonical(arm.get("files")).encode()).hexdigest() if suffix else arm["key"], part_id, index)
                          for run, (part_id, _) in zip(holder[key], parts) if isinstance(run, dict)
                          for index, arm in enumerate(run.get("arms", []))
                          if arm.get("contextKey") and arm.get("key") and arm.get("outcome") in {"passed", "failed"}),
