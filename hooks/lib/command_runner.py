@@ -14,7 +14,6 @@ import time
 from contextlib import contextmanager
 
 from .repo_identity import RepoIdentity
-from .state_store import utc_timestamp
 
 MAX_CAPTURE = 16000
 _ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z_0-9]*=")
@@ -166,15 +165,6 @@ def _tail(raw: bytes) -> str:
         start = max(start, lead + width)
         break
     return raw[start:].decode("utf-8", errors="replace")
-
-
-def run_entry(raw: bytes, exit_code: int, timed_out: bool, **fields: object) -> dict[str, object]:
-    return {
-        **fields,
-        "exitCode": exit_code,
-        "timedOut": timed_out,
-        "at": utc_timestamp(),
-    }
 
 
 def emit_json(value: object) -> None:

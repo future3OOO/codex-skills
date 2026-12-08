@@ -32,11 +32,9 @@ MAX_CASE_SECONDS = 30.0
 SESSION_SECONDS = 300.0  # limit for a case that runs a real model session
 FOLDER = ".workflow-probes"
 CONTROL = (".gitignore", "contract.md", "manifest")  # the folder's own files, never laid over a version
-COST_FLOOR = 0.05  # seconds: the least an original's cost probe measures
 OUTPUT_KEPT = 4000  # characters of a run's output a judgment keeps; a failing run's whole output is its log
 NAMES_NONE = f"names no file in {FOLDER}/: a change probe runs the same probe code on both versions"
-_MANIFEST = re.compile(r"(change|kept):\s*(\S.*)")
-_COST_TARGET = re.compile(r"(?im)^\s*cost target:\s*(\d+(?:\.\d+)?)\s*x\b(.*)$")
+_MANIFEST = re.compile(r"(change|kept|floor):\s*(\S.*)")
 
 
 class Unstartable(WorkflowError):
@@ -221,21 +219,25 @@ def _prepared_tree(identity: RepoIdentity, scope, laid: str, tree: str, probes: 
             cache.mkdir(parents=True, exist_ok=True)
         work = Path(scope["resources"].enter_context(tempfile.TemporaryDirectory(
             prefix="source-", dir=cache.parent if cache else scope["root"])))
-        kept = bool(cache and (cache / "tree").is_dir())
+        kept = bool(cache and (cache / "tree").is_dir() and (cache / "alternates").is_file())
         if kept:
             os.replace(cache / "tree", work / "tree")
-        root, clone = work / "tree", work / ("metadata" if kept else "tree")
+        root = work / "tree"
         measure = bool(cache and not (cache / "wait").is_file())
         wait = (cache / "wait").read_text() == "1" if cache and not measure else bool(cache)
-        old_index = (root / ".git/index").read_bytes() if kept else None
-        laid_before = set((root / ".git/info/exclude").read_text().splitlines()) if kept else set()
-        subprocess.run(["git", "clone", "--shared", "--quiet", "--no-checkout", identity.root, str(clone)], check=True, capture_output=True)
-        if kept:
-            remove_execution_tree(root / ".git")
-            shutil.move(clone / ".git", root / ".git")
-            (root / ".git/index").write_bytes(old_index)
         alternates = root / ".git/objects/info/alternates"
-        paths = alternates.read_text().splitlines()
+        if kept:
+            laid_before = {re.sub(r"\\(.)", r"\1", line) for line in (root / ".git/info/exclude").read_text().splitlines()}
+            places_file = root / ".git/info/workflow-places"
+            prev_places = json.loads(places_file.read_text()) if places_file.is_file() else {}
+            paths = (cache / "alternates").read_text().splitlines()
+            alternates.write_text("".join(path + "\n" for path in paths))
+        else:
+            laid_before, prev_places = set(), {}
+            subprocess.run(["git", "clone", "--shared", "--quiet", "--no-checkout", identity.root, str(root)], check=True, capture_output=True)
+            paths = alternates.read_text().splitlines()
+            if cache:
+                (cache / "alternates").write_text("".join(path + "\n" for path in paths))
         for path in paths:
             if path not in scope["objects"]:
                 mount = scope["root"] / ("objects-" + str(len(scope["objects"])))
@@ -264,8 +266,10 @@ def _prepared_tree(identity: RepoIdentity, scope, laid: str, tree: str, probes: 
             _git(snapshot, "clean", "-fd")
         read = _reader(identity)
         for name, (mode, oid) in places.items():
-            _write_entry(root, name, mode, read(oid))
-        (root / ".git/info/exclude").write_text("".join(f"/{name}\n" for name in places))
+            if prev_places.get(name) != [mode, oid] or _stamp(root / name) is None:
+                _write_entry(root, name, mode, read(oid))
+        (root / ".git/info/workflow-places").write_text(json.dumps({name: list(value) for name, value in places.items()}))
+        (root / ".git/info/exclude").write_text("".join("/" + re.sub(r"([\\*?\[\]])", r"\\\1", name) + "\n" for name in places))
         alternates.write_text("".join(str(scope["objects"][path]) + "\n" for path in paths))
         metadata = {str(path.relative_to(root)): ("100755" if path.stat().st_mode & 0o111 else "100644", path.read_bytes())
                     for path in (root / ".git").rglob("*") if path.is_file()}
@@ -499,7 +503,7 @@ def _protocol(raw: bytes, stderr: bytes) -> JsonObject:
             continue
         try:
             value = read(text)
-            if field == "cost" and not (math.isfinite(value) and value > 0):
+            if field == "cost" and not (math.isfinite(value) and value >= 0):
                 raise ValueError(value)
             fields[field] = value
         except ValueError:
@@ -641,7 +645,7 @@ def read_folder(identity: RepoIdentity, versions: tuple[str, ...]):
     if folder_text(identity, ".gitignore").strip() != "*":
         errors.append(f"{FOLDER}/.gitignore must hold only `*`, which keeps the folder out of Git")
     manifest, others = manifest_lines(identity)
-    errors += [f"manifest line is no probe (change: COMMAND or kept: COMMAND): {line}" for line in others]
+    errors += [f"manifest line is no probe (change: COMMAND, kept: COMMAND or floor: COMMAND): {line}" for line in others]
     paths = sorted({str(path) for name in probes for path in (PurePosixPath(name), *PurePosixPath(name).parents)} - {"."})
     for position, version in enumerate(versions if paths else ()):
         owner = "a candidate file with other content" if position else "a file of the original"
@@ -656,46 +660,75 @@ def read_folder(identity: RepoIdentity, versions: tuple[str, ...]):
     return folder, errors, probes, manifest
 
 
-def _names_probe(identity: RepoIdentity, words: list[str], probes: dict) -> bool:
-    """Whether a command names a probe file or a directory holding one, as written in the folder or as laid over,
-    which makes both versions run the same probe code."""
+def _named_probes(identity: RepoIdentity, words: list[str], probes: dict) -> set[str]:
+    """Probe files a command names directly or by a directory holding them, as written in the folder or laid over."""
+    matched: set[str] = set()
     for word in words:
         for value in {word, word.partition("=")[2]} - {""}:
             path, deep = value.split("::", 1)[0].removeprefix(identity.root + "/"), False
             if path.endswith("/..."):
                 path, deep = path[:-4], True
             path = os.path.normpath(path).removeprefix(FOLDER + "/") if path else ""
-            if (path in probes or path not in ("", ".", FOLDER) and any(name.startswith(path + "/") for name in probes)
-                    or path in (".", FOLDER) and any(deep or path == FOLDER or "/" not in name for name in probes)):
-                return True
-    return False
+            if path in probes:
+                matched.add(path)
+            elif path not in ("", ".", FOLDER):
+                matched.update(name for name in probes if name.startswith(path + "/"))
+            elif path in (".", FOLDER):
+                matched.update(name for name in probes if deep or path == FOLDER or "/" not in name)
+    return matched
 
 
-def cost_target(contract: str, tier: float = 10.0) -> tuple[float, str, bool]:
-    """How many times faster than the original the pass's operation must be, a note on a line that did not count,
-    and whether the contract is in order: `tier` unless contract.md's one `cost target: Nx` line sets it. A line
-    under the tier counts only when it also states two counts, the least work the result needs against what the
-    operation does."""
-    lines = _COST_TARGET.findall(contract)
-    if len(lines) > 1:
-        return tier, "; contract.md holds more than one `cost target:` line", False
-    if not lines or not (asked := float(lines[0][0])) > 0:
-        return tier, "", True
-    if asked < tier and len(re.findall(r"\d[\d,.]*", lines[0][1])) < 2:
-        return tier, f"; the contract's {asked:g}x line states no two counts, so {tier:g}x holds", True
-    return asked, "", True
+def _folder_probes(identity: RepoIdentity, folder: str) -> dict[str, tuple[str, str]]:
+    return {name: value for name, value in _tree_entries(identity, folder).items()
+            if name not in CONTROL and value[0] in {"100644", "100755"}}
+
+
+@comparison_scope()
+def restore_floor(identity: RepoIdentity, author_folder: str | None) -> None:
+    """Put back every `floor:` line and each probe file its command names from `author_folder` into `.workflow-probes/`."""
+    folder_root = Path(identity.root) / FOLDER
+    if not author_folder or author_folder == folder_tree(identity) or not folder_root.is_dir() or folder_root.is_symlink():
+        return
+    entries = _tree_entries(identity, author_folder)
+    read = _reader(identity)
+    floors = [found[2].strip() for line in map(str.strip, read(entries["manifest"][1]).decode("utf-8", "replace").splitlines())
+              if (found := _MANIFEST.fullmatch(line)) and found[1] == "floor"] if "manifest" in entries else []
+    if not floors:
+        return
+    author_probes = _folder_probes(identity, author_folder)
+    for command in floors:
+        try:
+            words, _ = probe_command(identity, command)
+        except ValueError:
+            continue
+        for name in _named_probes(identity, words, author_probes):
+            mode, oid, target = *author_probes[name], folder_root / name
+            data = read(oid)
+            if not target.is_file() or target.is_symlink() or target.read_bytes() != data or bool(target.stat().st_mode & 0o111) != (mode == "100755"):
+                _write_entry(folder_root, name, mode, data)
+    current, floor_set, kept_lines, seen = folder_text(identity, "manifest"), set(floors), [], set()
+    for line in current.splitlines():
+        if (found := _MANIFEST.fullmatch(line.strip())) and (cmd := found[2].strip()) in floor_set:
+            if cmd not in seen:
+                kept_lines.append(f"floor: {cmd}"); seen.add(cmd)
+        else:
+            kept_lines.append(line)
+    updated = "".join(line + "\n" for line in [*kept_lines, *(f"floor: {cmd}" for cmd in floors if cmd not in seen)])
+    if updated != current:
+        _write_entry(folder_root, "manifest", "100644", updated.encode())
 
 
 def verdict(kind: str, original: JsonObject, tree: JsonObject) -> JsonObject:
     """The one rule. A `change` probe fails on the original and passes on the tree; a `kept` probe passes on both;
-    a printed WORKFLOW_RESULT is the same on both; a run that timed out or was killed for memory decides nothing.
+    a `floor` probe passes on the tree (original decides nothing); a printed WORKFLOW_RESULT is the same on both;
+    a run that timed out or was killed for memory decides nothing.
     `version` names the side a verdict other than pass comes from: the original's makes a probe unfit for approval."""
     for version, arm in (("original", original), ("candidate", tree)):
         if arm["outcome"] == "incomplete":
             return {"verdict": "incomplete", "version": version, "why": "did not finish: " + str(arm.get("error") or "it ran past its limit")}
         if arm.get("protocolError"):
             return {"verdict": "fail", "version": version, "why": "prints an " + arm["protocolError"]}
-    if (original["outcome"] == "passed") == (kind == "change"):
+    if kind != "floor" and (original["outcome"] == "passed") == (kind == "change"):
         return {"verdict": "fail", "version": "original", "why": "passes on the original: a change probe fails there" if kind == "change"
                 else "fails on the original: a kept probe passes on both versions"}
     if tree["outcome"] != "passed":
@@ -708,45 +741,52 @@ def verdict(kind: str, original: JsonObject, tree: JsonObject) -> JsonObject:
     return {"verdict": "pass"}
 
 
-def _cost(rows: list[JsonObject], contract: str, tier: float) -> JsonObject:
-    """The pass's one checked number: the seconds the one cost probe prints on each version, against the target."""
-    asked, note, ordered = cost_target(contract, tier)
-    timed = [row for row in rows if any("cost" in arm or arm.get("protocolError") == "invalid WORKFLOW_COST" for arm in row.get("arms", ()))]
-    if len(timed) != 1:
-        return {"met": False, "approvable": False, "line": (f"{len(timed)} probes print WORKFLOW_COST" if timed else "no probe prints WORKFLOW_COST=<seconds>")
-                + ": one probe times the whole operation" + note}
-    original, now = (arm.get("cost") for arm in timed[0]["arms"])
-    if original is None or now is None:
-        return {"met": False, "approvable": False, "line": "the cost probe prints no valid WORKFLOW_COST=<seconds> on the "
-                + ("original" if original is None else "candidate") + note}
-    approvable = ordered and original >= COST_FLOOR
-    met = approvable and timed[0]["verdict"] == "pass" and now <= original / asked  # only a cost approval takes is met
-    line = f"original {original:.4g} s, now {now:.4g} s, target {original / asked:.4g} s ({asked:g}x): {'met' if met else 'not met'}{note}"
-    if original < COST_FLOOR:
-        line += f"; the original takes under {COST_FLOOR} s: repeat the operation until it takes that long"
-    return {"met": met, "approvable": approvable, "line": line, "times": asked, "original": original, "now": now}
+def _cost(rows: list[JsonObject]) -> JsonObject:
+    """The seconds a probe prints on each version, reported only; nothing is gated by it."""
+    timed = [row for row in rows if len(arms := row.get("arms", ())) == 2 and all("cost" in arm for arm in arms)]
+    if timed:
+        pair = tuple(arm["cost"] for arm in timed[0]["arms"])
+        return {"line": f"original {pair[0]:.4g} s, now {pair[1]:.4g} s" + (f" ({pair[0] / pair[1]:.3g}x)" if pair[1] else ""), "original": pair[0], "now": pair[1]}
+    return {}
+
+
+def _reusable(identity: RepoIdentity, held: JsonObject | None, version: str, original: str,
+              folder: str, probes: dict[str, tuple[str, str]], words: list[str]) -> bool:
+    if not held or not (held["outcome"] == "passed" or held["outcome"] == "failed" and version == original):
+        return False
+    prev_folder = held.get("folder")
+    if prev_folder == folder or not isinstance(prev_folder, str):
+        return prev_folder == folder
+    prev_probes = _folder_probes(identity, prev_folder)
+    if any(probes.get(name) != value for name, value in prev_probes.items()):
+        return False
+    added = {name: value for name, value in probes.items() if name not in prev_probes}
+    return not added or bool(_named_probes(identity, words, prev_probes)) and not _named_probes(identity, words, added)
 
 
 @comparison_scope()
-def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extra=(), tier: float = 10.0,
-          cache: Path | None = None) -> JsonObject:
+def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extra=(), cache: Path | None = None) -> JsonObject:
     """The one judgment, for approval (the tree is the original), the lead's run, a finding and a repair.
 
     Every probe of the manifest, and every command of `extra` with its kind taken from its result on the original,
     runs as written on the original and on `tree`, each with the folder's probe files beside it at their
-    repo-relative paths and in the folder itself, and gets its `verdict`. A run is
-    taken from `previous`, the rows of the last judgment, only when its version, the probe files, its command and
-    what it rests on are the same, and it passed or it failed on the original. `approvable`: the folder is in order on the
-    original, with a cost probe that measures at least COST_FLOOR. `green`: every probe passes and the cost is met."""
+    repo-relative paths and in the folder itself, and gets its `verdict`. A run is taken from `previous` while its
+    version, command, dependencies and every prior probe file are unchanged (an added file reruns only commands that
+    name it or name no probe file)."""
     scope, versions = _EXECUTION.get(), tuple(dict.fromkeys((original, tree)))
     folder, errors, probes, manifest = read_folder(identity, versions)
     rows = [{"kind": kind, "command": command} for kind, command in manifest]
-    rows += [{"kind": None, "command": command} for command in dict.fromkeys(extra) if command not in {line for _, line in manifest}]
+    listed = {line for _, line in manifest}
+    for item in extra:
+        kind, command = item if isinstance(item, tuple) else (None, item)
+        if command not in listed:
+            listed.add(command)
+            rows.append({"kind": kind, "command": command})
     document = {"original": original, "tree": tree, "folder": folder, "errors": errors, "rows": rows}
     # what a run rests on in its checkout: the version, and each probe file beside it
     laid = {version: hashlib.sha256(json.dumps([version, sorted(probes.items())]).encode()).hexdigest() for version in versions}
     if errors:
-        return {**document, "rows": [], "cost": {"met": False, "approvable": False, "line": "not judged: the folder has errors"}, "approvable": False, "green": False}
+        return {**document, "rows": [], "cost": {}, "approvable": False, "green": False}
     if cache is not None and "cache_root" not in scope:  # this pass's kept trees, held under its lock
         scope["resources"].enter_context(_flock(secure_dir(cache).with_suffix(".lock")))
         scope.update(cache_root=cache, finish=_finish_kept_trees, kept=dict(zip(laid.values(), (cache / "original", cache / "candidate"))))
@@ -755,17 +795,16 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
     for row in rows:
         try:
             words, environment = probe_command(identity, row["command"])
-            row["named"] = _names_probe(identity, words, probes)
+            row["named"] = bool(_named_probes(identity, words, probes))
             if row["kind"] == "change" and not row["named"]:
                 raise Unstartable(NAMES_NONE)
             rests = _rests_on(identity, words, environment, probes)
         except (ValueError, Unstartable) as exc:
             row.update(verdict="fail", version="original", why=str(exc))
             continue
-        row["keys"] = [hashlib.sha256(json.dumps([laid[version], words, MAX_CASE_SECONDS, rests]).encode()).hexdigest() for version in (original, tree)]
+        row["keys"] = [hashlib.sha256(json.dumps([version, words, MAX_CASE_SECONDS, rests]).encode()).hexdigest() for version in (original, tree)]
         for key, version in zip(row["keys"], (original, tree)):
-            held = known.get(key)
-            if key in pending or held and (held["outcome"] == "passed" or held["outcome"] == "failed" and version == original):
+            if key in pending or _reusable(identity, known.get(key), version, original, folder, probes, words):
                 continue
             state = _prepared_tree(identity, scope, laid[version], version, probes)
             if scope["pool"] is None:
@@ -788,11 +827,11 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
         named = row.pop("named", False)
         if "keys" not in row:
             continue
-        arms = [{**pending[key].result(), "key": key} if key in pending else known[key] for key in row.pop("keys")]
+        arms = [{**pending[key].result(), "key": key, "folder": folder} if key in pending else known[key] for key in row.pop("keys")]
         if row["kind"] is None and arms[0]["outcome"] != "incomplete":
             row["kind"] = "kept" if arms[0]["outcome"] == "passed" else "change"
         row.update(arms=arms, **({"verdict": "fail", "version": "original", "why": NAMES_NONE} if row["kind"] == "change" and not named
                                  else verdict(row["kind"], *arms)))
-    cost = _cost(rows, folder_text(identity, "contract.md"), tier)
-    return {**document, "cost": cost, "approvable": cost["approvable"] and all(row["verdict"] == "pass" or row["version"] == "candidate" for row in rows),
-            "green": cost["met"] and all(row["verdict"] == "pass" for row in rows)}
+    cost = _cost(rows)
+    return {**document, "cost": cost, "approvable": all(row["verdict"] == "pass" or row["version"] == "candidate" for row in rows),
+            "green": all(row["verdict"] == "pass" for row in rows)}

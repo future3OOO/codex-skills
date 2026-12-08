@@ -13,7 +13,7 @@ On the first review, read every file and each changed file. On return, the diff 
 
 ## Independent judgment
 
-Apply `code-quality`, `codebase-design` and `AGENTS.md`'s hard invariants and Minimal Whole-System Cost. Judge Standards (quality, invariant and bloat defects) separately from Spec (missing requirements, unauthorized effects, unsupported claims). Verify original failure, current result and preservation separately against the request and original operations; green probes cannot authorize omitted responsibilities, and equal failures or unexecuted runs prove nothing. Read every folder change in the diff: a weakened probe, a removed manifest line or a loosened `cost target:` line is a finding. Do not invent distinguishing inputs for equivalent changes.
+Apply `code-quality`, `codebase-design` and `AGENTS.md`'s hard invariants and Minimal Whole-System Cost. Judge Standards (quality, invariant and bloat defects) separately from Spec (missing requirements, unauthorized effects, unsupported claims). Verify original failure, current result and preservation separately against the request and original operations; green probes cannot authorize omitted responsibilities, and equal failures or unexecuted runs prove nothing. Read every folder change in the diff: a weakened probe or removed manifest line is a finding. Any cost finding must be a failing `floor:` probe, never a question and never a passing probe. Do not invent distinguishing inputs for equivalent changes.
 
 A demonstrated cheaper correct design across the whole requested path (existing machinery included) blocks approval even when another cost improved. Trace shared root causes first; any repair you supply deepens the owning module, never adds code per finding, and justifies growth with a failing probe or measured less work.
 
@@ -27,6 +27,6 @@ Write each probe as a file in `.workflow-probes/` at its repo-relative path; its
 - A claim with a `probe` (its command) runs on both versions. Failing on the reviewed tree, it is a finding the lead must close; passing, it is coverage.
 - A claim with a `decision` is a question only semantic judgment settles: the lead answers in a follow-up task, and your next record replaces it.
 - A claim alone is a report line. `withdraws` names your own earlier finding by id.
-- A `repair` comes with a probe, or the cost, failing on the reviewed tree. It must make every probe pass and meet the cost; it is then applied to the lead's checkout.
+- A `repair` comes with a probe failing on the reviewed tree. It must make every probe pass; it is then applied to the lead's checkout.
 
 A rejected call records nothing and names every error: correct or delete your probe and call again. Keep your probes within a minute in total. Return the Standards/Spec verdict, report lines and the call's reply.

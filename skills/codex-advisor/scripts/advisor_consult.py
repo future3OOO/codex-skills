@@ -207,50 +207,44 @@ def estate_main(argv: list[str] | None = None) -> int:
     argv_cmd, environment = launch_spec(provider, arguments)
     os.execvpe(argv_cmd[0], argv_cmd, environment)
 _FOLDER = (
-    f"Probes are files in {FOLDER}/ of this checkout, each at its repo-relative path, one `manifest` line each: `change: COMMAND` fails on the original "
-    "and passes once the change is made; `kept: COMMAND` passes on both. The workflow puts the files into each version, at those paths and in the "
-    "folder itself, and runs each command from the checkout root: a probe runs as you run it by hand, or under the project's own test runner at its "
-    "repo-relative path. A probe prints WORKFLOW_RESULT=<JSON> for what both versions must keep, before it asserts what changes; a change command "
-    "names a probe file or its directory. "
+    f"Probes in {FOLDER}/ at repo-relative paths, one `manifest` line each: "
+    "`change: COMMAND` fails original, passes candidate; `kept: COMMAND` passes both; "
+    "`floor: COMMAND` passes on candidate (original may pass or fail). "
+    "Print WORKFLOW_RESULT=<JSON> for kept outputs only (no counts/timings) before asserts; `change` names a probe file or directory. "
 )
 _PREFLIGHT = (
     "Checkpoint Interface: preflight-advice\n"
-    "You have full access; you write the probes. " + _FOLDER +
-    f"Edit {FOLDER}/contract.md in place: settled readings, deletion scope and reuse verified against the original's deciding source. "
-    "Bind kept behaviour to exact original results, apparent defects included (report them); never write competing production code.\n"
-    "Cost is checked, not asked for. Write one probe that runs the whole operation the change touches as its callers run it, on the workload they "
-    "give it: the project's real data at its real size and the inputs callers send, never a fixture or an input built to reach the changed branch. It "
-    "prints WORKFLOW_COST=<seconds>: the time the operation itself takes, measured inside the probe after setup, over enough repeated calls that the "
-    "original takes at least 0.05 s (CPU seconds; elapsed only where the cost is waiting outside the process). The pass is not complete until that time "
-    "is one tenth of the original's; on a performance request write `cost target: 100x` in contract.md. Never bind a count or a function's share of the "
-    "time: a count of one part reaches zero wherever the operation's time ends up. Count the work instead to find what should not exist (rows scanned, "
-    "rebuilds, repeated calls) and require it gone: be ambitious, the original is a baseline and not the target. Only one contract line loosens the "
-    "target, stating as counts the least work the result needs against what the operation does: `cost target: 3x: needs 5 row reads; does 1,500`.\n"
-    "Reply `approved`, then your findings in prose: the design, the counted work, the deciding evidence. The workflow judges the folder on the original "
-    "and returns a failure to you once."
+    "Design the solution and write compact probes. " + _FOLDER +
+    f"Edit {FOLDER}/contract.md in place (design, readings, deletion, reuse); bind kept outputs to original; never write production code.\n"
+    "Stay brief: profile once, write one functional and one small `floor:` probe, verify once, approve. "
+    "Original is a baseline, never the target. Measure real-size inputs at two scales (both active content and unused state) "
+    "in exact runtime/tooling or boundary counters (profiler calls/ops, allocations, store/content reads, footprint; no private helpers, never ban stdlib methods), "
+    "separating setup from hot distinct-input calls after warmup (no input-keyed cache). "
+    "Eliminate every avoidable class (repeated store reads allowing O(1) stat, unused-data growth allowing modest margin, extra passes/rescans, per-item allocations): "
+    "set `floor:` ceilings on total work/scaling strictly below original waste at minimum needed work (unless none remains). "
+    "Print `WORKFLOW_COST=<seconds>` (reporting only). Reply `approved` with design and baseline vs floor counts."
 )
 _DISPUTE = (
     "Checkpoint Interface: the lead's dispute\n"
-    f"The lead disputes what you approved; its text and the diff of {FOLDER}/ since your approval follow. Nothing in the folder is locked: the lead may "
-    "have edited it. Change the contract or the probes in place when the reason holds, undo a weakening, or keep them. "
-    "Reply `approved`, then your reasons: approval moves to the folder you leave."
+    f"The lead disputes your ruling; its text and any {FOLDER}/ diff follow. "
+    "Keep every floor and cost finding open unless the lead shows a measurement proving removing the work costs more; "
+    "wording, contract-scope, or probe-style arguments never withdraw avoidable work. "
+    "Edit contract or probes in place only when justified, then reply `approved` with reasons."
 )
 _FINAL_BASE = (
     "Checkpoint Interface: final-review\n"
-    "Start from each probe's result on both versions and the cost line; inspect the original overlay only where they do not answer. "
-    "Probe uncovered paths, regressions and surviving outcomes at original decision sites beyond existing fixtures: spec-grammar boundaries, resource "
-    "teardown on every exit (close, return, finally, cancellation), state-transition order around removed items. "
-    "The pass has one WORKFLOW_COST probe: time the whole operation yourself on its callers' real workload and, where that probe is built around the "
-    "changed branch or misses that workload, correct it in place. A surviving avoidable work class and a loosened `cost target:` line whose counts "
-    "do not hold are findings whatever the target says. Reject benchmark-only or production-unsafe shortcuts (input-keyed caches, disabled guards). "
-    f"Read every change to {FOLDER}/ in the diff: a weakened probe or contract line is a finding.\n"
-    "Group failures by root cause and repair each in its owning module (codebase-design); never add code per finding. " + _FOLDER +
-    "Write each of your probes there (its manifest line is added for you); a repair is one cumulative diff outside the checkout. "
-    "Record once, by the call below: each claim, with its probe's command or its decision question when it has one, and the repair when you give one. "
-    "The workflow judges the folder: a probe that fails on the reviewed tree and a cost not met there are findings, a probe that passes is coverage, "
-    "and a repair must make every probe pass and meet the cost; it is then applied to the lead's checkout. A rejected call records nothing: correct "
-    "or delete your probe and call again. Keep your probes under 1 minute in total. commit-ready only when nothing material is open; "
-    "context-mismatch only for mismatched identities. After recording, reply with a short report."
+    "Start from probe results and diff; inspect the original overlay only where needed. "
+    "Probe uncovered paths, regressions, spec boundaries, teardown on every exit, and state order. "
+    "Verify no avoidable work survives; reject benchmark-only or unsafe shortcuts and any weakened probe in the "
+    f"{FOLDER}/ diff. Every cost finding must be a failing `floor:` probe (`floor: COMMAND`), never a question or passing probe; "
+    "under dispute, keep every cost finding open (replacing any question or weak probe with a failing `floor:` probe) "
+    "unless shown a measurement proving removing the work costs more.\n"
+    "Group failures by root cause and repair in the owning module (codebase-design). " + _FOLDER +
+    "Write probes there (manifest lines added for you); optional repair is one cumulative diff outside the checkout. "
+    "Record once below: claims with probe command or decision question, and optional repair. "
+    "Failing probes stay open; passing probes are coverage; repairs must pass all probes and apply to the checkout. "
+    "Keep probes under 1 minute. `commit-ready` only with nothing open; `context-mismatch` only for identity mismatch. "
+    "Reply briefly."
 )
 
 
@@ -505,7 +499,7 @@ def main(argv: list[str] | None = None) -> int:
                         call = RECORD.format("commit-ready|fix-before-commit|context-mismatch")
                         call = f"the workflow tool's run with {call}" if provider == "codex" else f"`{SCRIPT_DIR.parents[1]}/repo-production-workflow/scripts/workflow.py` with {call}"
                         hdr = f"{_FINAL_BASE}\nRecording call, which returns its result: {call}\nFINDINGS.json: {FINDINGS_SHAPE}\n\n=== This consult: " + (
-                            "a return review\nJudge what the diff since what you last judged changes, your open findings and any dispute. Reuse current proof."
+                            "a return review\nJudge what changed since you last judged, open findings and any dispute. Never withdraw a cost finding over wording, scope, or prior probe style without a measurement proving removal costs more; convert any question or diagnostic into a failing `floor:` probe. Reuse current proof."
                             if cp["return"] else "the first final review\nJudge the whole change.")
                     parts = [
                         f"=== {hdr}\n\n=== Advisor checkpoint binding\nworkflowId: {active_wid}\nphase: {phase}\nnextAction: {cp.get('nextAction')}\npassStartOid: {cp.get('passStartOid')}\nactiveCandidateTree: {cp.get('activeCandidateTree')}\n",

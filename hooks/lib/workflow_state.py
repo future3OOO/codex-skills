@@ -11,35 +11,16 @@ import uuid
 from pathlib import Path
 from typing import Sequence
 
-from ._workflow_db import (
-    EvidenceWrite,
-    LedgerError,
-    LedgerMutation,
-    WorkflowError,
-    evidence_write,
-    mutation as _ledger_mutation,
-    read_active,
-    read_evidence,
-)
+from ._workflow_db import EvidenceWrite, LedgerError, LedgerMutation, WorkflowError, evidence_write, mutation as _ledger_mutation, read_active, read_evidence
 from .case_runner import (
-    FOLDER, _MANIFEST, _indexed, folder_text, folder_tree, judge, manifest_lines, new_folder, remove_execution_tree,
+    FOLDER, _MANIFEST, _indexed, folder_text, folder_tree, judge, manifest_lines, new_folder, remove_execution_tree, restore_floor,
     scratch_path as scratch_path, store_folder,
 )
 from .repo_identity import RepoIdentity
 from .workflow_documents import validate_advisor_projection, validate_design_declaration
 from .state_store import (
-    _EXECUTION,
-    _candidate_matches,
-    _flock,
-    _git,
-    active_candidate_tree,
-    analysis_unchanged,
-    changed_paths,
-    comparison_scope,
-    drifted_since,
-    is_reviewable_path,
-    repo_state_dir,
-    utc_timestamp,
+    _EXECUTION, _candidate_matches, _flock, _git, active_candidate_tree, analysis_unchanged, changed_paths,
+    comparison_scope, drifted_since, is_reviewable_path, repo_state_dir, utc_timestamp,
 )
 
 JsonObject = dict[str, object]
@@ -160,10 +141,6 @@ def _commit_oid(identity: RepoIdentity, ref: str = "HEAD") -> str | None:
         return None
 
 
-def _is_commit_oid(identity: RepoIdentity, value: object) -> bool:
-    return isinstance(value, str) and _commit_oid(identity, value) == value
-
-
 def commit_evidence_phase(identity: RepoIdentity, slug: str, workflow_id: str | None, phase: str, evidence_doc: JsonObject,
                           *, status: str = "passed") -> tuple[JsonObject, str]:
     """Commit the context bootstrap's validated evidence and its step."""
@@ -191,7 +168,7 @@ def record_base_oid(identity: RepoIdentity, slug: str, workflow_id: str | None, 
     caller reports that conflict, because a moving base would make successive
     per-edit growth measurements incoherent.
     """
-    if not _is_commit_oid(identity, oid):
+    if not isinstance(oid, str) or _commit_oid(identity, oid) != oid:
         raise ValueError("base OID must be a canonical commit OID for this repository")
     with _ledger_mutation(identity) as transaction:
         state = _bound_instance_state(transaction.state, slug, workflow_id)
@@ -343,8 +320,7 @@ def add_user_lines(identity: RepoIdentity, lines: list[str]) -> None:
 def judgment_lines(document: JsonObject, *, approval: bool = False) -> list[str]:
     """What a judgment holds against its folder, one line each, as its author is told it."""
     rows = [row for row in document["rows"] if row["verdict"] != "pass" and not (approval and row["version"] == "candidate")]
-    return [*document["errors"], *(f"{row['kind'] or 'probe'}: {row['command']}: {row['why']}" + (f" ({last})" if (last := _last(row).get("last")) else "") for row in rows),
-            *([] if document["cost"]["approvable" if approval else "met"] else ["cost: " + document["cost"]["line"]])]
+    return [*document["errors"], *(f"{row['kind'] or 'probe'}: {row['command']}: {row['why']}" + (f" ({last})" if (last := _last(row).get("last")) else "") for row in rows)]
 
 
 def _last_line(arm: JsonObject) -> JsonObject:
@@ -369,8 +345,9 @@ def _hold(state: JsonObject, document: JsonObject) -> EvidenceWrite:
     write = evidence_write(state["workflowId"], "judge", document)
     rows = document["rows"]
     failing = [row for row in rows if row["verdict"] != "pass"]
+    cost_line = (document.get("cost") or {}).get("line")
     state["judged"] = {"tree": document["tree"], "folder": document["folder"], "green": document["green"], "evidence": write.evidence_id,
-                       "probes": "not judged" if errors else f"{len(rows) - len(failing)} of {len(rows)} pass", "cost": document["cost"]["line"],
+                       "probes": "not judged" if errors else f"{len(rows) - len(failing)} of {len(rows)} pass", **({"cost": cost_line} if cost_line else {}),
                        "open": (state.get("judged") or {}).get("open", []) if errors else [row["command"] for row in failing],
                        **({"errors": errors} if errors else {}),
                        "failing": [{"probe": f"{row['kind'] or 'probe'}: {row['command']}", "version": row["version"], "why": row["why"], **_last(row)}
@@ -384,7 +361,6 @@ def _hold(state: JsonObject, document: JsonObject) -> EvidenceWrite:
 def _judge(identity: RepoIdentity, state: JsonObject, tree: str, previous=None, **options) -> JsonObject:
     return judge(identity, original_tree(identity, state), tree,
                  (evidence_document(identity, (state.get("judged") or {}).get("evidence")) or {}).get("rows", []) if previous is None else previous,
-                 tier=max(10.0, (state.get("approval") or {}).get("times", 10.0)),
                  cache=repo_state_dir(identity) / "execution-trees" / state["workflowId"], **options)
 
 
@@ -392,6 +368,7 @@ def advance(identity: RepoIdentity) -> JsonObject:
     """The lead's run: judge the folder on the candidate and hold the result. A judgment already green on this code
     and folder stands; any other is made again, taking each run it can from the last."""
     state = bound_state(identity)
+    restore_floor(identity, state.get("floorFolder"))
     candidate, judged = active_candidate_tree(identity), state.get("judged") or {}
     if not state.get("approval") or judged.get("green") and judged.get("tree") == candidate and judged.get("folder") == folder_tree(identity):
         return state
@@ -419,9 +396,8 @@ def commit_gate(identity: RepoIdentity, run: JsonObject, *, tree: str, report: J
 
 def record_approval(identity: RepoIdentity, answer: str, *, design: JsonObject | None = None, dispute: str | None = None) -> JsonObject:
     """The preflight advisor's answer. It approves when it begins with `approved` and the folder it leaves is in
-    order on the original: every `change` probe fails there, every `kept` probe passes, and one probe prints a cost
-    of at least COST_FLOOR. Approval records that folder, and after a dispute moves to it; anything else is its
-    author's to correct, and records nothing."""
+    order on the original: every `change` probe fails there, every `kept` probe passes, and every `floor` probe
+    finishes. Approval records that folder, and after a dispute moves to it; anything else records nothing."""
     state = bound_state(identity)
     if not re.match(r"\W*approved\b", answer, re.IGNORECASE):
         raise ValueError("the answer does not begin with `approved`: reply `approved`, then your findings, once the folder holds the contract, the probes and their manifest lines")
@@ -431,7 +407,8 @@ def record_approval(identity: RepoIdentity, answer: str, *, design: JsonObject |
         raise ValueError("the folder is not in order on the original: " + "; ".join(judgment_lines(document, approval=True)))
     with _change(identity, "approval") as (state, writes):
         writes.append(_hold(state, document))
-        state["approval"] = {"folder": document["folder"], "times": document["cost"]["times"], "evidence": writes[0].evidence_id, "findings": answer.strip()[:6000]}
+        state["approval"] = {"folder": document["folder"], "evidence": writes[0].evidence_id, "findings": answer.strip()[:6000]}
+        state["floorFolder"] = document["folder"]
         state["advisorPreflight"] = {"status": "approved"}
         if dispute is not None:
             state.setdefault("disputes", []).append({"text": dispute, "to": "preflight", "at": utc_timestamp(), "answer": answer.strip()[:2000]})
@@ -568,9 +545,8 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
     """The one recording call of both reviewers: every claim with its probe's command or its decision question, a
     withdrawal of the author's earlier finding, and one optional repair. The folder is judged as it stands by the
     judge every probe has. A probe not in the manifest takes its kind from its result on the original; one that
-    fails on the reviewed tree is a finding, one that passes is coverage. A repair makes every probe pass and
-    meets the cost on the reviewed tree plus its diff, and is then applied to the checkout. A rejected call
-    records nothing, leaves the manifest as it was and names every error."""
+    fails on the reviewed tree is a finding, one that passes is coverage. A repair makes every probe pass on the
+    reviewed tree plus its diff, and is then applied to the checkout. A rejected call records nothing."""
     if word not in VERDICTS:
         raise ValueError("--verdict is complete or incomplete for the code reviewer; commit-ready, fix-before-commit or context-mismatch for the final advisor")
     stage = VERDICTS[word]
@@ -597,84 +573,88 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
             errors.append(f"the repair is no diff file outside the checkout: {document['repair']}")
     if errors:
         raise ValueError("; ".join(errors))
+    extra_kinds = {}
     for item in document["findings"]:  # a probe given as its manifest line is its command
         if found := _MANIFEST.fullmatch(item.get("probe", "")):
             item["probe"] = found[2].strip()
+            if found[1] == "floor":
+                extra_kinds[item["probe"]] = "floor"
     probes = [item["probe"] for item in document["findings"] if "probe" in item]
     gone = {entry["probe"] for entry in mine if entry["id"] in withdrawn and "probe" in entry}
     manifest, saved = Path(identity.root) / FOLDER / "manifest", folder_text(identity, "manifest")
-    lines = [line for line in saved.splitlines() if not ((found := _MANIFEST.fullmatch(line.strip())) and found[2].strip() in gone)]
+    kept = [line for line in saved.splitlines() if not ((found := _MANIFEST.fullmatch(line.strip())) and found[2].strip() in gone)]
+    lines = [f"floor: {found[2].strip()}" if (found := _MANIFEST.fullmatch(line.strip())) and found[1] != "floor" and found[2].strip() in extra_kinds else line for line in kept]
     try:
-        if gone:  # a withdrawn probe leaves the manifest; a rejected call puts it back
+        if gone or lines != kept:  # a withdrawn or floor-upgraded probe updates the manifest; a rejected call puts it back
             manifest.write_text("".join(line + "\n" for line in lines))
-        reviewed = after = _judge(identity, state, candidate, extra=probes)
+        extra = [(extra_kinds.get(cmd), cmd) for cmd in dict.fromkeys(probes)]
+        reviewed = after = _judge(identity, state, candidate, extra=extra)
         rows = {row["command"]: row for row in reviewed["rows"]}
-        if not (reviewed["errors"] or reviewed["cost"]["approvable"]):  # the folder its author leaves is one approval takes: one cost probe, in order
-            errors.append(reviewed["cost"]["line"])
-        # any probe of the folder that decides nothing: unfinished, or unfit on the original (a change probe naming no folder file)
-        errors += [*reviewed["errors"], *(f"{row['command']}: {row['why']}" for row in reviewed["rows"]
+        check_rows = reviewed["rows"] if word in {"complete", "commit-ready"} or repair is not None else [
+            rows[cmd] for cmd in dict.fromkeys(probes) if cmd in rows]
+        errors += [*reviewed["errors"], *(f"{row['command']}: {row['why']}" for row in check_rows
                                           if row["verdict"] == "incomplete" or row["verdict"] == "fail" and row["version"] == "original")]
         failing = [row for row in reviewed["rows"] if row["verdict"] != "pass"]
-        missed = "" if reviewed["cost"]["met"] else f"; the cost: {reviewed['cost']['line']}"  # open like a failing probe
         if repair is not None and not errors:
-            if not (failing or missed):
-                errors.append("a repair comes with a probe, or the cost, that fails on the reviewed tree and passes with it")
+            if not failing:
+                errors.append("a repair comes with a probe that fails on the reviewed tree and passes with it")
             try:
-                after = _judge(identity, state, _indexed(identity, candidate, (("apply", "--cached", "-"), repair)), reviewed["rows"], extra=probes)
+                after = _judge(identity, state, _indexed(identity, candidate, (("apply", "--cached", "-"), repair)), reviewed["rows"], extra=extra)
                 errors += [] if after["green"] else [f"with the repair: {line}" for line in judgment_lines(after)]
             except RuntimeError as exc:
                 errors.append(f"the repair does not apply to the reviewed tree: {exc}")
         asks = [item for item in document["findings"] if "decision" in item]
-        if word in {"complete", "commit-ready"} and (asks or (failing or missed) and repair is None):
+        if word in {"complete", "commit-ready"} and (asks or failing and repair is None):
             errors.append(f"{word} leaves nothing open, but {len(failing) if repair is None else 0} probe(s) fail on the reviewed tree and {len(asks)} "
-                          f"question(s) are asked{missed if repair is None else ''}: give the repair, or record {'incomplete' if not final else 'fix-before-commit'}")
-        if word in {"incomplete", "fix-before-commit"} and not (failing or missed or asks):
-            errors.append(f"{word} names what is unmet: a probe that fails on the reviewed tree, its cost, or a decision question")
+                          f"question(s) are asked: give the repair, or record {'incomplete' if not final else 'fix-before-commit'}")
+        if word in {"incomplete", "fix-before-commit"} and not (failing or asks):
+            errors.append(f"{word} names what is unmet: a probe that fails on the reviewed tree or a decision question")
         if errors:
             raise ValueError("; ".join(dict.fromkeys(errors)))
         listed = {command for _, command in manifest_lines(identity)[0]}
         new = [f"{rows[command]['kind']}: {command}" for command in dict.fromkeys(probes) if command not in listed]
         if new:  # accepted: each new probe joins the manifest with the kind its result on the original gives it
             manifest.write_text("".join(line + "\n" for line in [*lines, *new]))
+        applied = None
+        if repair is not None:
+            try:
+                if not _candidate_matches(identity, candidate):
+                    raise RuntimeError("the checkout no longer is the reviewed tree")
+                _git(identity, "apply", "-", stdin=repair)
+                _EXECUTION.get()["candidates"].pop(identity.root, None)
+                applied = "applied to the checkout"
+            except RuntimeError as exc:
+                applied = f"not applied: {exc}"
+        tree = active_candidate_tree(identity)
+        repaired = applied == "applied to the checkout"
+        left = {**(after if repaired else reviewed), "folder": folder_tree(identity)}  # what this call leaves was judged above
+        pair = {"tree": tree, "folder": left["folder"]}
+        with _change(identity, f"record-{stage}", tree=tree) as (state, writes):
+            findings = state.setdefault("findings", [])
+            for entry in findings:  # an author's later record replaces its earlier questions
+                if entry["stage"] == stage and entry["status"] == "live" and ("decision" in entry or entry["id"] in withdrawn):
+                    entry["status"] = "withdrawn" if entry["id"] in withdrawn else "replaced"
+            number = sum(entry["stage"] == stage for entry in findings)
+            for item in document["findings"]:
+                if "withdraws" not in item:
+                    number += 1
+                    found = "decision" in item or "probe" in item and rows[item["probe"]]["verdict"] != "pass"
+                    findings.append({"id": f"{'F' if final else 'R'}{number}", "stage": stage, **item, "status": "live" if found else "note"})
+            writes += [_hold(state, left), evidence_write(state["workflowId"], f"findings-{stage}", {
+                "verdict": word, "findings": document["findings"], "reviewed": handed, "left": pair,
+                **({"repair": repair.decode("utf-8", "replace"), "applied": applied} if repair is not None else {})})]
+            repair_err = {"repairError": applied} if applied and not repaired else {}
+            state["floorFolder"] = left["folder"]
+            if final:
+                state["final"] = {"started": True, "recorded": recorded, "verdict": word, "judged": pair, **repair_err,
+                                  **({"repair": pair} if repaired else {"clean": pair} if word == "commit-ready" and repair is None else {})}
+                state.pop("settled", None)
+            else:
+                state["review"] = {"verdict": word, **pair, **repair_err}
         saved = None
     finally:
-        if saved is not None and gone:
+        if saved is not None and manifest.is_file() and folder_text(identity, "manifest") != saved:
             manifest.write_text(saved)
-    applied = None
-    if repair is not None:
-        try:
-            if not _candidate_matches(identity, candidate):
-                raise RuntimeError("the checkout no longer is the reviewed tree")
-            _git(identity, "apply", "-", stdin=repair)
-            _EXECUTION.get()["candidates"].pop(identity.root, None)
-            applied = "applied to the checkout"
-        except RuntimeError as exc:
-            applied = f"not applied: {exc}"
-    tree = active_candidate_tree(identity)
-    repaired = applied == "applied to the checkout"
-    left = {**(after if repaired else reviewed), "folder": folder_tree(identity)}  # what this call leaves was judged above
-    pair = {"tree": tree if repaired else candidate, "folder": left["folder"]}
-    with _change(identity, f"record-{stage}", tree=tree) as (state, writes):
-        findings = state.setdefault("findings", [])
-        for entry in findings:  # an author's later record replaces its earlier questions
-            if entry["stage"] == stage and entry["status"] == "live" and ("decision" in entry or entry["id"] in withdrawn):
-                entry["status"] = "withdrawn" if entry["id"] in withdrawn else "replaced"
-        number = sum(entry["stage"] == stage for entry in findings)
-        for item in document["findings"]:
-            if "withdraws" not in item:
-                number += 1
-                found = "decision" in item or "probe" in item and rows[item["probe"]]["verdict"] != "pass"
-                findings.append({"id": f"{'F' if final else 'R'}{number}", "stage": stage, **item, "status": "live" if found else "note"})
-        writes += [_hold(state, left), evidence_write(state["workflowId"], f"findings-{stage}", {
-            "verdict": word, "findings": document["findings"], "reviewed": handed, "left": pair,
-            **({"repair": repair.decode("utf-8", "replace"), "applied": applied} if repair is not None else {})})]
-        entry = {"verdict": word, **pair}
-        if final:
-            state["final"] = {"started": True, "recorded": recorded, "verdict": word, "judged": pair,
-                              **({"repair": pair} if repaired else {"clean": pair} if word == "commit-ready" and repair is None else {})}
-            state.pop("settled", None)
-        else:
-            state["review"] = entry
     return {"state": _live(identity, state), "recorded": word, **({"repair": applied} if applied else {}),
             "coverage": [command for command in dict.fromkeys(probes) if rows[command]["verdict"] == "pass"]}
 
@@ -719,16 +699,21 @@ def reply(identity: RepoIdentity, state: JsonObject, **details: object) -> JsonO
     output line of each, the cost line, the open findings."""
     judged, action = state.get("judged") or {}, state.get("nextAction")
     result = {"nextAction": action, "next": _sentence(identity, state)}
-    if judged and judged["tree"] == active_candidate_tree(identity) and judged["folder"] == folder_tree(identity):
+    candidate = active_candidate_tree(identity)
+    if judged and judged["tree"] == candidate and judged["folder"] == folder_tree(identity):
         result.update({key: judged[key] for key in ("probes", "cost") if key in judged})
         result.update({name: judged[key] for name, key in (("folder", "errors"), ("failing", "failing")) if judged.get(key)})
+    for stage_state in (state.get("final"), state.get("review")):
+        if isinstance(stage_state, dict) and stage_state.get("repairError") and stage_state.get("tree", (stage_state.get("judged") or {}).get("tree")) == candidate:
+            result.setdefault("repair", stage_state["repairError"])
+            break
     if findings := open_findings(state):
         result["findings"] = [{key: entry[key] for key in ("id", "claim", "probe", "decision") if key in entry} for entry in findings]
     if action == "complete":  # the reply that reads complete opens the lead's final report
         approved, folder = state["approval"]["folder"], folder_tree(identity)
         changed = [os.fsdecode(name) for name in _git(identity, "diff", "--name-only", "-z", approved, folder).split(b"\0") if name] if folder else []
         opening = [*(f"disputed: {entry['text']} Answer: {entry.get('answer', '')}"[:600] for entry in state.get("disputes", ())),
-                   *(line.strip() for line in folder_text(identity, "contract.md").splitlines() if re.match(r"\s*cost target:", line, re.IGNORECASE)),
+                   *([f"cost: {judged['cost']}"] if judged.get("cost") else []),
                    *([f"changed in {FOLDER}/ since approval: " + ", ".join(changed)] if changed else [])]
         if opening:
             result["finalReportBeginsWith"] = opening

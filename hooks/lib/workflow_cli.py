@@ -13,11 +13,11 @@ import tempfile
 from pathlib import Path
 
 from ._workflow_db import LedgerError, _canonical, history, read_evidence
-from .case_runner import FOLDER, folder_text, folder_tree
-from .command_runner import emit_json as _emit_json, interruptible, print_output as _print_output, run as _run, run_entry as _run_entry
+from .case_runner import FOLDER, folder_text, folder_tree, restore_floor
+from .command_runner import emit_json as _emit_json, interruptible, print_output as _print_output
 from .repo_identity import RepoIdentity, RepoIdentityError, resolve_repo_identity
 from .state_prune import prune
-from .state_store import active_candidate_tree, atomic_write_json, codex_home, comparison_scope, repo_state_dir, secure_dir, state_root
+from .state_store import active_candidate_tree, atomic_write_json, codex_home, comparison_scope, repo_state_dir, secure_dir, state_root, utc_timestamp
 from . import workflow_documents as wd, workflow_state as ws
 from .workflow_state import WorkflowError, _require_state, bound_state, read_workflow
 
@@ -138,41 +138,24 @@ def _intent(args: argparse.Namespace) -> str:
 
 def _gate(identity: RepoIdentity, state: JsonObject) -> tuple[JsonObject, JsonObject]:
     """Run the typed quality gate on the candidate and hold its result; a failing gate's bounded summary goes to stderr."""
-    base_ref = state.get("baseOid") or state["passStartOid"]
-    base = subprocess.run(["git", "-C", identity.root, "rev-parse", "--verify", "--quiet", "--end-of-options",
-                           f"{base_ref}^{{commit}}"], capture_output=True, text=True, check=False).stdout.strip()
-    # The tree this run's result will describe. The recorder compares it with the worktree at commit.
-    binding_error, tree = None, active_candidate_tree(identity)
-    command = [sys.executable, str(ROOT / "skills" / "production-code" / "scripts" / "code_quality_gate.py"),
-               "check", "--repo", identity.root, "--base-ref", base or base_ref]
-    raw, exit_code, timed_out = _run(command, identity, 900)
-    valid = not timed_out and exit_code == 0
-    gate = report = None
-    shown = raw
-    try:
-        # Text mode: the bounded summary for the lead, then the complete report the ledger keeps.
-        summary, _, line = raw.rstrip(b"\n").rpartition(b"\n")
-        report = json.loads(line.decode("utf-8"))
-        gate = wd.validate_gate_result(report)
-        shown, raw = summary.rstrip(b"\n") + b"\n", (json.dumps(gate, sort_keys=True) + "\n").encode()
-        valid = valid and gate.get("ok") is True
-        capture = next((error for error in gate["errors"] if str(error).startswith("candidate capture ")), None)
-        if capture is not None:
-            # Drift and outright capture failure are one condition here: the gate
-            # never held a tree still, so nothing it reports binds to one.
-            binding_error = (
-                "reviewable tree changed during the quality-gate run"
-                if capture.startswith("candidate capture drift:")
-                else f"the quality gate could not capture the reviewable tree: {capture}"
-            )
-    except (UnicodeError, json.JSONDecodeError, ValueError) as exc:
-        valid = False
-        binding_error = str(exc)
-    run = _run_entry(raw, exit_code, timed_out, command=shlex.join(command), valid=valid and binding_error is None,
-                     baseCommit=base or None, gate=gate, bindingError=binding_error)
-    state, recorded = ws.commit_gate(identity, run, tree=tree, report=report if gate is not None else None)
+    base_ref, tree = str(state.get("baseOid") or state["passStartOid"]), active_candidate_tree(identity)
+    scripts = str(ROOT / "skills" / "production-code" / "scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    from _quality_gate.runner import check as _gate_check, format_text as _gate_text
+    report = _gate_check(Path(identity.root), base_ref, False, identity)
+    gate = {"ok": bool(report["ok"]), "errors": report.get("errors") or []}
+    base = str(((report.get("evaluation") or {}).get("base") or {}).get("commit") or "") or None
+    capture = next((error for error in gate["errors"] if str(error).startswith("candidate capture ")), None)
+    binding_error = (None if capture is None else "reviewable tree changed during the quality-gate run"
+                     if capture.startswith("candidate capture drift:") else f"the quality gate could not capture the reviewable tree: {capture}")
+    run = {"exitCode": 0 if gate["ok"] else 2, "timedOut": False, "at": utc_timestamp(), "valid": gate["ok"] and binding_error is None,
+           "baseCommit": base, "gate": gate, "bindingError": binding_error,
+           "command": shlex.join([sys.executable, str(ROOT / "skills/production-code/scripts/code_quality_gate.py"), "check", "--repo", identity.root, "--base-ref", base or base_ref])}
+    state, recorded = ws.commit_gate(identity, run, tree=tree, report=report)
     if recorded["valid"] is True:  # a passing gate's report stays in the ledger
         return state, {}
+    shown = (_gate_text(report) + "\n").encode("utf-8")
     if recorded.get("reportEvidenceId"):
         # The whole report is saved outside chat; the reply carries its bounded projection.
         location = Path(tempfile.gettempdir()) / f"{recorded['reportEvidenceId']}.json"
@@ -187,8 +170,8 @@ def _advance(identity: RepoIdentity) -> tuple[JsonObject, JsonObject]:
     """Judge every probe on the candidate, then run the quality gate once that is green and no gate result describes this code."""
     state = ws.advance(identity)
     judged, gate, candidate = state.get("judged") or {}, state.get("gate") or {}, active_candidate_tree(identity)
-    if (judged.get("green") and judged.get("tree") == candidate and judged.get("folder") == folder_tree(identity)
-            and not (gate.get("valid") and ws._same_code(identity, gate.get("tree"), candidate))):
+    if (state.get("nextAction") == "tdd" and judged.get("green") and judged.get("tree") == candidate
+            and judged.get("folder") == folder_tree(identity) and not (gate.get("valid") and gate.get("tree") == candidate)):
         return _gate(identity, state)
     return state, {}
 
@@ -309,6 +292,7 @@ def main(argv: list[str] | None = None, *, evidence_file: bool = False) -> int:
                 state = bound_state(identity)
                 if not state.get("approval"):
                     raise WorkflowError(f"nothing is approved yet to dispute: {ws._sentence(identity, state)}")
+                restore_floor(identity, state.get("floorFolder"))  # the author is asked about its own floor, never the lead's edit of it
             elif identity is not None:
                 state = _next(identity, values[first == "next":])
             else:

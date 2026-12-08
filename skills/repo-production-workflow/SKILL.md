@@ -52,11 +52,12 @@ is edited in place, and each review's diff covers the folder like code.
   project's own test runner. A probe's path is its own: no existing file's.
 - `manifest`: one line per probe. `change: COMMAND` fails on the original and passes
   on the candidate; it names a probe file or its directory. `kept: COMMAND` passes on
-  both and may run tracked tests.
+  both and may run tracked tests. `floor: COMMAND` must pass on the candidate
+  (original may pass or fail) and belongs to its author.
 
 A probe prints `WORKFLOW_RESULT=<JSON>` for what both versions keep, before asserting
-what changes: the two values must be equal. One probe prints
-`WORKFLOW_COST=<seconds>` for the whole operation; `code-quality` owns that rule. A
+what changes: the two values must be equal. A floor probe may print
+`WORKFLOW_COST=<seconds>` for reporting only; nothing gates on time. A
 run that times out (30 s; 300 s for one that writes a real model session log) or is
 killed for memory decides nothing.
 
@@ -84,17 +85,16 @@ AGENTS.md's GitNexus checks on what the packet's rows leave unanswered.
 
 Write `.workflow-probes/contract.md` with `production-preflight`, then call `[]`.
 The preflight advisor investigates the same operation with full access, writes the
-probes and their manifest lines, edits the contract in place (settled readings, the
-cost target) and approves; the workflow judges the folder on the original.
-The lead builds to the approved folder: its first implementation meets the cost
-target on the whole operation.
+probes (including `floor:` probes) and edits the contract in place (design, settled
+readings) and approves; the workflow judges the folder on the original.
+The lead builds to the approved folder and its floor.
 
 ### 5. Implement and compare
 
 Invoke `production-code` for its standards. Reuse the existing Module and remove the
 machinery the change replaces. Follow TDD's
 [required probe loop](../tdd/SKILL.md#required-probe-loop): edit, then `[]`, which
-judges every probe on both versions and, once all pass and the cost is met, runs the
+judges every probe on both versions and, once all pass, runs the
 typed quality gate. Run the project's own lint, type checks and build as well.
 
 ### 6. Delegate code review
@@ -123,7 +123,7 @@ open question is answered by an edit or a `dispute`.
 
 ### 8. Completion
 
-Completion is a state, with no call left: every probe passes, the cost is met, the
+Completion is a state, with no call left: every probe passes, the
 gate passes, no finding is open, and the code and folder are exactly those the final
 advisor judged clean, those its applied repair left, or those on which the lead's
 fix closed its last finding. The reply that reaches it says so; open the final report

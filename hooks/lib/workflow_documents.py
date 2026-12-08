@@ -80,13 +80,6 @@ def validate_design_declaration(value: object) -> JsonObject:
     raise ValueError("governed design declaration status must be present or absent")
 
 
-def validate_gate_result(value: object) -> JsonObject:
-    if (not isinstance(value, dict) or not isinstance(value.get("checks"), list)
-            or not isinstance(value.get("gateVersion"), str) or not isinstance(value.get("ok"), bool)):
-        raise ValueError("quality-gate output is not the bundled gate's JSON verdict")
-    return {"ok": value["ok"], "errors": value.get("errors") or []}
-
-
 def _text(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
