@@ -5,24 +5,28 @@ description: Review a diff since a fixed point along independent Standards and S
 
 # Code review
 
-Start in a fresh native context. Work in the lead's checkout; keep scratch outside it, isolated and cleaned up. Only the workflow records evidence and verdict. Never edit candidate, contract, Git or ledger, merge, install, begin a pass or bootstrap.
+Start in a fresh native context. Work in the lead's checkout. Never edit the candidate's code, Git or the ledger, merge, install, begin a pass or bootstrap; your only writes are your probes in `.workflow-probes/` and files in the package directory.
 
-For governed work create a temporary directory outside the checkout and load the full review package through the workflow tool:
-`mcp__workflow__run` with `args` `["checkpoint", "--phase", "code-review", "--channel-dir", "<temp-dir>"]`.
+For governed work load the review package through the workflow tool: `mcp__workflow__run` with `args` `["review"]`. It names a directory and its files: the request, the context projection, the contract, each probe's result on both versions with cost and CPU, the finding ledger, and one diff of code and folder.
 
-On the first review, read every channel, diff and changed file. On return, check the repair since your verdict, outstanding findings and their current evidence. Follow the full diff and source when an affected behavior reaches beyond the repair. Reuse graph evidence to trace callers, callees, state writers and unchanged surfaces; reinspect changed targets. Outside a pass review the Git target without creating state.
+On the first review, read every file and each changed file. On return, the diff starts at what you last judged: check it and your open findings. Follow the full diff and source when an affected behavior reaches beyond the repair. Reuse graph evidence to trace callers, callees, state writers and unchanged surfaces; reinspect changed targets. Outside a pass review the Git target without creating state.
 
 ## Independent judgment
 
-Apply `code-quality`, `codebase-design` and `AGENTS.md`'s hard invariants and Minimal Whole-System Cost. Judge Standards (quality, invariant and bloat defects) separately from Spec (missing requirements, unauthorized effects, unsupported claims). Verify original failure, current result and preservation separately against the request and original operations; green cases cannot authorize omitted responsibilities, and equal failures or unexecuted runs prove nothing. For a case marked `failedOnSameCode`, settle its input against the request and original. Do not invent distinguishing inputs for equivalent changes.
+Apply `code-quality`, `codebase-design` and `AGENTS.md`'s hard invariants and Minimal Whole-System Cost. Judge Standards (quality, invariant and bloat defects) separately from Spec (missing requirements, unauthorized effects, unsupported claims). Verify original failure, current result and preservation separately against the request and original operations; green probes cannot authorize omitted responsibilities, and equal failures or unexecuted runs prove nothing. Read every folder change in the diff: a weakened probe, a removed manifest line or a loosened `cost target:` line is a finding. Do not invent distinguishing inputs for equivalent changes.
 
-A demonstrated cheaper correct design across the whole requested path (existing machinery included) blocks approval even when another cost improved. Trace shared root causes first; any repair you supply deepens the owning module, never adds code per finding, and justifies growth with a cause test or measured less work.
+A demonstrated cheaper correct design across the whole requested path (existing machinery included) blocks approval even when another cost improved. Trace shared root causes first; any repair you supply deepens the owning module, never adds code per finding, and justifies growth with a failing probe or measured less work.
 
 - A benchmark-only or production-unsafe shortcut (an input-keyed cache, a disabled safety or concurrency guard) is a defect however fast it is.
 - Probe input shapes the hot-path fixture never reaches, and cleanup and cancellation lifecycles.
 
 ## Record
 
-One call records it all: the verdict command plus `--input VERDICT.json`, shaped as `responseFormat`. Report missing proof via `causes` (with a runnable `test`) or `items` (map items whose open work the finding waits on; it settles once none has any). Each finding names what decides its input; one nothing independent decides is a report line, unless it needs semantic judgment (omit `decision` otherwise). A cause names its findings and one test reporting each by id on its own input and one more; with a `repair` (one diff outside the checkout) it fails on the reviewed tree and passes with it; without one it binds if it passes on the original and fails on the candidate. Retire a recorded case a cause disproves under `retires`. All tests run within a minute; note cut bounds. The workflow runs tests and recorded cases and records failed checks as report lines, never returned to you. Scratch calls only investigate.
+Write each probe as a file in `.workflow-probes/` at its repo-relative path; its manifest line is added for you. Write `FINDINGS.json`, shaped as the package's `findings`, and any repair (one diff of the code) in the package directory. One call records it all: `args` `["record", "--verdict", "complete"|"incomplete", "--input", "<FINDINGS.json>"]`.
 
-Return the Standards/Spec verdict, receipts, report lines and the verdict receipt's `leadNext` call exactly as given. On a return review one verdict settles your open findings: restate each by id, without a decision once the current evidence settles it, with its decision or cause while it holds. Withdraw your own check a replaced test or evidence supersedes in that verdict: `"rejected": true`, its `priorFinding` and what replaces it.
+- A claim with a `probe` (its command) runs on both versions. Failing on the reviewed tree, it is a finding the lead must close; passing, it is coverage.
+- A claim with a `decision` is a question only semantic judgment settles: the lead answers in a follow-up task, and your next record replaces it.
+- A claim alone is a report line. `withdraws` names your own earlier finding by id.
+- A `repair` comes with a probe, or the cost, failing on the reviewed tree. It must make every probe pass and meet the cost; it is then applied to the lead's checkout.
+
+A rejected call records nothing and names every error: correct or delete your probe and call again. Keep your probes within a minute in total. Return the Standards/Spec verdict, report lines and the call's reply.

@@ -3,11 +3,10 @@ This is not a selectable backend or public persistence Interface.  It is the
 workflow Module's local-runtime implementation: one on-disk database per
 repository slot. Events are receipts; each workflow's current state lives on its
 row, and the active workflow is the one the latest activating event names.
-Evidence stores Behavior Map items and run rows once each, content-addressed.
+Evidence stores a judged probe's row and a gate report once each, content-addressed.
 """
 from __future__ import annotations
 import contextlib
-import contextvars
 from functools import partial
 import hashlib
 import json
@@ -16,23 +15,21 @@ import sqlite3
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterator, NoReturn, Sequence
+from typing import Iterator, NoReturn, Sequence
 from .repo_identity import RepoIdentity
-from .state_store import _EXECUTION, _candidate_matches, repo_state_dir, state_root, utc_timestamp
+from .state_store import _candidate_matches, repo_state_dir, state_root, utc_timestamp
 DATABASE_NAME = "workflow.sqlite3"
 DATABASE_FILES = frozenset({DATABASE_NAME, *(f"{DATABASE_NAME}{suffix}" for suffix in ("-journal", "-wal", "-shm"))})
 AUTHORITY = "sqlite-event-ledger-v1"
 STATE_SCHEMA_VERSION = 1
-# Format 3 keeps state on workflow rows and evidence lists as zlib-compressed parts. A ledger
+# Format 4 holds passes whose unit of proof is the probe: a judged folder, never a requirement map. A ledger
 # of another format belongs to the workflow tree that wrote it and is refused.
-LEDGER_FORMAT = "3"
+LEDGER_FORMAT = "4"
 POLICY_VERSION = 1
 BUSY_TIMEOUT_MS = 2500
-# Lists stored as content-addressed parts: the same item, run or gate report is
+# Lists stored as content-addressed parts: the same probe row or gate report is
 # written once however many evidence documents carry it.
-PART_PATHS = (("behaviorMap",), ("runs",), ("document", "behaviorMap"), ("preflightDraft", "behaviorMap"), ("report",), ("values",))
-# `record --check`: every recorder runs its whole transaction, then rolls back.
-CHECK_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar("check_only", default=False)
+PART_PATHS = (("rows",), ("report",))
 JsonObject = dict[str, object]
 class LedgerError(RuntimeError):
     """The authoritative workflow ledger could not be read or changed."""
@@ -153,13 +150,6 @@ def _schema(connection: sqlite3.Connection) -> None:
             workflow_id TEXT NOT NULL REFERENCES workflows(workflow_id) ON DELETE CASCADE,
             part_json TEXT NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS execution_cache (
-            workflow_id TEXT NOT NULL REFERENCES workflows(workflow_id) ON DELETE CASCADE,
-            context_key TEXT NOT NULL, arm_key TEXT NOT NULL,
-            part_id TEXT NOT NULL REFERENCES evidence_parts(part_id) ON DELETE CASCADE,
-            arm_index INTEGER NOT NULL,
-            PRIMARY KEY (workflow_id, context_key, arm_key)
-        );
         CREATE TABLE IF NOT EXISTS workflow_events (
             event_id INTEGER PRIMARY KEY AUTOINCREMENT,
             workflow_id TEXT NOT NULL REFERENCES workflows(workflow_id) ON DELETE CASCADE,
@@ -225,38 +215,17 @@ def _part_holders(document: JsonObject) -> Iterator[tuple[JsonObject, str]]:
         if isinstance(holder, dict) and path[-1] in holder:
             yield holder, path[-1]
 def _insert_evidence(connection: sqlite3.Connection, writes: Sequence[EvidenceWrite]) -> None:
-    # Publish structured results in the same transaction as the comparisons that refer to them.
-    staged = (_EXECUTION.get() or {}).get("resultEvidence", {})
-    if staged and writes:
-        owners = {write.workflow_id for write in writes}
-        pending = {key: value for key, value in staged.items() if value.workflow_id in owners}
-        for key, in connection.execute("SELECT evidence_id FROM evidence WHERE evidence_id IN (SELECT value FROM json_each(?))",
-                                       (_canonical(list(pending)),)):
-            del pending[key]
-        writes = (*pending.values(), *writes)
     for write in writes:
         stored = json.loads(_canonical(write.document))
         for holder, key in _part_holders(stored):
             if not isinstance(holder[key], list):
                 continue
-            if key == "runs":
-                holder[key] = [{name: field for name, field in run.items() if name != "runIndex"} for run in holder[key]]
             parts = [(_logical_id("part", write.workflow_id, "part", value), _canonical(value)) for value in holder[key]]
             connection.executemany(
                 """INSERT INTO evidence_parts(part_id, workflow_id, part_json) VALUES (?, ?, ?)
                    ON CONFLICT(part_id) DO NOTHING""",
                 ((part_id, write.workflow_id, zlib.compress(text.encode())) for part_id, text in parts),
             )
-            if key == "runs":
-                for suffix in ("", "/inputs"):
-                    connection.executemany(
-                        "INSERT OR IGNORE INTO execution_cache(workflow_id, context_key, arm_key, part_id, arm_index) VALUES (?, ?, ?, ?, ?)",
-                        ((write.workflow_id, arm["contextKey"] + suffix,
-                          hashlib.sha256(_canonical(arm.get("files")).encode()).hexdigest() if suffix else arm["key"], part_id, index)
-                         for run, (part_id, _) in zip(holder[key], parts) if isinstance(run, dict)
-                         for index, arm in enumerate(run.get("arms", []))
-                         if arm.get("contextKey") and arm.get("key") and arm.get("outcome") in {"passed", "failed"}),
-                    )
             holder[key] = {"parts": [part_id for part_id, _ in parts]}
         connection.execute(
             """INSERT INTO evidence(
@@ -272,12 +241,10 @@ def _insert_evidence(connection: sqlite3.Connection, writes: Sequence[EvidenceWr
                 _canonical(stored),
             ),
         )
-def _document(connection: sqlite3.Connection, text: str, *, restore_runs: bool = True) -> JsonObject:
+def _document(connection: sqlite3.Connection, text: str) -> JsonObject:
     """A stored evidence document with its content-addressed parts restored."""
     value = json.loads(text)
     for holder, key in _part_holders(value) if isinstance(value, dict) else ():
-        if key == "runs" and not restore_runs:
-            continue
         reference = holder[key]
         if isinstance(reference, dict) and set(reference) == {"parts"}:
             ids = list(reference["parts"])
@@ -287,8 +254,6 @@ def _document(connection: sqlite3.Connection, text: str, *, restore_runs: bool =
             if not set(ids) <= set(rows):
                 raise LedgerError("stored evidence references a missing part")
             holder[key] = [json.loads(zlib.decompress(rows[i])) for i in ids]
-            if key == "runs":
-                holder[key] = [{**run, "runIndex": index} for index, run in enumerate(holder[key])]
     return value
 def _append_event(
     connection: sqlite3.Connection,
@@ -322,10 +287,6 @@ def _state(row: sqlite3.Row) -> JsonObject:
             or state.get("schemaVersion") != STATE_SCHEMA_VERSION
             or state.get("workflowId") != row["workflow_id"]):
         raise LedgerError("authoritative workflow contains invalid state")
-    # A ledger written before tree identity binds by manifest id; the candidate tree it last recorded stands for it.
-    for legacy, field in (("qualityGateManifestId", "qualityGateTree"), ("reviewManifestId", "reviewTree")):
-        if state.pop(legacy, None):
-            state.setdefault(field, state.get("activeCandidateTree"))
     return state
 def _active(connection: sqlite3.Connection) -> JsonObject | None:
     row = connection.execute(
@@ -358,7 +319,7 @@ class LedgerMutation:
         _append_event(self.connection, state, kind, evidence=evidence, activate=activate)
         self.state = state
         return state
-    def evidence(self, evidence_id: str | None, *, restore_runs: bool = True) -> JsonObject | None:
+    def evidence(self, evidence_id: str | None) -> JsonObject | None:
         if not evidence_id:
             return None
         row = self.connection.execute(
@@ -366,7 +327,7 @@ class LedgerMutation:
         ).fetchone()
         if row is None:
             return None
-        value = _document(self.connection, str(row["document_json"]), restore_runs=restore_runs)
+        value = _document(self.connection, str(row["document_json"]))
         return value if isinstance(value, dict) else None
 @contextlib.contextmanager
 def mutation(
@@ -380,10 +341,7 @@ def mutation(
             if (expected_candidate_tree is not None
                     and not _candidate_matches(identity, expected_candidate_tree)):
                 raise LedgerError("active candidate changed during workflow mutation")
-            if CHECK_ONLY.get():
-                connection.rollback()
-            else:
-                connection.commit()
+            connection.commit()
         except Exception:
             connection.rollback()
             raise
@@ -395,8 +353,7 @@ def read_active(identity: RepoIdentity) -> JsonObject | None:
         if state is not None:
             _validate_state_identity(identity, state)
         return state
-def read_evidence(identity: RepoIdentity, evidence_id: str, *, restore_runs: bool | Callable[[str], bool] = True) -> JsonObject | None:
-    """The evidence envelope; a callable `restore_runs` decides from the evidence kind within the one read."""
+def read_evidence(identity: RepoIdentity, evidence_id: str) -> JsonObject | None:
     if _store_exists(identity):
         with _connection(identity) as connection:
             row = connection.execute(
@@ -411,32 +368,9 @@ def read_evidence(identity: RepoIdentity, evidence_id: str, *, restore_runs: boo
                     "kind": str(row["kind"]),
                     "schemaVersion": int(row["schema_version"]),
                     "recordedAt": str(row["recorded_at"]),
-                    "document": _document(connection, str(row["document_json"]), restore_runs=(
-                        restore_runs if isinstance(restore_runs, bool) else restore_runs(str(row["kind"])))),
+                    "document": _document(connection, str(row["document_json"])),
                 }
     return None
-
-def cached_arms(identity: RepoIdentity, workflow_id: str, contexts, keys) -> list[JsonObject]:
-    if not contexts or not workflow_id or not _store_exists(identity):
-        return []
-    with _connection(identity) as connection:
-        decoded = {}
-        def document(raw):
-            if raw not in decoded:
-                decoded[raw] = json.loads(zlib.decompress(raw))
-            return decoded[raw]
-        connection.create_function("input_keys", 2, lambda raw, index: json.dumps(keys(document(raw)["arms"][index])))
-        rows = connection.execute(
-            "SELECT DISTINCT result.part_json, hit.arm_index FROM execution_cache AS seed "
-            "JOIN evidence_parts AS part ON part.part_id = seed.part_id "
-            "JOIN json_each(input_keys(part.part_json, seed.arm_index)) AS wanted "
-            "JOIN execution_cache AS hit ON hit.workflow_id = seed.workflow_id "
-            "AND hit.context_key = substr(seed.context_key, 1, length(seed.context_key) - 7) AND hit.arm_key = wanted.value "
-            "JOIN evidence_parts AS result ON result.part_id = hit.part_id "
-            f"WHERE seed.workflow_id = ? AND seed.context_key IN ({','.join('?' for _ in contexts)})",
-            (workflow_id, *(context + "/inputs" for context in contexts)),
-        ).fetchall()
-        return [document(row["part_json"])["arms"][row["arm_index"]] for row in rows]
 
 
 def history(identity: RepoIdentity, workflow_id: str | None = None) -> JsonObject:

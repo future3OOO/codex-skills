@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import contextlib
 from contextvars import ContextVar
-import importlib.util
 import json
 import os
 import subprocess
@@ -11,19 +10,12 @@ import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from types import ModuleType
 from typing import Iterator
 
 import fcntl
 
 from .repo_identity import RepoIdentity
 from . import codex_home as codex_home, secure_dir, state_root  # codex_home: re-exported for this Module's importers
-
-_PATH_POLICY_FILE = (
-    Path(__file__).resolve().parents[2]
-    / "skills" / "production-code" / "scripts" / "_quality_gate" / "path_policy.py"
-)
-_path_policy: ModuleType | None = None
 
 DOC_SUFFIXES = {".md", ".markdown", ".rst", ".adoc"}
 SCRATCH_PARTS = {"scratchpad", ".scratch", ".gitnexus"}
@@ -280,22 +272,3 @@ def drifted_since(identity: RepoIdentity, recorded: str) -> list[str]:
     finally:
         _EXECUTION.reset(token)
     return [path for path in changed_paths(identity, recorded, current) if is_reviewable_path(path)]
-
-
-def _path_policy_module() -> ModuleType | None:
-    global _path_policy
-    if _path_policy is None:
-        try:
-            spec = importlib.util.spec_from_file_location("_workflow_path_policy", _PATH_POLICY_FILE)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-        except (OSError, AttributeError, ImportError, SyntaxError):
-            return None
-        _path_policy = module
-    return _path_policy
-
-
-def is_test_path(path: str) -> bool:
-    """Test inputs by filename; an unavailable policy stays production."""
-    module = _path_policy_module()
-    return module is not None and module.is_test_path(path.replace("\\", "/"))

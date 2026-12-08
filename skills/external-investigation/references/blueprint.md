@@ -30,7 +30,7 @@ only the following material that affects the investigation:
 6. **First slice and validation.** The smallest end-to-end slice that establishes a
    consequential desired behavior, its acceptance outcome and preservation checks. For unresolved
    assumptions, specify a validation operation, expected observation and consequence
-   of failure. Proposed checks are not executed proof or a duplicate Behavior Map.
+   of failure. Proposed checks are not executed proof or a duplicate of a pass's probes.
 7. **Readiness and gaps.** Unresolved questions, decision impact, next action and the
    evidence needed. Note channels searched and important coverage limits.
 

@@ -4,15 +4,15 @@ A strong test is a real probe of one **independently-failable observable outcome
 
 A behavior test survives internal refactoring: if observable behavior is unchanged but the test breaks, the test is coupled to implementation. Several assertions are valid when they jointly prove one behavior; one assertion can still hide an over-broad behavior.
 
-Record direct operations through `workflow.py tdd`. Reuse the project's runner,
+Write direct operations as probe files in `.workflow-probes/`. Reuse the project's runner,
 fixtures and supported execution matrix; use a focused script where none exists.
 
-Recorded comparison probes need not be committed: immutable `probeTree` files and
-support remain the proof when their maintained copies are removed. Removing support
-also requires running the affected surviving maintained tests as named cases.
+A probe stays out of Git. A `kept` probe that runs a tracked test runs each version's
+own copy, and a test edit in the diff is reviewed as code; to hold a tracked test fixed,
+copy it into the folder under a new path.
 
-Commit a probe only for regression coverage no existing check has, as the
-smallest case calling that owner. Additional checks
+Ship a probe only for regression coverage no existing check has, as the
+smallest case calling that owner: copy it unchanged to its path in the checkout. Additional checks
 require distinct coverage, with defect sensitivity
 and no narrowing of the contract; they do not replace production acceptance. Apply
 [Production Code's comparison rules](../production-code/SKILL.md#lowest-cost-implementation-decision)
@@ -59,11 +59,11 @@ Request: stop the `OUT_Q` output and keep `OUT_K`. The edit turns `if P and X an
 
 A changed path that produces values puts its boundaries in the family too: zero, one and several results; below, at and above a limit. Assert the actual contents and effects, and the absence of output where it applies.
 
-The runner checks each command's exit on both sources. It does not prove Interface reach, context completeness or pair independence. The existing advisor and reviewer judge them: they match pairs by **condition AND decisive context**, including contexts for retained outcomes, and TDD does not close with a missing or unverified context or a difference the request does not permit.
+The runner checks each command's exit and printed result on both sources. It does not prove Interface reach, context completeness or pair independence. The existing advisor and reviewer judge them: they match pairs by **condition AND decisive context**, including contexts for retained outcomes, and TDD does not close with a missing or unverified context or a difference the request does not permit.
 
 ## Attribution
 
-The existing reviewer must check that a claimed regression comes from the affected behavior, using the source and raw output. The recorder compares exit codes. It does not classify collection, import, setup or missing-API failures. A failure before the asserted operation does not establish that operation's behavior.
+The existing reviewer must check that a claimed regression comes from the affected behavior, using the source and raw output. The runner compares exits and printed results. It does not classify collection, import, setup or missing-API failures. A failure before the asserted operation does not establish that operation's behavior.
 
 Assert meaningful public outputs and state effects with real collaborators. For a rejected transfer, assert the error, unchanged independently read balances and uncommitted result. Keep every independently falsifiable obligation covered. The runner executes the same assertions on each source version; existing review checks whether those assertions express the original objective.
 

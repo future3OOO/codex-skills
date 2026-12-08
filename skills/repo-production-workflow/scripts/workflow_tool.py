@@ -3,8 +3,8 @@
 
 A shell call is handed back to the model after 30 seconds and then polled with model requests; a tool call returns
 when the tool does. `run` starts `workflow.py <args>` in the repository of `cwd` and returns the command's whole
-output; a failing command adds `exit status N` and marks the result an error. Without a verb the command is `next`,
-the active pass's next operation, and `args` are added to it. The command gets the environment of the Codex process
+output; a failing command adds `exit status N` and marks the result an error. Without a word the command is the
+active pass's next step. The command gets the environment of the Codex process
 that started this server: a server itself is given a handful of variables, without the workflow's state root or the
 advisor's settings.
 
@@ -28,7 +28,7 @@ from urllib.request import url2pathname
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 TOOL = {"name": "run", "description": "Run the active workflow pass's next step in this session's checkout to its end and return its whole output. "
-        "`args`: empty, or the arguments the last reply's `next` names; `begin --slug NAME` starts a pass.",
+        "`args`: empty for the next step; `begin --slug NAME` starts a pass, `dispute TEXT` asks its last judge, `abandon` ends it.",
         "inputSchema": {"type": "object", "properties": {
             "cwd": {"type": "string"}, "args": {"type": "array", "items": {"type": "string"}}}}}
 
@@ -56,21 +56,21 @@ def lead(args: list[str]) -> int:
     with open(os.devnull, "rb") as empty:
         os.dup2(empty.fileno(), 0)
     from hooks.lib.workflow_cli import main
-    if args[0] == "begin":  # its receipt names its next step, the bootstrap, which this same call runs and reports
+    if args[0] == "begin":  # its reply names its next step, the bootstrap, which this same call runs and reports
         try:
             with redirect_stdout(io.StringIO()) as begun:
-                code = main(args, replace=False)
+                code = main(args)
         except SystemExit:  # --help: its text is the reply
             print(begun.getvalue(), end="")
             raise
-        return code or main(["next"], replace=False)
-    return main(args, replace=False, evidence_file=True)
+        return code or main(["next"])
+    return main(args, evidence_file=True)
 
 
 def serve() -> None:
     from hooks.lib.command_runner import run
     from hooks.lib.repo_identity import RepoIdentityError, resolve_repo_identity
-    from hooks.lib.workflow_state import LedgerError, abandon, operation_receipt
+    from hooks.lib.workflow_state import LedgerError, abandon
 
     environment = dict(entry.split("=", 1) for entry in os.fsdecode(Path(f"/proc/{os.getppid()}/environ").read_bytes()).split("\0") if "=" in entry)
     os.environ.update(environment)  # what this process reads itself, as abandon does, comes from where every command's does
@@ -139,7 +139,7 @@ def serve() -> None:
                 answer = ask(f"Abandon workflow pass {state['slug']} in {identity.root}? It ends without completing; its evidence stays.",
                              cancel) if state.get("phase") not in {None, "complete", "abandoned"} else None
                 ended = abandon(identity, answer, state.get("workflowId"))
-                code, text = 0, json.dumps(operation_receipt(ended, identity, abandoned=ended["abandoned"]), sort_keys=True)
+                code, text = 0, json.dumps({"abandoned": ended["abandoned"], "next": "This pass has ended: begin --slug NAME starts another."}, sort_keys=True)
             else:
                 raw, code, _ = run([sys.executable, __file__, *args], identity, float("inf"), env, cancel)
                 text, suffix = raw.decode(errors="replace"), f"exit status {code}" if code else ""

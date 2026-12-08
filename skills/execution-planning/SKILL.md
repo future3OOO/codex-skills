@@ -48,7 +48,7 @@ python3 <estate>/skills/repo-production-workflow/scripts/workflow.py paths --rep
 Create exactly one advisor-bound governing design for the planned work. Before the first advisor consult, the design must contain:
 
 - the complete decided design and delivery map
-- every material preservation obligation and load-bearing assumption, stated in prose the Behavior Map can turn into concrete attacks
+- every material preservation obligation and load-bearing assumption, stated in prose a pass's probes can turn into concrete attacks
 - every unverified falsifiable prediction explicitly marked unresolved
 
 The wrapper records the design's declaration (its SHA-256, or a stated absence) as workflow evidence at each consult.
@@ -57,7 +57,7 @@ The wrapper records the design's declaration (its SHA-256, or a stated absence) 
 
 - The lead owns semantic completeness: every material preservation obligation and load-bearing assumption must be expressed.
 - The Preflight Advisor derives the load-bearing promises from the original request and challenges omissions and missing attacks.
-- Production preflight turns those obligations into Behavior Map falsifiers.
+- Production preflight turns those obligations into the probes that falsify them.
 - The Final Advisor re-derives the attack surface from the original request and public Interface before checking declared evidence.
 
 The design is a falsifiable hypothesis, not an immutable authority. Deepen it append-only in the same unpushed workflow and carry the current file to each consult; a changed declaration records as new workflow evidence and never by itself requires another `begin`, another preflight consult, or a Repo Context Forge rerun.

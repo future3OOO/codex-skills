@@ -2,22 +2,17 @@
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
 import uuid
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Sequence
 
-from . import behavior_map
 from ._workflow_db import (
-    CHECK_ONLY,
     EvidenceWrite,
-    _canonical,
     LedgerError,
     LedgerMutation,
     WorkflowError,
@@ -26,10 +21,12 @@ from ._workflow_db import (
     read_active,
     read_evidence,
 )
-from .case_runner import refresh_proof, revised_probe, remove_execution_tree, scratch_path as scratch_path
-from .command_runner import compact_case_command, display_case_command
+from .case_runner import (
+    FOLDER, _MANIFEST, _indexed, folder_text, folder_tree, judge, manifest_lines, new_folder, remove_execution_tree,
+    scratch_path as scratch_path, store_folder,
+)
 from .repo_identity import RepoIdentity
-from .workflow_documents import ADVISOR_SHAPES, CASE, RECORD_SHAPES, validate_advisor_projection, validate_design_declaration
+from .workflow_documents import validate_advisor_projection, validate_design_declaration
 from .state_store import (
     _EXECUTION,
     _candidate_matches,
@@ -46,35 +43,19 @@ from .state_store import (
 )
 
 JsonObject = dict[str, object]
-STEP_STATUSES = {"pending", "in-progress", "passed", "not-required", "unavailable"}
-FINDING_STATUSES = {"pending", "none", "addressed"}
-LIVE_FINDING = {"pending", "rejected"}  # a recorded-again finding joins one of these
-REVIEW_SOURCES = {"codex-advisor"}
-FINAL_VERDICTS = {"commit-ready", "fix-before-commit", "context-mismatch"}
-FIRST_DRAFT = ("Read code-quality once and apply it when choosing the first design. The preflight advisor profiles the original on its callers' real "
-               "workload and binds that measurement to each cost as its case: write no profile or cost script, cite a valid measurement you hold. The "
-               "first implementation must meet each approved remaining count on that case's whole operation. <current-draft.json> has shape ")
-
-READINESS_FIELDS = ("measuredItems", "workflowId", "tddEvidence", "preflightEvidence", "codeReviewEvidence", "findingStates", "retiring")  # all a readiness derivation reads
-WORKFLOW = [sys.executable, str(Path(__file__).resolve().parents[2] / "skills/repo-production-workflow/scripts/workflow.py")]
-FINAL_ACTIONS = {"final-review", "re-consult-final-review", "complete", "address-review-findings"}  # the final advisor may judge
-ENDED = {"abandoned", "complete"}  # a pass its user dropped, and one a workflow before completion became a state closed for good
+SKILLS = Path(__file__).resolve().parents[2] / "skills"
+ENDED = {"abandoned"}  # a pass its user dropped; a complete one continues with its next edit
 NO_INSTANCE_ID = "this state predates workflow instance identity and can no longer advance; begin a new workflow"
 SLUG_MISMATCH = "--slug does not match the active workflow"
 INSTANCE_MISMATCH = "--workflow-id does not match the active workflow instance"
-REVIEW_TREE_MISSING = "review-tree-missing"
-REVIEW_TREE_STALE = "review-tree-stale"
-QUALITY_GATE_MISSING = "quality-gate-tree-missing"
-QUALITY_GATE_STALE = "quality-gate-tree-stale"
-STEP_TOOL = "mcp__workflow__run"  # skills/repo-production-workflow/scripts/workflow_tool.py, as a lead's tool list names it
+# The one recording call's verdict names its author: the code reviewer, or the final advisor.
+VERDICTS = {"complete": "code-review", "incomplete": "code-review",
+            "commit-ready": "final", "fix-before-commit": "final", "context-mismatch": "final"}
+RECORD = 'args ["record", "--verdict", "{}", "--input", "FINDINGS.json"]'
 
 
 class WorkflowMissing(WorkflowError):
     """No active workflow exists for this repository."""
-
-
-class WorkflowIncomplete(WorkflowError):
-    """The workflow cannot transition to complete."""
 
 
 def safe_slug(value: str) -> str:
@@ -83,48 +64,18 @@ def safe_slug(value: str) -> str:
 
 
 def read_workflow(identity: RepoIdentity) -> JsonObject | None:
+    """The active pass with its next action as the checkout stands now: what was judged, gated or reviewed on one
+    code and folder counts for no other, so an edit continues the pass and completion is a state, not a call."""
     try:
-        return _effective(identity, read_active(identity), lambda evidence_id: evidence_document(identity, evidence_id))
+        state = read_active(identity)
     except LedgerError as exc:
         raise WorkflowError(str(exc)) from exc
+    return _live(identity, state)
 
 
-@contextlib.contextmanager
-def mutation(identity: RepoIdentity, **binding: str | None):
-    with _ledger_mutation(identity, **binding) as transaction:
-        _effective(identity, transaction.state, transaction.evidence)
-        yield transaction
-
-
-def _tree_readiness(identity: RepoIdentity, state: JsonObject, candidate: str) -> None:
-    """Apply pull-time tree drift to bound verification and review steps."""
-    if state.get("finalStarted"):  # the final advisor judges every later edit; review and gate stay as it found them
-        if _review_ready(state.get("finalReview"), final=True) and _binding_drift(identity, state, "review", candidate=candidate):
-            state["finalReview"] = {"source": None, "status": "pending", "findings": "pending"}
-        return
-    if _allows_next(state, "verification") and _binding_drift(identity, state, "quality-gate", candidate=candidate):
-        _clear_verification(state)
-    if _review_ready(state.get("codeReview")) and _binding_drift(identity, state, "review", candidate=candidate):
-        _reset_reviews(state)
-
-
-def _effective(identity: RepoIdentity, state: JsonObject | None,
-               evidence: Callable[[str | None], JsonObject | None]) -> JsonObject | None:
-    """The one readiness decision, made on every read against the live candidate: evidence bound to a tree counts only
-    while that tree has no reviewable difference from the candidate, and proof readiness follows its bound cases,
-    including reusable evidence after a reverted edit. The pass is complete while nothing is left to do, each retained
-    finding checked on this tree: an edit continues it."""
-    if not state or state.get("phase") in ENDED:
-        return state
-    candidate = active_candidate_tree(identity)
-    _tree_readiness(identity, state, candidate)
-    if state.get("tddEvidence") or state.get("tdd") in {"passed", "not-required"}:
-        readiness = _readiness_lines(identity, state, evidence=evidence, candidate=candidate, keys=True)  # judged, not printed: no command is rendered
-        state["tdd"] = "in-progress" if readiness["open"] else "passed" if state.get("tddEvidence") else state["tdd"]
-        if state["tdd"] == "passed" and readiness["reviewCurrent"]:
-            state["codeReview"] = {"status": "passed", "findings": "none"}
-    action = _derive_next_action(state)
-    state["nextAction"] = "address-review-findings" if action == "complete" and retained_stale(identity, state, candidate, evidence) else action
+def _live(identity: RepoIdentity, state: JsonObject | None) -> JsonObject | None:
+    if state and state.get("phase") not in ENDED:
+        state["nextAction"] = next_action(identity, state, active_candidate_tree(identity), folder_tree(identity))
     return state
 
 
@@ -134,91 +85,51 @@ def _require_state(state: JsonObject | None) -> JsonObject:
     return state
 
 
-def _commit(
-    transaction: LedgerMutation,
-    state: JsonObject,
-    kind: str,
-    *, evidence: Sequence[EvidenceWrite] = (),
-) -> JsonObject:
-    if state.get("nextAction") == "complete":  # as every read judges it: only while each retained finding has a result on this tree
-        staged = {write.evidence_id: write.document for write in evidence}
-        lookup = lambda ref: staged[ref] if ref in staged else transaction.evidence(ref, restore_runs=False)
-        if retained_stale(transaction.identity, state, active_candidate_tree(transaction.identity), lookup):
-            state["nextAction"] = "address-review-findings"
+def _commit(transaction: LedgerMutation, state: JsonObject, kind: str, *, evidence: Sequence[EvidenceWrite] = ()) -> JsonObject:
     state["updatedAt"] = utc_timestamp()
+    state.pop("nextAction", None)  # derived on every read, never stored
     return transaction.append(state, kind, evidence=evidence)
 
 
-def _evidence_ready(state: JsonObject, field: str) -> bool:
-    """A producer-recorded passed: status alone is a bare claim."""
-    return state.get(field) == "passed" and bool(state.get(f"{field}Evidence"))
+def _same_code(identity: RepoIdentity, recorded: object, current: str) -> bool:
+    """Whether a result bound to the `recorded` tree still describes `current`: no reviewable path differs."""
+    return isinstance(recorded, str) and not any(map(is_reviewable_path, changed_paths(identity, recorded, current)))
 
 
-def _review_ready(review: object, *, final: bool = False) -> bool:
-    if not isinstance(review, dict) or review.get("findings") not in {"none", "addressed"}:
-        return False
-    if not final:
-        return review.get("status") in {"passed", "not-required"}
-    return review.get("source") in REVIEW_SOURCES and review.get("status") == "commit-ready"
+def _at(identity: RepoIdentity, record: object, candidate: str, folder: str | None) -> bool:
+    return isinstance(record, dict) and record.get("folder") == folder and _same_code(identity, record.get("tree"), candidate)
 
 
-# The one step registry, in workflow order: step -> (state field, readiness).
-# Sequence, predecessors and nextAction,
-# checkpoint requirements, summary and completion all derive from it.
-STEPS: dict[str, tuple[str, Callable[[JsonObject], bool]]] = {
-    "repo-context-forge": ("repoContextForge", lambda state: _evidence_ready(state, "repoContextForge")),
-    "preflight": ("preflight", lambda state: _evidence_ready(state, "preflight")),
-    "tdd": ("tdd", lambda state: state.get("tdd") in {"passed", "not-required"}),
-    "verification": ("verification", lambda state: _evidence_ready(state, "verification")
-                     and bool(state.get("qualityGateEvidence")) and bool(state.get("qualityGateTree"))),
-    "code-review": ("codeReview", lambda state: _review_ready(state.get("codeReview"))),
-    "final-review": ("finalReview", lambda state: _review_ready(state.get("finalReview"), final=True)),
-}
-SEQUENCE = tuple(STEPS)
+def open_findings(state: JsonObject, stage: str | None = None) -> list[JsonObject]:
+    """Each finding still open: a question its author has not replaced, or a probe the last judgment did not pass.
+    Nothing else closes a finding, and nothing else keeps one open: its probe is a manifest line like any other.
+    A finding its author neither withdrew nor replaced is recorded `live`; one that was coverage or a report line, `note`."""
+    failing = set((state.get("judged") or {}).get("open", ()))
+    return [entry for entry in state.get("findings", ()) if entry["status"] == "live" and stage in (None, entry["stage"])
+            and ("decision" in entry or entry.get("probe") in failing)]
 
 
-def _allows_next(state: JsonObject, phase: str) -> bool:
-    return STEPS[phase][1](state)
+def _asks(state: JsonObject, stage: str) -> list[JsonObject]:
+    return [entry for entry in open_findings(state, stage) if "decision" in entry]
 
 
-def _require_predecessor(state: JsonObject, phase: str) -> None:
-    position = SEQUENCE.index(phase)
-    if position and not _allows_next(state, SEQUENCE[position - 1]):
-        raise WorkflowIncomplete(f"{phase} requires {SEQUENCE[position - 1]}")
-
-
-def declined(state: JsonObject) -> set[str]:
-    """The approved items whose decline its advisor has not judged yet."""
-    return {record["target"] for record in state.get("rejections", []) if record.get("status") == "pending"}
-
-
-def released_measured_items(current: list[str], items: list[JsonObject], released: set[str], decided: set[str]) -> list[str]:
-    """Derive `measuredItems` after a decline decision releases or revises items."""
-    flags = {entry["id"]: entry.get("measured") is True for entry in items if entry["id"] in decided}
-    return [*(name for name in current if name not in released and flags.get(name, True)),
-            *(name for name, measured in flags.items() if measured and name not in current)]
-
-
-def _derive_next_action(state: JsonObject) -> str:
-    if state.get("finalReviewContextMismatchEvidence"):
-        return "re-consult-final-review"
-    if declined(state):  # its advisor judges a decline first
+def next_action(identity: RepoIdentity, state: JsonObject, candidate: str, folder: str | None) -> str:
+    if state.get("repoContextForge") != "passed" or not state.get("repoContextForgeEvidence"):
+        return "repo-context-forge"
+    if not state.get("approval"):
         return "preflight"
-    phase = next((phase for phase in SEQUENCE if not _allows_next(state, phase)), None)
-    if phase is None:  # every step is ready: complete, unless a finding reopened
-        return "address-review-findings" if any(map(_finding_unresolved, state.get("findingStates", ()))) else "complete"
-    if phase == "code-review" and _stage_unresolved(state, "code-review", "code-review", decisions=False):
+    judged, gate = state.get("judged") or {}, state.get("gate") or {}
+    if not (judged.get("green") and judged.get("tree") == candidate and judged.get("folder") == folder
+            and gate.get("valid") and _same_code(identity, gate.get("tree"), candidate)):
         return "tdd"
-    if phase == "final-review":
-        review = state.get("finalReview", {})
-        source = review.get("source") or "codex-advisor"
-        if _stage_unresolved(state, "final", source, decisions=False):
-            return "address-review-findings"
-        if state.get("finalStarted") and (review.get("status") == "pending" or review.get("findings") == "addressed" or not _stage_unresolved(state, "final", source)):
-            return "re-consult-final-review"
-        if isinstance(review, dict) and review.get("status") not in {None, "pending"}:
-            return "address-review-findings"
-    return phase
+    final = state.get("final")
+    if final is None:  # the code reviewer is consulted once: only its own open question asks it again
+        return "code-review" if not state.get("review") or _asks(state, "code-review") else "final-review"
+    asks = _asks(state, "final")  # its open question keeps the pass from complete, on the code its applied repair left too
+    if not asks and any(_at(identity, pair, candidate, folder) for pair in (final.get("clean"), final.get("repair"), state.get("settled"))):
+        return "complete"
+    # a question of the final advisor waits on an edit or a dispute: asking it again on what it judged changes nothing
+    return "tdd" if asks and _at(identity, final.get("judged"), candidate, folder) else "final-review"
 
 
 def begin(identity: RepoIdentity, slug: str, intent: str = "") -> JsonObject:
@@ -229,33 +140,17 @@ def begin(identity: RepoIdentity, slug: str, intent: str = "") -> JsonObject:
     head = _commit_oid(identity)
     if head is None:
         raise WorkflowError("workflow begin requires HEAD^{commit}")
-    candidate = active_candidate_tree(identity)
-    state = {
-        "schemaVersion": 1,
-        "repo": identity.as_dict(),
-        "slug": normalized,
-        "workflowId": uuid.uuid4().hex,
-        "passStartOid": head,
-        "activeCandidateTree": candidate,
-        "intent": intent,
-        "phase": "intake",
-        "nextAction": "repo-context-forge",
-        "repoContextForge": "pending",
-        "advisorPreflight": {"source": None, "status": "pending", "findings": "pending", "reason": None},
-        "preflight": "pending",
-        "tdd": "pending",
-        "verification": "pending",
-        "codeReview": {"status": "pending", "findings": "pending"},
-        "finalReview": {"source": None, "status": "pending", "findings": "pending"},
-        "createdAt": now,
-        "updatedAt": now,
-    }
-    with mutation(identity, expected_candidate_tree=candidate) as transaction:
+    state = {"schemaVersion": 1, "repo": identity.as_dict(), "slug": normalized, "workflowId": uuid.uuid4().hex,
+             "passStartOid": head, "intent": intent, "phase": "active", "repoContextForge": "pending",
+             "createdAt": now, "updatedAt": now}
+    with _ledger_mutation(identity, expected_candidate_tree=active_candidate_tree(identity)) as transaction:
         previous = instance_id(transaction.state or {})
-        result = transaction.append(state, "begin", activate=True)
+        transaction.append(state, "begin", activate=True)
     if previous:
         _discard_execution_tree(identity, previous)
-    return result
+    new_folder(identity, previous)  # the folder belongs to one pass: an earlier one is stored with the pass that wrote it
+    _EXECUTION.get()["candidates"].pop(identity.root, None)
+    return _live(identity, state)
 
 
 def _commit_oid(identity: RepoIdentity, ref: str = "HEAD") -> str | None:
@@ -269,452 +164,21 @@ def _is_commit_oid(identity: RepoIdentity, value: object) -> bool:
     return isinstance(value, str) and _commit_oid(identity, value) == value
 
 
-def _bind_review_to_tree(identity: RepoIdentity, state: JsonObject) -> None:
-    """Bind lead review to the candidate tree and reopen independent final review."""
-    state["finalReview"] = {"source": None, "status": "pending", "findings": "pending"}
-    state.pop("reviewHead", None)
-    if head := _commit_oid(identity):
-        state["reviewHead"] = head
-    state["reviewTree"] = active_candidate_tree(identity)
-
-
-def _binding_drift(identity: RepoIdentity, state: JsonObject, binding: str, *, candidate: str | None = None,
-                   ignore_final: bool = False) -> str | None:
-    """Why evidence bound to a tree no longer describes the candidate, or None."""
-    field, missing, stale = {
-        "review": ("reviewTree", REVIEW_TREE_MISSING, REVIEW_TREE_STALE),
-        "quality-gate": ("qualityGateTree", QUALITY_GATE_MISSING, QUALITY_GATE_STALE),
-    }[binding]
-    recorded = state.get(field)
-    if recorded is None:
-        return missing
-    if not ignore_final and state.get("finalStarted") and binding == "quality-gate":  # after the final advisor, the gate is not rerun
-        return None
-    changed = [path for path in changed_paths(identity, recorded, candidate or active_candidate_tree(identity)) if is_reviewable_path(path)]
-    return f"{stale}: changed={', '.join(changed)}" if changed else None
-
-
-def _clear_verification(state: JsonObject) -> None:
-    """Invalidate acceptance while retaining the prior evidence for audit and drift reporting."""
-    state["verification"] = "pending"
-    state.pop("verificationEvidence", None)
-    state.pop("verificationLatestEvidence", None)
-    state.pop("qualityGateEvidence", None)
-    state.pop("qualityGateTree", None)
-
-
-def _apply_step(
-    identity: RepoIdentity,
-    state: JsonObject,
-    phase: str,
-    status: str,
-    findings: str | None = None,
-) -> None:
-    """Validated policy mutation shared by every transactional command."""
-    if status not in STEP_STATUSES:
-        raise ValueError(f"unsupported workflow status: {status}")
-    if phase not in STEPS or phase == "final-review":
+def commit_evidence_phase(identity: RepoIdentity, slug: str, workflow_id: str | None, phase: str, evidence_doc: JsonObject,
+                          *, status: str = "passed") -> tuple[JsonObject, str]:
+    """Commit the context bootstrap's validated evidence and its step."""
+    if phase != "repo-context-forge":
         raise ValueError(f"unsupported workflow phase: {phase}")
-    _require_open(state)
-    state.pop("paused", None)
-    # Retain executed verification while attack obligations remain pending.
-    if phase != "verification":
-        _require_predecessor(state, phase)
-    if phase == "code-review":
-        if findings not in FINDING_STATUSES:
-            raise ValueError("code-review requires --findings pending, none, or addressed")
-        state["codeReview"] = {"status": status, "findings": findings}
-        state.pop("codeReviewEvidence", None)
-        _bind_review_to_tree(identity, state)
-    else:
-        if findings is not None:
-            raise ValueError(f"{phase} does not accept findings")
-        field = STEPS[phase][0]
-        if phase == "verification":
-            _clear_verification(state)
-        else:
-            state.pop(f"{field}Evidence", None)
-        state[field] = status
-    state["phase"] = phase
-    state["nextAction"] = _derive_next_action(state)
-
-
-def set_phase(
-    identity: RepoIdentity,
-    phase: str,
-    status: str,
-    *,
-    findings: str | None = None,
-    slug: str | None = None,
-    workflow_id: str | None = None,
-    expected_candidate_tree: str | None = None,
-) -> JsonObject:
-    with mutation(identity, expected_candidate_tree=expected_candidate_tree) as transaction:
-        state = _require_state(transaction.state)
-        _require_instance(state, slug, workflow_id)
-        _apply_step(identity, state, phase, status, findings)
-        return _commit(transaction, state, f"set-{phase}")
-
-
-def _record_stage_settlement(state: JsonObject, candidate: str) -> None:
-    """Close a review stage mechanically once TDD and verification pass and a pending finding closed on this tree."""
-    if state.get("tdd") != "passed" or state.get("verification") != "passed":
-        return None
-    final = state.get("finalReview") or {}
-    specs = ((("final", final.get("source") or "codex-advisor"),) if state.get("finalStarted") and not state.get("finalReviewContextMismatchEvidence") and final.get("status") != "commit-ready"
-             else (("code-review", "code-review"),) if state.get("codeReviewEvidence") and (state.get("codeReview") or {}).get("status") == "pending" else ())
-    for stage, source in specs:
-        rows = [e for e in state.get("findingStates", ()) if e.get("stage") == stage]
-        # A lead rejection waits for its author until that author answers; an answered one is part of the verdict on file.
-        awaiting = final.get("findings") == "addressed" if stage == "final" else any(e.get("status") == "rejected" for e in rows)
-        if rows and not _stage_unresolved(state, stage, source) and not awaiting and any(e.get("status") == "resolved" and e.get("settledTree") == candidate for e in rows):
-            state["reviewTree"] = candidate
-            if stage == "final":
-                state.update(phase="final-review", judgedTree=candidate, finalReview={"source": source, "status": "commit-ready", "findings": "none",
-                                                                 **({"intakeEvidence": final["intakeEvidence"]} if final.get("intakeEvidence") else {})})
-            else:
-                state.update(phase="code-review", codeReview={"status": "passed", "findings": "none"})
-            return
-
-
-@comparison_scope()
-def commit_tdd(identity: RepoIdentity, slug: str, workflow_id: str | None, summary_doc: JsonObject, *, expected_evidence_id=None,
-               tree_before=None, selected_only=False, release: JsonObject | None = None,
-               finding_updates: dict[tuple[str, str], JsonObject] | None = None) -> tuple[JsonObject, str, JsonObject | None]:
-    """Atomically persist settled comparisons, judgments and evidence references.
-    `tree_before` is the candidate tree a comparison started on; a map change that ran nothing passes none."""
-    with _ledger_mutation(identity, expected_candidate_tree=release and release["intake"]["candidateTree"]) as transaction:
+    with _ledger_mutation(identity) as transaction:
         state = _bound_instance_state(transaction.state, slug, workflow_id)
-        _require_predecessor(state, "tdd")
-        if not state.get("preflightEvidence") or summary_doc.get("workflowId") != state["workflowId"]:
-            raise WorkflowError("comparison requires this workflow's recorded preflight")
-        if state.get("tddEvidence") != expected_evidence_id:
-            raise WorkflowError("probe obligations changed during execution; retry against current evidence")
-        items = behavior_map.recorded_map(summary_doc) or []
-        candidate = active_candidate_tree(identity)
-        _tree_readiness(identity, state, candidate)
-        drift = None
-        # The latest run on the measured tree; none when every case of the call was refused after an edit.
-        if tree_before is not None and (run := next((run for run in reversed(summary_doc["runs"])
-                                                     if run["candidateTree"] == summary_doc.get("candidateTree", run["candidateTree"])), None)):
-            drift = None if _candidate_matches(identity, run["candidateTree"]) else "candidate tree changed during comparison"
-            if drift:
-                run.update(valid=False, bindingError=drift)
-                for entry in items:
-                    if entry.get("comparison", {}).get("candidateTree") == run["candidateTree"]:
-                        entry["comparison"].update(valid=False, bindingError=drift)
-        runs = summary_doc["runs"]
-        used = {case["comparison"]["runIndex"] for case in behavior_map.current_cases(items, runs)}
-        used.update(entry["comparison"]["runIndex"] for entry in items if entry.get("comparison"))
-        used.update(summary_doc.get("comparedRuns", []))
-        positions = {old: new for new, old in enumerate(sorted(used))}
-        summary_doc["runs"] = [{**runs[old], "runIndex": new} for old, new in positions.items()]
-        summary_doc["behaviorMap"] = [{**entry, "comparison": behavior_map.binding(proof, {"runIndex": positions[proof["runIndex"]]},
-            {command: positions[index] for command, index in proof.get("caseRuns", {}).items() if index in positions})}
-            if (proof := entry.get("comparison")) else entry for entry in items]
-        summary_doc.pop("comparedRuns", None)
-        advice = []
-        if release:  # the decision settles before readiness reads measuredItems
-            advice.append(evidence_write(state["workflowId"], "finding-intake-preflight", release["intake"]))
-            for record in state["rejections"]:
-                if record.get("status") == "pending":
-                    record.update(status="released" if record["target"] in release["released"] else "decided" if record["target"] in release["decided"] else "kept",
-                                  advice=advice[0].evidence_id)
-            state["measuredItems"] = released_measured_items(state["measuredItems"], summary_doc["behaviorMap"], release["released"], release["decided"])
-        readiness = None if selected_only else _readiness_lines(identity, state, summary_doc["behaviorMap"],
-                    documents=(summary_doc, None), candidate=candidate, keys=True)
-        pending = readiness is None or bool(readiness["open"])
-        write = evidence_write(state["workflowId"], "tdd", summary_doc)
-        state["tddEvidence"] = write.evidence_id
-        if finding_updates and not drift:
-            for idx, entry in enumerate(state.get("findingStates", [])):
-                key = (str(entry.get("intakeEvidenceId", "")), str(entry.get("findingId", "")))
-                if entry.get("status") in {"pending", "resolved"} and (settled := finding_updates.get(key)) is not None:
-                    state["findingStates"][idx] = {
-                        **settled,
-                        **({"dispositionEvidenceId": write.evidence_id} if not settled.get("proof") else {}),
-                        **({"settledTree": candidate} if settled.get("status") == "resolved" else {}),
-                    }
-        state["activeCandidateTree"] = candidate
-        state["tdd"] = "in-progress" if pending else "passed"
-        state["phase"] = "tdd"
-        state.pop("paused", None)
-        held = [entry for entry in state.get("findingStates", ()) if entry["stage"] == "final" and _finding_unresolved(entry)]
-        if pending and (not selected_only or _binding_drift(identity, state, "review", candidate=tree_before) is not None):
-            _reset_reviews(state)
-        elif state.get("finalReview", {}).get("status") == "fix-before-commit" and held and all(entry.get("decision") and not entry.get("proof") and not entry.get("bindings") for entry in held):
-            if finding_updates or behavior_map.proof_signature(summary_doc) != behavior_map.proof_signature(transaction.evidence(expected_evidence_id)):
-                _reset_reviews(state)
-        elif readiness and readiness["reviewCurrent"]:
-            state["codeReview"] = {"status": "passed", "findings": "none"}
-        _record_stage_settlement(state, candidate)
-        state["nextAction"] = _derive_next_action(state)
-        return _commit(transaction, state, "tdd-comparison", evidence=[*advice, write]), write.evidence_id, readiness
-
-
-def _finding_unresolved(entry: JsonObject) -> bool:
-    return entry.get("status") == "pending" and entry.get("material") is not False
-
-
-def _settle_executed(state: JsonObject, execution: JsonObject, evidence_id: str) -> None:
-    """Binding predicates settle when they pass; observations with no binding case remain report lines."""
-    if state.get("tddEvidence") != execution["measuredEvidence"]:
-        raise WorkflowError("comparison evidence changed during finding execution; record the intake again")
-    binding = [_finding_state(state, evidence_id, item["id"]) for item in execution["findings"] if item["material"]]
-    outcomes = []
-    for result in execution["reexecuted"]:
-        run, entry = result["execution"], _finding_state(state, result["evidenceId"], result["id"])
-        if any(entry is current for current in binding):
-            continue
-        settled = run["kind"] == "claim" or "error" not in run and run.get("candidate") != "timed-out" and (run.get("candidate") == "passed" if run["kind"] == "probe"
-                                          else (run["candidate"] == "passed") == run["applied"])
-        outcomes.append((entry, settled))
-    for entry, _ in outcomes:  # a finding settles only when every binding case it holds does
-        if entry is not None:
-            was_pending = entry.get("status") == "pending"
-            passed = all(done for other, done in outcomes if other is entry)
-            if passed:
-                entry.pop("bindings", None)
-            new_status = "resolved" if not entry.get("proof") and passed else "pending"
-            entry.update(status=new_status, dispositionEvidenceId=evidence_id)
-            if new_status == "resolved" and was_pending:
-                entry["settledTree"] = execution["measuredTree"]
-            elif new_status == "pending":
-                entry.pop("settledTree", None)
-
-
-def _settle_accepted(
-    state: JsonObject, stage: str, source: str, findings: list[JsonObject], evidence_id: str,
-    *, verdict: str | None = None,
-) -> None:
-    """Settle open author findings accepted by their author's approval verdict (`complete` or `commit-ready`)."""
-    settled = {finding["id"] for finding in findings if not finding["material"]}
-    still_binding = {finding["id"] for finding in findings if finding["material"]}
-    approving = (stage, verdict) in {("code-review", "complete"), ("final", "commit-ready")}
-    for entry in state.get("findingStates", ()):
-        if (entry["stage"] == stage and entry["producer"] == source and _finding_unresolved(entry)
-                and entry["findingId"] not in still_binding and (approving or entry["findingId"] in settled)):
-            if approving and not entry.get("bindings"):
-                entry.pop("decision", None)
-                entry.pop("proof", None)
-                entry.update(status="resolved", dispositionEvidenceId=evidence_id)
-            elif entry.get("decision"):
-                if entry.get("proof"):
-                    del entry["decision"]  # the verdict accepts the decision alone
-                else:
-                    entry.update(status="resolved", dispositionEvidenceId=evidence_id)
-
-
-def _stage_unresolved(state: JsonObject, stage: str, source: str, *, decisions: bool = True) -> bool:
-    """Whether any registered finding of this stage and producer is still open."""
-    return any(_finding_unresolved(entry) and any(ref.get("stage") == stage and ref.get("producer") == source
-                                                  for ref in (entry, *entry.get("observations", [])))
-               for entry in state.get("findingStates", []) if decisions or not entry.get("decision") or entry.get("proof"))
-
-
-def _review_current(state: JsonObject, review: JsonObject | None, candidate: str) -> bool:
-    """The one decision, recorded and read, that review passed: a complete verdict on this tree and evidence, none open."""
-    return bool(review and review.get("workflowId") == state["workflowId"] and review.get("candidateTree") == candidate and review.get("verdict") == "complete"
-                and review.get("tddEvidence") == state.get("tddEvidence") and not _stage_unresolved(state, "code-review", "code-review"))
-
-
-def commit_findings(
-    identity: RepoIdentity, slug: str, workflow_id: str | None, summary_doc: JsonObject, execution: JsonObject,
-) -> tuple[JsonObject, str]:
-    """Publish executed findings; only an explicit independent verdict completes review."""
-    with mutation(identity, expected_candidate_tree=execution["measuredTree"]) as transaction:
-        state = _bound_instance_state(transaction.state, slug, workflow_id)
-        if summary_doc.get("candidateTree") != execution["measuredTree"]:
-            raise WorkflowError("review names a different candidate tree; obtain a current review")
-        if "tddEvidence" not in summary_doc:
-            raise WorkflowError("review must name the comparison evidence it assessed")
-        seen = transaction.evidence(summary_doc["tddEvidence"], restore_runs=False) if summary_doc["tddEvidence"] else None
-        if summary_doc["tddEvidence"] is not None and (not seen or seen.get("workflowId") != state["workflowId"] or "behaviorMap" not in seen or "runs" not in seen):
-            raise WorkflowError("review comparison evidence is absent or foreign")
-        if summary_doc.get("tddEvidence") != state.get("tddEvidence"):
-            raise WorkflowError("reviewed comparison evidence changed; inspect the current checkpoint")
-        summary_doc["runs"] = execution["runs"]
-        write = evidence_write(state["workflowId"], "finding-intake-" + str(summary_doc["stage"]), summary_doc)
-        intake = summary_doc.get("findings", [])
-        reference = _register_finding_intake(transaction, state, write.evidence_id, summary_doc, {})
-        _settle_executed(state, execution, write.evidence_id)
-        if summary_doc["stage"] == "code-review" and "verdict" in summary_doc:  # the verdict that records the review settles what its reviewer accepts
-            _settle_accepted(
-                state, "code-review", "code-review", intake, write.evidence_id, verdict=str(summary_doc["verdict"]),
-            )
-        current = _review_current(state, summary_doc if "verdict" in summary_doc else transaction.evidence(
-            state.get("codeReviewEvidence"), restore_runs=False) if summary_doc["stage"] == "code-review" else None, execution["measuredTree"])
-        if "verdict" not in summary_doc and not current:
-            if summary_doc["stage"] == "code-review":
-                state["codeReviewIntakeEvidence"] = write.evidence_id
-            else:
-                state.setdefault("finalReview", {})["intakeEvidence"] = write.evidence_id
-                state["repairTree"] = execution["repairTree"]  # this is the most recent successful recording, including a repeated finding
-            state["nextAction"] = _derive_next_action(state)
-            return _commit(transaction, state, "tdd-finding", evidence=[write]), write.evidence_id
-        if not (_allows_next(state, "tdd") and _allows_next(state, "verification")):
-            _reset_reviews(state)
-        else:
-            _apply_step(identity, state, "code-review", "passed" if current else "pending", "none" if current else "pending")
-        if intake:
-            state["codeReviewIntakeEvidence"] = reference
-        if "verdict" in summary_doc:  # a later withdrawal settles the verdict it leaves current
-            state["codeReviewEvidence"] = write.evidence_id
-        state["nextAction"] = _derive_next_action(state)
-        return _commit(transaction, state, "record-code-review", evidence=[write]), write.evidence_id
-
-
-
-def finding_references(state: JsonObject) -> str:
-    return hashlib.sha256(json.dumps([{"evidenceId": ref["evidenceId"], "id": ref["id"]}
-            for entry in state.get("findingStates", []) if entry.get("material") is not False
-            for ref in [{"evidenceId": entry["intakeEvidenceId"], "id": entry["findingId"]}, *entry.get("observations", [])]], sort_keys=True).encode()).hexdigest()
-
-
-def retained_stale(identity: RepoIdentity, state: JsonObject, candidate: str | None = None,
-                   evidence: Callable[[str | None], JsonObject | None] | None = None) -> bool:
-    """Whether active material findings need (re-)checking on `candidate`."""
-    if not any(entry.get("status") != "rejected" and entry.get("material") is not False for entry in state.get("findingStates", ())):
-        return False
-    checked = (state.get("retainedChecks") or {}).get(candidate or active_candidate_tree(identity))
-    cached = (evidence(checked) if evidence else evidence_document(identity, checked, restore_runs=False)) or {}
-    if "results" not in cached or cached.get("findingRefs") != finding_references(state):
-        return True
-    return any(r["execution"].get("candidate") == "failed" and "failures" not in r["execution"]
-               for r in cached["results"] if isinstance(r.get("execution"), dict))
-
-
-def commit_retained_checks(identity: RepoIdentity, slug: str, workflow_id: str, execution: JsonObject,
-                           references: str) -> JsonObject:
-    with mutation(identity, expected_candidate_tree=execution["measuredTree"]) as transaction:
-        state = _bound_instance_state(transaction.state, slug, workflow_id)
-        if finding_references(state) != references:
-            raise WorkflowError("finding references changed during verification; verify current findings")
-        document = {"workflowId": workflow_id, "candidateTree": execution["measuredTree"], "findingRefs": references,
-                    "tddEvidence": execution["measuredEvidence"], "runs": execution["runs"],
-                    "results": [{"evidenceId": row["evidenceId"], "id": row["id"], "execution": {key: value for key, value in row["execution"].items()
-                                 if key in ("kind", "candidate", "applied", "error", "counts", "failures")}} for row in execution["reexecuted"]]}
-        write = evidence_write(workflow_id, "retained-checks", document)
-        _settle_executed(state, execution, write.evidence_id)
-        _record_stage_settlement(state, execution["measuredTree"])
-        state["nextAction"] = _derive_next_action(state)
-        state.setdefault("retainedChecks", {})[execution["measuredTree"]] = write.evidence_id
-        return _commit(transaction, state, "retained-checks", evidence=[write])
-
-
-def _draft_findings(state: JsonObject, findings: list[JsonObject]) -> list[JsonObject]:
-    if not (held := state.get("heldFindings")):
-        return findings
-    by_id = {row["id"]: row for row in held}
-    by_id.update((row["id"], row) for row in findings)
-    return list(by_id.values())
-
-
-def hold_draft(identity: RepoIdentity, draft: JsonObject, slug: str | None = None, workflow_id: str | None = None,
-               *, findings: list[JsonObject] | None = None) -> None:
-    with mutation(identity) as transaction:
-        state = _bound_instance_state(transaction.state, slug, workflow_id, require_id=False) if slug or workflow_id else _require_state(transaction.state)
-        state["heldDraft"] = draft
-        state["heldFindings"] = _draft_findings(state, findings or [])
-        _commit(transaction, state, "advisor-held-draft")
-
-
-_REJ_SHARED = frozenset({"reason", "command", "exitCode", "output", "outputEvidenceId"})
-
-
-def commit_rejections(identity: RepoIdentity, slug: str, workflow_id: str, records: list[JsonObject]) -> JsonObject:
-    """Store rejections once per shared payload, spilling >400 B outputs once into evidence."""
-    with mutation(identity) as transaction:
-        state = _bound_instance_state(transaction.state, slug, workflow_id)
-        spilled, owners, stored = {}, {}, []
-        for record in records:
-            row = dict(record)
-            if len((out := str(row.get("output", ""))).encode("utf-8", "replace")) > 400:
-                if out not in spilled:
-                    spilled[out] = evidence_write(workflow_id, "rejection-output", {"output": out})
-                row["outputEvidenceId"] = spilled[out].evidence_id
-                row["output"] = behavior_map.bounded_excerpt(out)
-            shared = {k: row[k] for k in _REJ_SHARED & row.keys()}
-            if shared and (owner := owners.setdefault(_canonical(shared), row["target"])) != row["target"]:
-                row = {k: row[k] for k in row.keys() - _REJ_SHARED} | {"sameRejectionAs": owner}
-            stored.append(row)
-        state["rejections"] = [*state.get("rejections", []), *stored]
-        findings = {record["target"] for record in records if record["kind"] == "finding"}
-        disputed = False
-        for entry in state.get("findingStates", []):
-            if (entry["stage"] == "final" or entry.get("decision")) and entry["findingId"] in findings:
-                entry["status"] = "rejected"
-                disputed |= entry["stage"] == "final"
-        final = state.get("finalReview", {})
-        if final.get("status") in {"commit-ready", "fix-before-commit"} and (disputed or not _stage_unresolved(state, "final", final["source"])):
-            final.update(status="fix-before-commit", findings="addressed")  # the verdict did not judge this evidence: its advisor's return review does
-        state["nextAction"] = _derive_next_action(state)
-        return _commit(transaction, state, "lead-rejection", evidence=list(spilled.values()))
-
-
-def rejection_rows(state: JsonObject) -> list[JsonObject]:
-    """Resolve per-batch `sameRejectionAs` rows in order into full rejection records."""
-    owners, resolved = {}, []
-    for record in state.get("rejections", []):
-        base = owners.get(record.get("sameRejectionAs"), {})
-        row = {**{k: base[k] for k in _REJ_SHARED & base.keys()}, **record}
-        if not row.pop("sameRejectionAs", None):
-            owners[row["target"]] = row
-        resolved.append(row)
-    return resolved
-
-
-def rejections(state: JsonObject, kind: str) -> dict[str, JsonObject]:
-    """The lead's latest rejection of each final finding ("finding") or decline of each approved map item ("item"), by target."""
-    return {record["target"]: record for record in rejection_rows(state) if record["kind"] == kind}
-
-
-_NO_CAS = object()
-
-
-def commit_evidence_phase(
-    identity: RepoIdentity,
-    slug: str,
-    workflow_id: str | None,
-    phase: str,
-    evidence_doc: JsonObject,
-    *,
-    status: str = "passed",
-    expected_evidence_id: object = _NO_CAS,
-) -> tuple[JsonObject, str]:
-    """Commit validated producer evidence and its workflow transition."""
-    with mutation(identity) as transaction:
-        state = _bound_instance_state(transaction.state, slug, workflow_id)
-        field = STEPS[phase][0]
-        latest_field = f"{field}LatestEvidence"
-        if expected_evidence_id is not _NO_CAS and state.get(latest_field) != expected_evidence_id:
-            raise WorkflowError(f"{phase} evidence changed during the run; re-read and re-run the command")
-        if phase == "preflight":
-            if state.get("preflightLatestEvidence"):
-                raise WorkflowError("preflight is already recorded; use tdd-map for subsequent changes")
-            advice = state.get("advisorPreflight", {})
-            approved = transaction.evidence(advice.get("intakeEvidence")) or {}
-            if (advice.get("status") != "approved" or approved.get("verdict") != "approved"
-                    or json.dumps(approved.get("preflightDraft"), sort_keys=True) != json.dumps(evidence_doc.get("document", evidence_doc), sort_keys=True)):
-                raise WorkflowError("preflight requires advisor approval bound to this exact draft")
-            state["measuredItems"] = [item["id"] for item in approved["preflightDraft"]["behaviorMap"] if item.get("measured") is True]
-        _apply_step(identity, state, phase, status)
-        if phase == "repo-context-forge":
-            state["contextReferences"] = list(dict.fromkeys([*state.get("contextReferences", []),
-                *((evidence_doc.get("advisorProjection") or {}).get("graph") or {}).get("references", [])]))
+        state["repoContextForge"] = status
+        state["contextReferences"] = list(dict.fromkeys([*state.get("contextReferences", []),
+            *((evidence_doc.get("advisorProjection") or {}).get("graph") or {}).get("references", [])]))
         write = evidence_write(state["workflowId"], phase, evidence_doc)
-        state[latest_field] = write.evidence_id
+        state["repoContextForgeLatestEvidence"] = write.evidence_id
         if status == "passed":
-            state[f"{field}Evidence"] = write.evidence_id
-            if phase == "preflight" and behavior_map.recorded_map(evidence_doc) == []:
-                state["tdd"] = "passed"
-            state["nextAction"] = _derive_next_action(state)
-        return _commit(
-            transaction,
-            state,
-            f"record-{phase}",
-            evidence=[write],
-        ), write.evidence_id
+            state["repoContextForgeEvidence"] = write.evidence_id
+        return _commit(transaction, state, f"record-{phase}", evidence=[write]), write.evidence_id
 
 
 def record_base_oid(identity: RepoIdentity, slug: str, workflow_id: str | None, oid: str) -> JsonObject:
@@ -729,7 +193,7 @@ def record_base_oid(identity: RepoIdentity, slug: str, workflow_id: str | None, 
     """
     if not _is_commit_oid(identity, oid):
         raise ValueError("base OID must be a canonical commit OID for this repository")
-    with mutation(identity) as transaction:
+    with _ledger_mutation(identity) as transaction:
         state = _bound_instance_state(transaction.state, slug, workflow_id)
         existing = state.get("baseOid")
         if isinstance(existing, str) and existing:
@@ -741,7 +205,7 @@ def record_base_oid(identity: RepoIdentity, slug: str, workflow_id: str | None, 
 def record_pass_start_index(identity: RepoIdentity, slug: str, workflow_id: str | None, repo: str, tree: str) -> JsonObject:
     """Record the pass's first GitNexus index and the tree it holds; the first recorded wins, so
     every later intake's change check compares with the start of the pass."""
-    with mutation(identity) as transaction:
+    with _ledger_mutation(identity) as transaction:
         state = _bound_instance_state(transaction.state, slug, workflow_id)
         if state.get("passStartIndex"):
             return state
@@ -749,72 +213,10 @@ def record_pass_start_index(identity: RepoIdentity, slug: str, workflow_id: str 
         return _commit(transaction, state, "record-pass-start-index")
 
 
-def commit_verification(
-    identity: RepoIdentity,
-    slug: str,
-    workflow_id: str | None,
-    run: JsonObject,
-    *,
-    tree_before: dict[str, str] | None,
-    report: JsonObject | None = None,
-) -> tuple[JsonObject, str, JsonObject]:
-    """Merge one completed typed-gate run with the verification evidence current at commit.
-
-    The runner hands over its finished run and the candidate tree it
-    captured before the command started; nothing is read ahead of execution, so
-    a competing completion that landed meanwhile is merged rather than refused
-    and recorded order is completion order. A valid run whose reviewable tree
-    differs at commit is retained invalid, naming the drift: its result
-    describes another tree. `tree_before` is None only when the runner could
-    not sample it, and that run already carries its reason as invalid.
-    Readiness and the gate binding follow the latest completion.
-    """
-    with mutation(identity) as transaction:
-        state = _bound_instance_state(transaction.state, slug, workflow_id)
-        prior = transaction.evidence(state.get("verificationLatestEvidence"))
-        prior_runs = (
-            prior["runs"]
-            if isinstance(prior, dict) and prior.get("workflowId") == state["workflowId"]
-            and isinstance(prior.get("runs"), list)
-            else []
-        )
-        run = dict(run)
-        kept = [evidence_write(state["workflowId"], "quality-gate-report", {"report": [report]})] if report is not None else []
-        if kept:
-            run["reportEvidenceId"] = kept[0].evidence_id
-        if tree_before is not None and run.get("valid") is True and (drift := drifted_since(identity, tree_before)):
-            run["valid"] = False
-            run["bindingError"] = "reviewable tree changed during the quality-gate run: changed=" + ", ".join(drift)
-        runs = [*prior_runs, run]
-        run["runIndex"] = len(prior_runs)
-        if tree_before is not None:
-            run["candidateTree"] = tree_before
-        status = "passed" if run["valid"] is True else "pending"
-        _apply_step(identity, state, "verification", status)
-        document = {
-            "schemaVersion": 1,
-            "slug": state["slug"],
-            "workflowId": state["workflowId"],
-            "status": status,
-            "runs": runs,
-            "updatedAt": utc_timestamp(),
-        }
-        if status == "passed":
-            document["qualityGateTree"] = state["qualityGateTree"] = tree_before
-        write = evidence_write(state["workflowId"], "verification", document)
-        state["verificationLatestEvidence"] = write.evidence_id
-        if status == "passed":
-            state["qualityGateEvidence"] = write.evidence_id
-            state["verificationEvidence"] = write.evidence_id
-            _record_stage_settlement(state, active_candidate_tree(identity))
-            state["nextAction"] = _derive_next_action(state)
-        return _commit(transaction, state, "record-verification", evidence=[*kept, write]), write.evidence_id, run
-
-
-def evidence_document(identity: RepoIdentity, evidence_id: str | None, *, restore_runs: bool = True) -> JsonObject | None:
+def evidence_document(identity: RepoIdentity, evidence_id: str | None) -> JsonObject | None:
     if not evidence_id:
         return None
-    envelope = read_evidence(identity, evidence_id, restore_runs=restore_runs)
+    envelope = read_evidence(identity, evidence_id)
     document = envelope.get("document") if isinstance(envelope, dict) else None
     return document if isinstance(document, dict) else None
 
@@ -835,16 +237,11 @@ def _own_graph(document: object, slug: object, workflow_id: object) -> bool:
             and document.get("slug") == slug and document.get("workflowId") == workflow_id)
 
 
-def _graph_candidate_ready(
-    document: object, candidate: str, *, identity: RepoIdentity, slug: object, workflow_id: object,
-) -> bool:
-    if not _own_graph(document, slug, workflow_id):
-        return False
-    try:
-        graph_projection(identity, document.get("advisorProjection"), candidate)
-    except ValueError:
-        return False
-    return True
+def context_command(identity: RepoIdentity, state: JsonObject) -> list[str]:
+    """The context bootstrap bound to this pass: its first intake, or the revalidation of a recorded one."""
+    return [sys.executable, str(SKILLS / "repo-context-forge/scripts/bootstrap.py"), "--repo", identity.root,
+            "--workflow-slug", state["slug"], "--base", state.get("baseOid") or state["passStartOid"],
+            *(["--revalidate"] if state.get("repoContextForgeEvidence") else ["--mode", "intent"])]
 
 
 def refresh_context(identity: RepoIdentity) -> list[str]:
@@ -855,284 +252,17 @@ def refresh_context(identity: RepoIdentity) -> list[str]:
     if not _own_graph(document, state.get("slug"), state.get("workflowId")):
         return []  # missing, foreign or corrupt evidence is refused by its consumer, never refreshed over
     try:
-        validate_advisor_projection(document.get("advisorProjection"))
-        candidate = active_candidate_tree(identity)
-    except (ValueError, OSError):
-        return []  # invalid projection or uncapturable tree is reported by its consumer
-    if _graph_candidate_ready(document, candidate, identity=identity,
-                              slug=state.get("slug"), workflow_id=state.get("workflowId")):
+        graph_projection(identity, document.get("advisorProjection"), active_candidate_tree(identity))
         return []
-    command = next_operation(identity, {**state, "nextAction": "repo-context-forge"})["command"]
-    result = subprocess.run(shlex.split(command), cwd=identity.root, capture_output=True, text=True, check=False)
+    except OSError:
+        return []  # an uncapturable tree is reported by its consumer
+    except ValueError:
+        pass
+    result = subprocess.run(context_command(identity, state), cwd=identity.root, capture_output=True, text=True, check=False)
     if result.returncode:
         raise WorkflowError("Repo Context Forge refresh failed: " + (result.stderr or result.stdout).strip()[-600:])
-
     current = read_active(identity)
     return [line for line in current.get("contextReferences", []) if line not in state.get("contextReferences", [])]
-
-
-def _finding_kind(finding: JsonObject) -> str:
-    """Classify ledger obligations without rewriting the reviewer's description."""
-    return "nonbehavioral" if finding.get("kind") == "nonbehavioral" else "behavioral"
-
-
-def _register_finding_intake(
-    transaction: LedgerMutation, state: JsonObject, intake_id: str, intake: JsonObject,
-    intakes: dict[str, JsonObject],
-) -> str:
-    """Register new obligations while retaining identical pending identities."""
-    finding_states = state.setdefault("findingStates", [])
-    if not isinstance(finding_states, list):
-        raise WorkflowError("recorded finding states are corrupt")
-    intakes[intake_id] = intake
-    def author(row):
-        return row.get("stage"), row.get("producer")
-    producer = author(intake)
-    def root_of(entry):
-        ref = entry.get("canonicalFinding")
-        return (ref["evidenceId"], ref["id"]) if ref else (entry["intakeEvidenceId"], entry["findingId"])
-    for item in intake["findings"]:
-        if item.get("rejected") is True:
-            prior = item["priorFinding"]
-            document = transaction.evidence(prior["evidenceId"], restore_runs=False)
-            observed = next((finding for finding in (document or {}).get("findings", []) if finding["id"] == prior["id"]), None)
-            if not document or document.get("workflowId") != state["workflowId"] or author(document) != producer or not observed:
-                raise WorkflowError("withdrawal must name this author's recorded observation and its reason")
-            intakes[prior["evidenceId"]] = document
-            for entry in finding_states:  # a withdrawn observation's retirements end with it
-                if "retires" in entry:
-                    entry["retires"] = [case for case in entry["retires"] if case["observation"] != prior]
-    # Read immutable observations once; the state carries only their identities.
-    observed = []
-    latest = {}
-    def load_intake(reference: str) -> JsonObject:
-        if reference not in intakes:
-            previous = transaction.evidence(reference, restore_runs=False)
-            if (previous or {}).get("workflowId") != state["workflowId"]:
-                raise WorkflowError("recorded finding intake is corrupt or foreign")
-            intakes[reference] = previous
-        return intakes[reference]
-    for entry in finding_states:
-        refs = [{"evidenceId": entry["intakeEvidenceId"], "id": entry["findingId"],
-                 "stage": entry["stage"], "producer": entry["producer"]}, *entry.get("observations", [])]
-        root = root_of(entry)
-        for ref in refs:
-            document = load_intake(ref["evidenceId"])
-            if match := next((f for f in document["findings"] if f["id"] == ref["id"]), None):
-                observed.append((root, ref, document, {**match, "kind": _finding_kind(match)}))
-        latest[root] = entry
-    references, pending = set(), []
-    for finding in intake["findings"]:
-        item = {**finding, "kind": _finding_kind(finding)}
-        explicit = item.get("priorFinding")
-        matches = {root for root, ref, document, obs in observed if (
-            explicit == {"evidenceId": ref["evidenceId"], "id": ref["id"]} if explicit else
-            item["id"] == obs["id"] and author(document) == producer
-            or item["kind"] == obs["kind"] == "behavioral" and item["claim"].strip() == obs["claim"].strip())}
-        if explicit and not matches:
-            raise WorkflowError("priorFinding is unrecorded or belongs to another workflow")
-        if len(matches) > 1:
-            raise WorkflowError("ambiguous finding identity; reference an existing finding with priorFinding")
-        prior = latest.get(next(iter(matches), None))
-        if prior and prior.get("status") in LIVE_FINDING:
-            current = prior
-            reference = prior["intakeEvidenceId"]
-            if (prior["findingId"] != item["id"]
-                    or author(prior) != producer
-                    or not any(finding["id"] == item["id"] and _finding_kind(finding) == item["kind"]
-                               for finding in intakes[reference]["findings"])):
-                reference = intake_id
-            prior["material"] = prior["material"] or item["material"]
-            if prior.get("decision") and item["material"] and "probe" in item and prior["stage"] == intake["stage"] == "code-review":
-                del prior["decision"]  # the binding cause now decides this finding
-            if item["kind"] == "behavioral":
-                prior["kind"] = "behavioral"
-            pending.append((prior, item, any(all(finding.get(k) == item.get(k) for k in ("id", "claim", "kind", "material", "probe", "change", "retires"))
-                       and author(document) == producer
-                       for root, ref, document, finding in observed
-                       if root in matches)))
-        else:
-            reference = intake_id
-            entry = {
-                "producer": intake["producer"], "stage": intake["stage"],
-                "intakeEvidenceId": intake_id, "findingId": item["id"],
-                "material": item["material"], "kind": item["kind"], "status": "pending",
-                **({"retires": [{**case, "observation": {"evidenceId": intake_id, "id": item["id"]}} for case in item["retires"]]}
-                   if item.get("retires") else {}),
-            }
-            if prior:
-                root = next(iter(matches))
-                entry["canonicalFinding"] = {"evidenceId": root[0], "id": root[1]}
-            finding_states.append(entry)
-            current = entry
-        if item.get("decision"):
-            current["decision"] = True
-        if item.get("proof"):  # a repeated finding keeps every map item an observation named
-            current["proof"] = list(dict.fromkeys([*current.get("proof", ()), *item["proof"]]))
-        if item.get("rejected"):  # a withdrawal names one executable observation, not its whole finding
-            binding_key = f'{item["priorFinding"]["evidenceId"]}:{item["priorFinding"]["id"]}'
-            for target in finding_states:
-                if binding_key in (target.get("bindings") or ()):
-                    target["bindings"].pop(binding_key, None)
-                    if not target["bindings"] and not target.get("proof") and not target.get("decision"):
-                        target.update(status="resolved", dispositionEvidenceId=intake_id)
-        elif item["material"] and "probe" in item:  # where it binds; only a code-review finding's reviewer waits on it
-            current.setdefault("bindings", {})[f'{intake_id}:{item["id"]}'] = intake["candidateTree"]
-        root = root_of(current)
-        latest[root] = current
-        observed.append((root, {"evidenceId": intake_id, "id": item["id"]}, intake, item))
-        references.add(reference)
-    reference = next(iter(references)) if len(references) == 1 else intake_id
-    for prior, item, unchanged in pending:
-        live = {(case["id"], case["key"]) for case in prior.get("retires", [])}  # an unindexed repeat adds nothing it lacks
-        if (reference == intake_id or intake["producer"] == "code-review" or not unchanged
-                or any((case["id"], case["key"]) not in live for case in item.get("retires", []))):
-            observation = {"evidenceId": intake_id, "id": item["id"]}
-            prior.setdefault("observations", []).append({**observation, "producer": intake["producer"], "stage": intake["stage"]})
-            if item.get("retires"):  # each retirement stands on the indexed author observation naming it; its withdrawal ends it
-                prior["retires"] = [*prior.get("retires", []), *({**case, "observation": observation} for case in item["retires"])]
-    return reference
-
-
-def record_advisor_result(
-    identity: RepoIdentity,
-    slug: str,
-    workflow_id: str | None,
-    stage: str,
-    source: str,
-    verdict: str,
-    *,
-    reason: str | None = None,
-    design: JsonObject | None = None,
-    intake: JsonObject | None = None,
-    expected_candidate_tree: str | None = None,
-    preflight_draft: JsonObject | None = None,
-    submitted_draft: JsonObject | None = None,
-    execution: JsonObject | None = None,
-) -> JsonObject:
-    if source not in REVIEW_SOURCES:
-        raise ValueError(f"unsupported reviewer source: {source}")
-    if stage == "final" and intake is None:
-        raise ValueError("a final advisor-result records the advisor finding envelope (--input)")
-    with mutation(identity, expected_candidate_tree=execution["measuredTree"] if execution else None) as transaction:
-        state = _bound_instance_state(transaction.state, slug, workflow_id)
-        writes = []
-        intake_reference = state.get("advisorPreflight", {}).get("intakeEvidence") if stage == "preflight" else None
-        intakes = {}
-        if intake is not None and any(intake.get(field) != expected for field, expected in (
-            ("workflowId", state["workflowId"]), ("stage", stage),
-            ("producer", source), *((("verdict", verdict),) if stage == "preflight" else ()),
-        )):
-            raise WorkflowError("advisor finding intake does not match this workflow result")
-        replayed_design = False
-        if intake is not None:
-            intake["candidateTree"] = expected_candidate_tree or active_candidate_tree(identity)
-        if design is not None:
-            # The design is a falsifiable hypothesis: a deepened declaration is
-            # recorded append-only in the same pass, never a reason to restart.
-            candidate = evidence_write(state["workflowId"], "governed-design", design)
-            existing_id = state.get("governedDesignEvidence")
-            if isinstance(existing_id, str) and transaction.evidence(existing_id) == design:
-                replayed_design = True
-            else:
-                state["governedDesignEvidence"] = candidate.evidence_id
-                writes.append(candidate)
-        if stage == "preflight":
-            if not _allows_next(state, "repo-context-forge"):
-                raise WorkflowIncomplete("advisor-preflight requires repo-context-forge")
-            if verdict not in {"unavailable", "approved"}:
-                raise ValueError("preflight verdict must be approved or unavailable")
-            if state.get("preflightLatestEvidence") and verdict == "approved":
-                raise WorkflowError("preflight is already recorded; draft consultations are closed")
-            current = state.get("advisorPreflight")
-            if intake is not None:
-                intake["findings"] = _draft_findings(state, intake["findings"])
-            state.pop("heldDraft", None)
-            state.pop("heldFindings", None)
-            recorded_reason = None
-            if verdict == "unavailable":
-                recorded_reason = str(reason or "").strip() or None
-                if not recorded_reason:
-                    raise ValueError("preflight unavailable requires --reason")
-                if (intake is None and replayed_design and isinstance(current, dict)
-                        and current.get("findings") == ("pending" if _stage_unresolved(state, stage, source) else "none")
-                        and current.get("source") == source
-                        and current.get("status") == verdict
-                        and current.get("reason") == recorded_reason):
-                    return state
-                findings_state = (current or {}).get("findings", "none") if intake_reference else "none"
-            else:
-                if intake is None or preflight_draft is None:
-                    raise WorkflowError("draft advice requires its reviewed preflight artifact")
-                intake["preflightDraft"] = preflight_draft
-                if submitted_draft not in (None, preflight_draft):  # bound items run as the receipt's cases and open names each unbound one
-                    kept = {entry["id"] for entry in preflight_draft["behaviorMap"]}
-                    edits: JsonObject = {"authoritativeContract": preflight_draft["authoritativeContract"]} if (
-                        preflight_draft["authoritativeContract"] != submitted_draft["authoritativeContract"]) else {}
-                    if gone := [entry["id"] for entry in submitted_draft["behaviorMap"] if entry["id"] not in kept]:
-                        edits["removed"] = gone
-                    if edits:
-                        intake["draftEdits"] = edits
-                findings_state = "none"
-            if intake is not None:
-                intake_write = evidence_write(
-                    state["workflowId"], "finding-intake-preflight", intake,
-                )
-                writes.append(intake_write)
-                intake_reference = intake_write.evidence_id
-            state.pop("paused", None)
-            state["advisorPreflight"] = {
-                "source": source,
-                "status": verdict,
-                "findings": findings_state,
-                "reason": recorded_reason,
-                **({"intakeEvidence": intake_reference} if intake_reference else {}),
-            }
-            if not state.get("preflightEvidence"):
-                state["phase"] = "advisor-preflight"
-        elif stage == "final":
-            state.pop("paused", None)
-            if verdict not in FINAL_VERDICTS:
-                raise ValueError(f"unsupported final-review verdict: {verdict}")
-            # the final advisor's own retirement can reopen the map mid-consult; only an approval needs it closed
-            ready = (all(_allows_next(state, phase) for phase in SEQUENCE[:SEQUENCE.index("code-review")] if phase != "tdd" or verdict == "commit-ready")
-                     and _allows_next(state, "code-review"))
-            reason = ("checkout or proof changed after the advisor checkpoint" if execution is None or intake.get("tddEvidence") != state.get("tddEvidence")
-                      else "a final result requires current proof, verification and independent review" if not ready else None)
-            if reason and not state.get("finalStarted"):
-                raise WorkflowIncomplete(reason)
-            if execution and verdict != "context-mismatch":
-                intake["runs"] = execution["runs"]
-            mismatch = verdict == "context-mismatch" and not reason
-            intake_write = evidence_write(state["workflowId"], "finding-context-mismatch-final" if mismatch else "finding-intake-final", intake)
-            writes.append(intake_write)
-            if mismatch:
-                state["finalReviewContextMismatchEvidence"] = intake_write.evidence_id
-            elif reason:  # keep the answer, not its authority over a checkout or proof it did not judge
-                state.pop("finalReviewContextMismatchEvidence", None)
-                state["finalReview"] = {"source": source, "status": "pending", "findings": "pending", "intakeEvidence": intake_write.evidence_id, "reason": reason}
-            else:
-                intake_reference = _register_finding_intake(
-                    transaction, state, intake_write.evidence_id, intake, intakes,
-                )
-                _settle_executed(state, execution, intake_reference)
-                _settle_accepted(state, stage, source, intake["findings"], intake_reference, verdict=verdict)
-                state["finalStarted"] = True
-                state["reviewTree"] = intake["candidateTree"]
-                unresolved = _stage_unresolved(state, stage, source)  # commit-ready only once every material finding is settled
-                state["finalReview"] = {
-                    "source": source, "status": "fix-before-commit" if unresolved else verdict,
-                    "intakeEvidence": intake_write.evidence_id,
-                    "findings": "pending" if unresolved else "none",
-                }
-                state["judgedTree"] = intake["candidateTree"]
-                state["repairTree"] = execution.get("repairTree")  # the tree the consult's repair was tested on: a return review's diff starts there
-                state.pop("finalReviewContextMismatchEvidence", None)
-                state["phase"] = "final-review"
-        else:
-            raise ValueError(f"unsupported advisor stage: {stage}")
-        state["nextAction"] = _derive_next_action(state)
-        return _commit(transaction, state, f"advisor-{stage}-result", evidence=writes)
 
 
 def _require_open(state: JsonObject) -> None:
@@ -1148,18 +278,27 @@ def _require_instance(state: JsonObject, slug: str | None, workflow_id: str | No
         raise WorkflowError(INSTANCE_MISMATCH)
 
 
-def _bound_instance_state(state: JsonObject | None, slug: str | None, workflow_id: str | None, *, require_id: bool = True) -> JsonObject:
+def _bound_instance_state(state: JsonObject | None, slug: str | None, workflow_id: str | None) -> JsonObject:
     """The active open workflow, checked against any explicit slug and instance id."""
     value = _require_state(state)
     _require_open(value)
-    if require_id and instance_id(value) is None:
+    if instance_id(value) is None:
         raise WorkflowError(NO_INSTANCE_ID)
     _require_instance(value, slug, workflow_id)
     return value
 
 
 def bound_state(identity: RepoIdentity, slug: str | None = None, workflow_id: str | None = None) -> JsonObject:
-    return _bound_instance_state(read_workflow(identity), slug, workflow_id, require_id=False)
+    return _bound_instance_state(read_workflow(identity), slug, workflow_id)
+
+
+@contextlib.contextmanager
+def _change(identity: RepoIdentity, kind: str, *, tree: str | None = None):
+    """One committed change to the active pass and the evidence it adds; with `tree`, only while the checkout still is that tree."""
+    with _ledger_mutation(identity, expected_candidate_tree=tree) as transaction:
+        state, writes = _bound_instance_state(transaction.state, None, None), []
+        yield state, writes
+        _commit(transaction, state, kind, evidence=writes)
 
 
 def instance_id(state: JsonObject) -> str | None:
@@ -1167,152 +306,167 @@ def instance_id(state: JsonObject) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def pause(identity: RepoIdentity, slug: str, workflow_id: str | None, reason: str, *,
-          expected_candidate_tree: str | None = None) -> JsonObject:
-    if not (cleaned := reason.strip()):
-        raise ValueError("pause requires a non-empty --reason")
-    with mutation(identity, expected_candidate_tree=expected_candidate_tree) as transaction:
-        state = _bound_instance_state(transaction.state, slug, workflow_id)
-        state["paused"] = {"reason": cleaned, "at": utc_timestamp()}
-        state = _commit(transaction, state, "pause")
-    return public_status(state, identity, recovery=True, fields=set(state)) if expected_candidate_tree else state
-
-
 def abandon(identity: RepoIdentity, answer: str | None, workflow_id: str | None = None) -> JsonObject:
     """End the active pass on the user's agreement: `answer`, the user's own reply when the workflow tool's host asked
-    them about pass `workflow_id`, must be accept. The pass keeps its evidence, never reads complete, and a new pass can
-    begin after it."""
+    them about pass `workflow_id`, must be accept. The pass keeps its evidence and its folder, stored with it, never
+    reads complete, and a new pass can begin after it."""
     missing = {None: "only the workflow tool asks the user", "unavailable": "this host cannot ask the user",
                "decline": "the user declined (a host whose approval policy is never declines for them)", "cancel": "the user did not answer"}
-    with mutation(identity) as transaction:
+    with _ledger_mutation(identity) as transaction:
         state = _bound_instance_state(transaction.state, None, workflow_id)
-        _require_open(state)
         if answer != "accept":
             raise WorkflowError(f"abandon needs the user's agreement: {missing.get(answer, 'the user did not answer')}; the pass is unchanged")
-        state.pop("paused", None)
         state.update(phase="abandoned", abandoned={"agreement": "the user accepted, asked by the host", "at": utc_timestamp()})
-        return _commit(transaction, state, "abandon")
+        state = _commit(transaction, state, "abandon")
+    store_folder(identity, state["workflowId"])
+    return state
 
 
-def _finding_state(state: JsonObject, intake_id: object, finding_id: object) -> JsonObject | None:
-    return next((entry for entry in state.get("findingStates", [])
-                 if (intake_id, finding_id) in ((entry.get("intakeEvidenceId"), entry.get("findingId")),
-                     *((ref.get("evidenceId"), ref.get("id")) for ref in entry.get("observations", ())))), None)
+def _discard_execution_tree(identity: RepoIdentity, workflow_id: str) -> None:
+    cache = repo_state_dir(identity) / "execution-trees" / workflow_id
+    if cache.exists():
+        with _flock(cache.with_suffix(".lock")):
+            if cache.exists():
+                remove_execution_tree(cache)
 
 
-CHECKPOINT_PHASES = {"preflight-advice", "code-review", "final-review"}
+def original_tree(identity: RepoIdentity, state: JsonObject) -> str:
+    return _git(identity, "rev-parse", f"{state['passStartOid']}^{{tree}}").decode().strip()
 
 
-def _finding_ledger(identity: RepoIdentity, state: JsonObject) -> list[JsonObject]:
-    """Every recorded finding's immutable claim and status, with its observations' results on the tree that settled it;
-    its intake evidence holds the cases."""
-    intakes, ledger, checks = {}, [], {}  # each intake and retained check read once
-    rejected = rejections(state, "finding")
-    for entry in state.get("findingStates", ()):
-        intake_id, disposition = entry["intakeEvidenceId"], entry.get("dispositionEvidenceId")
-        if intake_id not in intakes:
-            intakes[intake_id] = {f["id"]: f for f in (evidence_document(identity, intake_id, restore_runs=False) or {}).get("findings", ())}
-        if disposition not in checks:
-            checks[disposition] = {(r["evidenceId"], r["id"]): r["execution"] for r in (evidence_document(identity, disposition, restore_runs=False) or {}).get("results", ())}
-        results = [checks[disposition][key] for key in [(intake_id, entry["findingId"]), *((ref["evidenceId"], ref["id"]) for ref in entry.get("observations", []))]
-                   if key in checks[disposition]]
-        ledger.append({"intakeEvidenceId": intake_id, **{key: entry.get(key) for key in ("producer", "stage", "findingId", "kind", "material", "status")},
-                       "claim": intakes[intake_id].get(entry["findingId"], {}).get("claim"),
-                       **{key: entry[key] for key in ("canonicalFinding", "observations", "dispositionEvidenceId") if key in entry},
-                       **({"results": results} if results else {}),
-                       **({"rejection": behavior_map.rejection_view(rejected[entry["findingId"]])} if entry.get("status") == "rejected" else {})})
-    return ledger
+def add_user_lines(identity: RepoIdentity, lines: list[str]) -> None:
+    """The user's instructions given after begin, verbatim: every later consult and review reads them with the request."""
+    with _change(identity, "user-instructions") as (state, _):
+        state["userLines"] = [*state.get("userLines", []), *lines]
 
 
-# Advisor evidence channels in prompt order: (name, description). The wrapper
-# frames this manifest; the values below supply its current data.
+def judgment_lines(document: JsonObject, *, approval: bool = False) -> list[str]:
+    """What a judgment holds against its folder, one line each, as its author is told it."""
+    rows = [row for row in document["rows"] if row["verdict"] != "pass" and not (approval and row["version"] == "candidate")]
+    return [*document["errors"], *(f"{row['kind'] or 'probe'}: {row['command']}: {row['why']}" + (f" ({last})" if (last := _last(row).get("last")) else "") for row in rows),
+            *([] if document["cost"]["approvable" if approval else "met"] else ["cost: " + document["cost"]["line"]])]
+
+
+def _last_line(arm: JsonObject) -> JsonObject:
+    last = next((line.strip() for line in reversed(arm["output"].splitlines()) if line.strip()), "")
+    return {"last": last[:240]} if last else {}
+
+
+def _last(row: JsonObject) -> JsonObject:
+    """The run a verdict comes from, as a reply shows it: its exit, its last output line, where its whole output is."""
+    arms = row.get("arms")
+    if not arms:
+        return {}
+    arm = arms[row.get("version") == "candidate"]
+    return {"exit": arm["exitCode"], **_last_line(arm), **({"log": arm["log"]} if arm.get("log") else {})}
+
+
+def _hold(state: JsonObject, document: JsonObject) -> EvidenceWrite:
+    """Make a judgment the pass's last: what replies and the next action read of it. When it closes the final
+    advisor's last probe finding with no repair of its applied and the folder as it judged it, this code and folder
+    are pinned: the pass is complete on exactly them."""
+    final, before, errors = state.get("final") or {}, open_findings(state, "final"), document["errors"]
+    write = evidence_write(state["workflowId"], "judge", document)
+    rows = document["rows"]
+    failing = [row for row in rows if row["verdict"] != "pass"]
+    state["judged"] = {"tree": document["tree"], "folder": document["folder"], "green": document["green"], "evidence": write.evidence_id,
+                       "probes": "not judged" if errors else f"{len(rows) - len(failing)} of {len(rows)} pass", "cost": document["cost"]["line"],
+                       "open": (state.get("judged") or {}).get("open", []) if errors else [row["command"] for row in failing],
+                       **({"errors": errors} if errors else {}),
+                       "failing": [{"probe": f"{row['kind'] or 'probe'}: {row['command']}", "version": row["version"], "why": row["why"], **_last(row)}
+                                   for row in failing[:12]]}
+    if (before and not open_findings(state, "final") and document["green"] and "repair" not in final
+            and document["folder"] == (final.get("judged") or {}).get("folder")):
+        state["settled"] = {"tree": document["tree"], "folder": document["folder"]}
+    return write
+
+
+def _judge(identity: RepoIdentity, state: JsonObject, tree: str, previous=None, **options) -> JsonObject:
+    return judge(identity, original_tree(identity, state), tree,
+                 (evidence_document(identity, (state.get("judged") or {}).get("evidence")) or {}).get("rows", []) if previous is None else previous,
+                 tier=max(10.0, (state.get("approval") or {}).get("times", 10.0)),
+                 cache=repo_state_dir(identity) / "execution-trees" / state["workflowId"], **options)
+
+
+def advance(identity: RepoIdentity) -> JsonObject:
+    """The lead's run: judge the folder on the candidate and hold the result. A judgment already green on this code
+    and folder stands; any other is made again, taking each run it can from the last."""
+    state = bound_state(identity)
+    candidate, judged = active_candidate_tree(identity), state.get("judged") or {}
+    if not state.get("approval") or judged.get("green") and judged.get("tree") == candidate and judged.get("folder") == folder_tree(identity):
+        return state
+    document = _judge(identity, state, candidate)
+    with _change(identity, "judge", tree=candidate) as (state, writes):
+        writes.append(_hold(state, document))
+    return _live(identity, state)
+
+
+def commit_gate(identity: RepoIdentity, run: JsonObject, *, tree: str, report: JsonObject | None = None) -> tuple[JsonObject, JsonObject]:
+    """Hold one finished quality-gate run for the candidate tree it started on. A valid run whose reviewable tree
+    differs at commit is kept invalid, naming the drift: its result describes another tree."""
+    run = dict(run)
+    with _ledger_mutation(identity) as transaction:
+        state = _bound_instance_state(transaction.state, None, None)
+        kept = [evidence_write(state["workflowId"], "quality-gate-report", {"report": [report]})] if report is not None else []
+        if kept:
+            run["reportEvidenceId"] = kept[0].evidence_id
+        if run.get("valid") is True and (drift := drifted_since(identity, tree)):
+            run.update(valid=False, bindingError="reviewable tree changed during the quality-gate run: changed=" + ", ".join(drift))
+        write = evidence_write(state["workflowId"], "quality-gate", {"tree": tree, "run": run})
+        state["gate"] = {"tree": tree, "valid": run["valid"] is True, "evidence": write.evidence_id}
+        return _live(identity, _commit(transaction, state, "quality-gate", evidence=[*kept, write])), run
+
+
+def record_approval(identity: RepoIdentity, answer: str, *, design: JsonObject | None = None, dispute: str | None = None) -> JsonObject:
+    """The preflight advisor's answer. It approves when it begins with `approved` and the folder it leaves is in
+    order on the original: every `change` probe fails there, every `kept` probe passes, and one probe prints a cost
+    of at least COST_FLOOR. Approval records that folder, and after a dispute moves to it; anything else is its
+    author's to correct, and records nothing."""
+    state = bound_state(identity)
+    if not re.match(r"\W*approved\b", answer, re.IGNORECASE):
+        raise ValueError("the answer does not begin with `approved`: reply `approved`, then your findings, once the folder holds the contract, the probes and their manifest lines")
+    original = original_tree(identity, state)
+    document = _judge(identity, {**state, "approval": None}, original)
+    if not document["approvable"]:
+        raise ValueError("the folder is not in order on the original: " + "; ".join(judgment_lines(document, approval=True)))
+    with _change(identity, "approval") as (state, writes):
+        writes.append(_hold(state, document))
+        state["approval"] = {"folder": document["folder"], "times": document["cost"]["times"], "evidence": writes[0].evidence_id, "findings": answer.strip()[:6000]}
+        state["advisorPreflight"] = {"status": "approved"}
+        if dispute is not None:
+            state.setdefault("disputes", []).append({"text": dispute, "to": "preflight", "at": utc_timestamp(), "answer": answer.strip()[:2000]})
+        if design is not None and (state.get("governedDesignEvidence") is None or evidence_document(identity, state["governedDesignEvidence"]) != design):
+            writes.append(evidence_write(state["workflowId"], "governed-design", validate_design_declaration(design)))
+            state["governedDesignEvidence"] = writes[-1].evidence_id  # a deepened design is recorded append-only in the same pass
+    return _live(identity, state)
+
+
+def record_note(identity: RepoIdentity, kind: str, **fields: object) -> JsonObject:
+    """A consult's outcome that approves and judges nothing: a preflight advisor that was `unavailable`, with the
+    measured reason, or whose folder was `returned` to it twice, with what was wrong; or a `dispute` the final
+    advisor answered."""
+    with _change(identity, "advisor-" + kind) as (state, _):
+        if kind == "dispute":
+            state.setdefault("disputes", []).append({**fields, "at": utc_timestamp()})
+        else:
+            state["advisorPreflight"] = {"status": kind, **fields}
+    return _live(identity, state)
+
+
+# What a preflight advisor, a code reviewer and the final advisor are given, in prompt order: (name, description).
 CHANNELS = (
-    ("intent", "original request: the completeness oracle this pass answers to"),
+    ("intent", "original request, then the user's instructions after begin: the completeness oracle this pass answers to"),
     ("advisor-projection", "advisor projection (schemaVersion 1)"),
-    ("behavior-map", "preflight artifact / current probe list with bound comparison outcomes: challenge expectations and coverage"),
-    ("finding-ledger", "finding ledger: each finding's immutable claim, status and evidence pointer"),
-    ("diff", "current-pass diff: passStartOid^{tree} -> activeCandidateTree; a deleted file is its header and line count"),
+    ("contract", f"{FOLDER}/contract.md as it stands"),
+    ("probes", "each probe's verdict and its run on both versions, with cost, CPU seconds and last output line; then the cost line"),
+    ("findings", "finding ledger: every recorded claim with its probe or question, and whether it is open"),
+    ("diff", "the pass's diff of the code (passStartOid^{tree} -> candidate; a deleted file is its header and line count), then of "
+             f"{FOLDER}/ since approval"),
 )
 
 
-def _review_entries(
-    identity: RepoIdentity, scratch: str | None, items: list[JsonObject],
-    rejected: dict[str, JsonObject],
-    runs: list[JsonObject] | None = None, retired: set[str] = frozenset(),
-) -> list[JsonObject]:
-    """Each map item as a reviewer or advisor reads it: its obligation, its comparison's results, command and failure
-    output, and its decline, a settled one without its output and command (retaining bounded reason). Successful
-    measured comparisons share their proof and show each arm's work, with a proxyDivergence line where the bound count
-    falls far faster than the case's CPU. The most CPU-intensive full-size candidate supplies a paired output excerpt.
-    Tree, run and probe-tree labels
-    change with every candidate and stay in the evidence read; `proof` changes when a recorded test input or
-    execution input does: the original arms' execution keys and every arm's input digest. Identical displayed proof or
-    decline renders once; each later owner names the first."""
-    proofs, declines, entries = {}, {}, []
-    hottest = None
-    for item in items:
-        eid, entry = item["id"], {k: v for k, v in item.items() if k != "comparison"}
-        if "remaining" in entry:
-            entry.pop("measured", None)
-        if entry.get("expected") == behavior_map.default_expected(entry):
-            entry.pop("expected", None)
-        if entry.get("boundaryInputs") == [entry.get("behavior")]:
-            entry.pop("boundaryInputs", None)
-        rejection = rejected.get(eid)
-        pending = rejection is not None and rejection.get("status") == "pending"
-        if rejection is not None:
-            omit = ("target", "kind", "claim", *(() if pending else ("output", "command")))
-            key_fields = {key: value for key, value in rejection.items() if (key, value) != ("exitCode", 0) and key not in omit}
-            shown = {key: value for key, value in behavior_map.rejection_view(rejection).items() if (key, value) != ("exitCode", 0) and key not in omit}
-            if not pending and shown.get("reason"):
-                shown["reason"] = behavior_map.bounded_excerpt(str(shown["reason"]), limit=120)
-            if shown.get("command"):
-                shown["command"] = compact_case_command(identity, str(shown["command"]), scratch)
-            owner = declines.setdefault(_canonical(key_fields), eid)
-            entry["rejection"] = shown if owner == eid else {"sameRejectionAs": owner}
-        bound_runs = ([c["comparison"] for c in behavior_map.current_cases([item], runs, retired)]
-                      if runs is not None else ([item["comparison"]] if item.get("comparison") else []))
-        if bound_runs:
-            rendered = []
-            for run in bound_runs:
-                metric_proved = behavior_map.metric_only(item, run, item.get("measured") is True or "remaining" in item)
-                expected = run.get("comparison") == "changed" and item.get("kind") != "preservation"
-                view, arms = behavior_map.comparison_view(run, detail=True, show_output=not expected), run.get("arms", ())
-                recorded = [*(arm.get("key", "") for arm in arms[:(len(arms) + 1) // 2]), *(arm.get("inputs", "") for arm in arms)]
-                shown = {**{key: value for key, value in view.items() if key not in {"runIndex", "probeTree"} and value is not None
-                            and (key, value) not in (("valid", True), ("sensitive", False))
-                            and not (metric_proved and key in {"valid", "differs"})},
-                         **({"comparison": "measured"} if metric_proved and view["comparison"] != "preserved" else {}),
-                         "command": compact_case_command(identity, str(view["command"]), scratch) if view.get("command") else None,
-                         "proof": hashlib.sha256("".join(recorded).encode()).hexdigest()[:12],
-                         "arms": "passed" if view["comparison"] == "preserved" or metric_proved else [f"{arm['outcome']}:{arm['exitCode']}" for arm in view["arms"]] if expected
-                         else [{key: value for key, value in arm.items() if key != "tree" and value is not False and (key != "resultRef" or "differs" in view)}
-                               for arm in view["arms"]],
-                         **({"proxyDivergence": line} if (line := behavior_map.proxy_divergence(run, eid)) else {})}
-                owner = proofs.setdefault(_canonical(shown), eid)
-                if owner == eid and run.get("counts") and (view["comparison"] == "preserved" or metric_proved) and not pending:
-                    cpu = (arms[-1].get("work") or {}).get("cpuSeconds")
-                    if cpu is not None and (hottest is None or cpu > hottest[0]):
-                        hottest = cpu, shown, arms
-                rendered.append(shown if owner == eid else {"sameProofAs": owner})
-            entry["comparison" if len(rendered) == 1 else "comparisons"] = rendered[0] if len(rendered) == 1 else rendered
-        entries.append(entry)
-    if hottest:
-        _, shown, arms = hottest
-        for side, arm in (("original", arms[0]), ("candidate", arms[-1])):
-            output = "\n".join(line for line in arm.get("output", "").splitlines()
-                               if not line.startswith(("WORKFLOW_RESULT=", "WORKFLOW_METRICS="))).strip()
-            if output:
-                shown.setdefault("output", {})[side] = output if len(output) <= 1600 else output[:1600] + "…"
-    return entries
-
-
-def _pass_diff(identity: RepoIdentity, base_tree: str, candidate_tree: str, *, since: str | None = None) -> bytes:
+def _pass_diff(identity: RepoIdentity, base_tree: str, candidate_tree: str) -> bytes:
     """The base_tree -> candidate_tree diff with every deleted file reduced to its header and line count."""
-    if since:
-        delta = _pass_diff(identity, since, candidate_tree)
-        return _git(identity, "diff", "--numstat", base_tree, candidate_tree) + (
-            delta or b"no change since the tree your last verdict tested\n")
     deleted = [record.split(b"\t", 2) for record in _git(
         identity, "diff", "--numstat", "--diff-filter=D", base_tree, candidate_tree).splitlines()]
     diff = _git(identity, "diff", "--no-ext-diff", "--binary", "--diff-filter=d", base_tree, candidate_tree)
@@ -1320,462 +474,288 @@ def _pass_diff(identity: RepoIdentity, base_tree: str, candidate_tree: str, *, s
         path, path, b"binary" if removed == b"-" else removed + b" lines") for _, removed, path in deleted)
 
 
-def checkpoint(identity: RepoIdentity, phase: str, *, reconsult: bool = False,
-               channel_dir: str | None = None, preflight_draft: JsonObject | None = None) -> JsonObject:
-    if phase not in CHECKPOINT_PHASES:
-        raise ValueError(f"unsupported checkpoint phase: {phase}")
-    if reconsult and phase != "preflight-advice":
-        raise ValueError("--reconsult requires preflight-advice")
+def _folder_diff(identity: RepoIdentity, before: str | None, after: str | None, *options: str) -> bytes:
+    return _git(identity, "diff", "--no-ext-diff", *options, f"--src-prefix=a/{FOLDER}/", f"--dst-prefix=b/{FOLDER}/", before, after) if before and after else b""
+
+
+def package(identity: RepoIdentity, role: str, directory: str, *, dispute: str | None = None) -> JsonObject:
+    """What one consult or review reads, written as files under `directory`, and whether the pass has reached it.
+    A reviewer's package covers the code and folder as they stand, which the pass remembers as handed out; its diff
+    starts at approval for a first review and at what its author last judged, its own repair applied, for a return."""
     state = _require_state(read_workflow(identity))
-    workflow_id = instance_id(state)
-    candidate = active_candidate_tree(identity)
-    if held := phase == "preflight-advice" and state.get("heldDraft") is not None:  # it resumes the consultation that held it
-        preflight_draft = state["heldDraft"]
-    reviewing = phase == "code-review"
-    phase_steps = ("repo-context-forge",) if phase == "preflight-advice" else (("tdd", "preflight", "verification") if reviewing else ("tdd", "preflight", "verification", "code-review"))
-    requirements = (
-        ("workflowId", workflow_id is not None),
-        ("open-workflow", state.get("phase") not in ENDED),
-        ("advisor-stage", reviewing or reconsult or state.get("nextAction") in ({"preflight"} if phase == "preflight-advice" else FINAL_ACTIONS)),
-        ("passStartOid", _is_commit_oid(identity, state.get("passStartOid"))),
-        *((step, _allows_next(state, step)) for step in phase_steps),
-    )
-    missing = [name for name, ready in requirements if not ready]
-    declining = reconsult and declined(state)  # a consult on the lead's declines
-    if phase == "preflight-advice" and not declining:
-        if reconsult:
-            missing.append("--reconsult is only for pending item declines")
-        if preflight_draft is None:
-            missing.append("preflight draft (--preflight-file)")
-        if state.get("preflightLatestEvidence"):
-            missing.append("preflight is already recorded; draft consultations are closed")
+    candidate, folder, action, final = active_candidate_tree(identity), folder_tree(identity), state.get("nextAction"), role == "final"
+    reviewing = role != "preflight"
+    last = ((state.get("final") or {}).get("judged") if final else state.get("review")) if reviewing else None
+    missing = []
+    if state.get("phase") in ENDED or instance_id(state) is None:
+        missing.append("an open workflow pass")
+    elif not reviewing:
+        if dispute is None and action != "preflight" or dispute is not None and (not state.get("approval") or state.get("final")):
+            missing.append("the preflight step" if dispute is None else "an approved contract whose final review has not started")
+        if not folder_text(identity, "contract.md").strip():
+            missing.append(f"{FOLDER}/contract.md: write the required outcomes, what stays and the constraints, then call again")
+    elif not final and state.get("final"):
+        missing.append("a pass whose final review has not started: the final advisor judges every later edit")
+    elif action not in ({"final-review"} if final else {"code-review"}) and not (final and dispute is not None and state.get("final")):
+        judged = state.get("judged") or {}
+        missing.append(f"a green pass at {'final' if final else 'code'} review (nextAction {action}"
+                       + ("; " + "; ".join(str(row["probe"]) for row in judged.get("failing", ())) if action == "tdd" and judged.get("failing") else "") + ")")
     evidence_id = state.get("repoContextForgeEvidence")
-    graph_document = evidence_document(identity, evidence_id)
-    projection = None
-    if not isinstance(graph_document, dict):
-        missing.append("advisor projection evidence")
-    elif not _own_graph(graph_document, state.get("slug"), workflow_id):
-        missing.append("advisor projection evidence belongs to another workflow")
+    graph, projection = evidence_document(identity, evidence_id), None
+    if not _own_graph(graph, state.get("slug"), state.get("workflowId")):
+        missing.append("advisor projection evidence of this pass")
     else:
         try:
-            projection = graph_projection(identity, graph_document.get("advisorProjection"), candidate)
+            projection = graph_projection(identity, graph.get("advisorProjection"), candidate)
         except ValueError as exc:
             missing.append(str(exc))
-    design_evidence_id = state.get("governedDesignEvidence")
-    if design_evidence_id:
-        try:
-            validate_design_declaration(evidence_document(identity, design_evidence_id))
-        except ValueError as exc:
-            missing.append(str(exc))
-    readiness = None
-    if phase == "final-review":
-        pending = [] if state.get("nextAction") == "re-consult-final-review" else (readiness := _readiness_lines(identity, state))["open"]
-        if pending:
-            missing.append("unresolved named comparisons: " + ", ".join(pending))
-        if channel_dir is not None and not missing and not state.get("finalStarted"):
-            # the first ready final consult, marked before its advisor is asked: whatever it records, a later repair returns to it
-            with mutation(identity) as transaction:
-                transaction.state["finalStarted"] = True
-                _commit(transaction, transaction.state, "final-consult")
-    result = {  # what its wrapper and its reader use
-        "phase": phase,
-        "ready": not missing,
-        "missing": missing,
-        "slug": state.get("slug"),
-        "workflowId": state.get("workflowId"),
-        "nextAction": state.get("nextAction"),
-        "sessionMode": "resume" if reconsult or held or phase == "final-review" and state.get("finalStarted") else "create",  # its own session, from its first consult on
-        "passStartOid": state.get("passStartOid"),
-        "activeCandidateTree": candidate,
-        "scratchPath": scratch_path(identity, state),
-        "tddEvidence": state.get("tddEvidence"),
-    }
-    shape = json.loads(ADVISOR_SHAPES["preflight" if phase == "preflight-advice" else "review" if phase == "code-review" else "final"])
-    if phase == "code-review":
-        result.update(review_commands(identity, state, candidate))
-    elif declining:
-        shape["draft"] = json.loads('{"items":[{"id":"BM_X","remaining":0}],"removed":["BM_Y"]}')
-    result["responseFormat"] = json.dumps(shape)
-    if state.get("tddEvidence"):
-        result["evidenceCommand"] = shlex.join([*WORKFLOW, "evidence", "--repo", identity.root, "--evidence-id", state["tddEvidence"]])
-    if channel_dir is None:
+    result = {"phase": role, "ready": not missing, "missing": missing, "slug": state.get("slug"), "workflowId": state.get("workflowId"),
+              "nextAction": action, "passStartOid": state.get("passStartOid"), "activeCandidateTree": candidate,
+              "scratchPath": scratch_path(identity, state), "recorded": (state.get("final") or {}).get("recorded", 0), "return": bool(last),
+              "returned": (state.get("advisorPreflight") or {}).get("returned")}
+    if missing:
         return result
-    # The map shows each recorded result; freshness is judged once, by the readiness read_workflow derived in this scope.
-    ledger = _finding_ledger(identity, state)
-    if phase == "preflight-advice" and preflight_draft is not None:
-        draft_id = evidence_write(str(workflow_id), "preflight-draft", preflight_draft).evidence_id
-        map_content = {"digest": draft_id, "draft": preflight_draft}
+    if reviewing:  # the pass remembers what it handed out, so its author copies no id; the first final package starts the final review
+        with _change(identity, f"{role}-package", tree=candidate) as (state, _):
+            state.setdefault("handed", {})[role] = {"tree": candidate, "folder": folder}
+            if final:
+                state.setdefault("final", {"started": True})
+    judged = evidence_document(identity, (state.get("judged") or {}).get("evidence")) or {}
+    def run(arm):  # a passing run shows its last line too: a runner that selected no test says so there
+        return {key: arm[key] for key in ("outcome", "exitCode", "cost", "cpuSeconds", "seconds", "result", "error", "log") if arm.get(key) is not None} | (
+            {"output": arm["output"][-800:]} if arm["outcome"] != "passed" else _last_line(arm))
+    probes = [{"probe": f"{row['kind']}: {row['command']}", **{key: row[key] for key in ("verdict", "version", "why") if key in row},
+               **dict(zip(("original", "candidate"), map(run, row.get("arms", ()))))} for row in judged.get("rows", ())]
+    original = original_tree(identity, state)
+    approved = state.get("approval", {}).get("folder")
+    if last:
+        diff = (_git(identity, "diff", "--numstat", original, candidate) + _folder_diff(identity, approved, folder, "--numstat")
+                + (_pass_diff(identity, last["tree"], candidate) + _folder_diff(identity, last["folder"], folder) or b"no change since what you last judged\n"))
     else:
-        items, document = current_map(identity, state)
-        items = items or []
-        contract = ((evidence_document(identity, state.get("preflightEvidence")) or {}).get("document") or {}).get("authoritativeContract")
-        map_items = [item for item in items if item["id"] in declining] if declining else items
-        shared = _review_entries(identity, result["scratchPath"], map_items, rejections(state, "item"),
-                                 runs=(document or {}).get("runs", []), retired=behavior_map.retired_keys(state))
-        readiness = readiness or _readiness_lines(identity, state)
-        map_content = (_canonical({"preflightInterpretation": contract, "preflightFindings": state.get("advisorPreflight", {}).get("intakeEvidence"),
-                                   "open": readiness["open"], "reviewCurrent": readiness["reviewCurrent"]})[:-1]
-                       + ',"items":[\n' + ",\n".join(map(_canonical, shared)) + "\n]}") if contract or items else None
-    since = (state.get("repairTree") or state.get("judgedTree")) if phase == "final-review" else (
-        (evidence_document(identity, state["codeReviewEvidence"], restore_runs=False) or {}).get("candidateTree") if reviewing and state.get("codeReviewEvidence") else None)
+        diff = _pass_diff(identity, original, candidate) + _folder_diff(identity, approved, folder)
+        if final and (later := _folder_diff(identity, (state.get("review") or {}).get("folder"), folder)):  # the reviewer is not asked again
+            diff += f"{FOLDER}/ as edited after the code review:\n".encode() + later
+    request = (state.get("intent") or "") + ("\n\nThe user's instructions after begin, verbatim:\n" + "\n".join(state["userLines"]) if state.get("userLines") else "")
     values = {
-        "intent": (None, state.get("intent") or None),
-        "advisor-projection": (evidence_id, projection),
-        "behavior-map": (None if preflight_draft is not None else state.get("tddEvidence"), map_content or None),
-        "finding-ledger": (None, ledger or None),
-        "diff": (None, None if "passStartOid" in missing else _pass_diff(
-            identity, f"{state['passStartOid']}^{{tree}}", candidate, since=since)),
+        "intent": request or None, "advisor-projection": projection, "contract": folder_text(identity, "contract.md") or None,
+        "probes": {"probes": probes, "cost": (state.get("judged") or {}).get("cost")} if reviewing and probes else None,
+        "findings": [{key: entry[key] for key in ("id", "stage", "claim", "probe", "decision") if key in entry}
+                     | {"open": entry in open_findings(state)} for entry in state.get("findings", ())] if reviewing else None,
+        "diff": (_folder_diff(identity, approved, folder) if dispute is not None else None) if not reviewing else diff,
     }
     result["channels"] = []
-    Path(channel_dir).mkdir(parents=True, exist_ok=True)
+    Path(directory).mkdir(parents=True, exist_ok=True)
     for position, (name, description) in enumerate(CHANNELS):
-        evidence, content = values[name]
+        content = values[name]
         if not content:
             continue
         data = content if isinstance(content, bytes) else (
-            content if isinstance(content, str) else json.dumps(content, sort_keys=True, separators=(",", ":"))).encode("utf-8")
-        if since and name == "diff":
-            description = f"the whole pass's changed files (numstat), then the diff since {since}, the tree your last verdict tested; full diff: git diff {state['passStartOid']} {candidate}"
-        path = os.path.join(channel_dir, f"{position}-{name}")
+            content if isinstance(content, str) else json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=False)).encode("utf-8")
+        if name == "diff" and last:
+            description = (f"the whole pass's changed files (numstat), then the diff of the code and of {FOLDER}/ since what you last judged, "
+                           f"your repair applied; full diff: git diff {state['passStartOid']} {candidate}")
+        elif name == "diff" and not reviewing:
+            description = f"the diff of {FOLDER}/ since your approval"
+        path = os.path.join(directory, f"{position}-{name}")
         with open(path, "wb") as handle:
             handle.write(data)
-        result["channels"].append({"name": name, "evidenceId": evidence, "bytes": len(data),
-                                   "contentPath": path, "description": description})
+        result["channels"].append({"name": name, "bytes": len(data), "contentPath": path, "description": description})
     return result
 
 
-def _discard_execution_tree(identity: RepoIdentity, workflow_id: str) -> None:
-    cache = repo_state_dir(identity) / "execution-trees" / workflow_id
-    scope = _EXECUTION.get() or {}
-    if owned := scope.get("cache_root") == cache:  # this command holds the lock; its trees are not published
-        scope.pop("finish", None)
-    if cache.exists():
-        with contextlib.nullcontext() if owned else _flock(cache.with_suffix(".lock")):
-            if cache.exists():
-                remove_execution_tree(cache)
-
-
-def _reset_reviews(state: JsonObject) -> None:
-    """Reopen review; once the final advisor has judged the pass, only its re-check reopens."""
-    if not state.get("finalStarted"):
-        state["codeReview"] = {"status": "pending", "findings": "pending"}
-    state["finalReview"] = {"source": None, "status": "pending", "findings": "pending"}
-    state.pop("finalReviewContextMismatchEvidence", None)
-
-
-def public_status(state: JsonObject, identity: RepoIdentity, *,
-                  fields: set[str] | None = None, recovery: bool = False) -> JsonObject:
-    """Project the readiness-derived state; an unsupported graph claim stays pending. A graph describing an earlier
-    tree is current enough: the consult that reads it refreshes it."""
-    candidate = active_candidate_tree(identity)
-    ready = _allows_next(state, "repo-context-forge")
-    if ready and (fields is None or fields & {"repoContextForge", "gitnexus"}):
-        graph_document = evidence_document(identity, state.get("repoContextForgeEvidence"))
+@comparison_scope()
+def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> JsonObject:
+    """The one recording call of both reviewers: every claim with its probe's command or its decision question, a
+    withdrawal of the author's earlier finding, and one optional repair. The folder is judged as it stands by the
+    judge every probe has. A probe not in the manifest takes its kind from its result on the original; one that
+    fails on the reviewed tree is a finding, one that passes is coverage. A repair makes every probe pass and
+    meets the cost on the reviewed tree plus its diff, and is then applied to the checkout. A rejected call
+    records nothing, leaves the manifest as it was and names every error."""
+    if word not in VERDICTS:
+        raise ValueError("--verdict is complete or incomplete for the code reviewer; commit-ready, fix-before-commit or context-mismatch for the final advisor")
+    stage = VERDICTS[word]
+    final, state = stage == "final", bound_state(identity)
+    if not final and state.get("final"):
+        raise WorkflowError("this pass's final review has started, so it takes no code-review verdict: the final advisor judges every later edit")
+    candidate, handed = active_candidate_tree(identity), (state.get("handed") or {}).get(stage)
+    if not handed or handed["tree"] != candidate:
+        raise WorkflowError("the checkout is not the tree of your review package: " + ('args ["review"] gives the current one' if not final else "the lead's next call gives you the current one"))
+    recorded = (state.get("final") or {}).get("recorded", 0) + 1
+    if word == "context-mismatch":  # it judged nothing: the pass returns to the final review
+        with _change(identity, "record-final", tree=candidate) as (state, _):
+            state["final"] = {**state["final"], "verdict": word, "recorded": recorded}
+        return {"state": _live(identity, state), "recorded": word}
+    mine = [entry for entry in state.get("findings", ()) if entry["stage"] == stage and entry["status"] == "live"]
+    withdrawn = {item["withdraws"] for item in document["findings"] if "withdraws" in item}
+    errors = [f"withdraws {name}: no open finding of yours has that id" for name in sorted(withdrawn - {entry["id"] for entry in mine})]
+    repair = None
+    if "repair" in document:
+        path = Path(document["repair"]).resolve()
+        if path.is_file() and not path.is_relative_to(identity.root):
+            repair = path.read_bytes().rstrip(b"\n") + b"\n"
+        else:
+            errors.append(f"the repair is no diff file outside the checkout: {document['repair']}")
+    if errors:
+        raise ValueError("; ".join(errors))
+    for item in document["findings"]:  # a probe given as its manifest line is its command
+        if found := _MANIFEST.fullmatch(item.get("probe", "")):
+            item["probe"] = found[2].strip()
+    probes = [item["probe"] for item in document["findings"] if "probe" in item]
+    gone = {entry["probe"] for entry in mine if entry["id"] in withdrawn and "probe" in entry}
+    manifest, saved = Path(identity.root) / FOLDER / "manifest", folder_text(identity, "manifest")
+    lines = [line for line in saved.splitlines() if not ((found := _MANIFEST.fullmatch(line.strip())) and found[2].strip() in gone)]
+    try:
+        if gone:  # a withdrawn probe leaves the manifest; a rejected call puts it back
+            manifest.write_text("".join(line + "\n" for line in lines))
+        reviewed = after = _judge(identity, state, candidate, extra=probes)
+        rows = {row["command"]: row for row in reviewed["rows"]}
+        if not (reviewed["errors"] or reviewed["cost"]["approvable"]):  # the folder its author leaves is one approval takes: one cost probe, in order
+            errors.append(reviewed["cost"]["line"])
+        # any probe of the folder that decides nothing: unfinished, or unfit on the original (a change probe naming no folder file)
+        errors += [*reviewed["errors"], *(f"{row['command']}: {row['why']}" for row in reviewed["rows"]
+                                          if row["verdict"] == "incomplete" or row["verdict"] == "fail" and row["version"] == "original")]
+        failing = [row for row in reviewed["rows"] if row["verdict"] != "pass"]
+        missed = "" if reviewed["cost"]["met"] else f"; the cost: {reviewed['cost']['line']}"  # open like a failing probe
+        if repair is not None and not errors:
+            if not (failing or missed):
+                errors.append("a repair comes with a probe, or the cost, that fails on the reviewed tree and passes with it")
+            try:
+                after = _judge(identity, state, _indexed(identity, candidate, (("apply", "--cached", "-"), repair)), reviewed["rows"], extra=probes)
+                errors += [] if after["green"] else [f"with the repair: {line}" for line in judgment_lines(after)]
+            except RuntimeError as exc:
+                errors.append(f"the repair does not apply to the reviewed tree: {exc}")
+        asks = [item for item in document["findings"] if "decision" in item]
+        if word in {"complete", "commit-ready"} and (asks or (failing or missed) and repair is None):
+            errors.append(f"{word} leaves nothing open, but {len(failing) if repair is None else 0} probe(s) fail on the reviewed tree and {len(asks)} "
+                          f"question(s) are asked{missed if repair is None else ''}: give the repair, or record {'incomplete' if not final else 'fix-before-commit'}")
+        if word in {"incomplete", "fix-before-commit"} and not (failing or missed or asks):
+            errors.append(f"{word} names what is unmet: a probe that fails on the reviewed tree, its cost, or a decision question")
+        if errors:
+            raise ValueError("; ".join(dict.fromkeys(errors)))
+        listed = {command for _, command in manifest_lines(identity)[0]}
+        new = [f"{rows[command]['kind']}: {command}" for command in dict.fromkeys(probes) if command not in listed]
+        if new:  # accepted: each new probe joins the manifest with the kind its result on the original gives it
+            manifest.write_text("".join(line + "\n" for line in [*lines, *new]))
+        saved = None
+    finally:
+        if saved is not None and gone:
+            manifest.write_text(saved)
+    applied = None
+    if repair is not None:
         try:
-            ready = _own_graph(graph_document, state.get("slug"), state.get("workflowId")) and bool(
-                validate_advisor_projection((graph_document or {}).get("advisorProjection")))
-        except ValueError:
-            ready = False
-    stored = state.get("repoContextForge")
-    result = {
-        **state,
-        "activeCandidateTree": candidate,
-        "repoContextForge": stored if ready or stored != "passed" else "pending",
-        "gitnexus": "passed" if ready else "pending",
-    }
-    if not recovery and (fields is None or "remaining" in fields):
-        rem: JsonObject = {}
-        if steps := [name for name in STEPS if not STEPS[name][1](result)]:
-            rem["steps"] = steps
-        if findings := open_findings(identity, state):
-            rem["findings"] = findings
-        if dec := sorted(declined(state)):
-            rem["declined"] = dec
-        if state.get("tdd") != "passed" and (tdd_doc := evidence_document(identity, state.get("tddEvidence"))):
-            items = behavior_map.recorded_map(tdd_doc) or []
-            runs = tdd_doc.get("runs") or []
-            if open_lines := behavior_map.open_obligations(items, behavior_map.current_cases(items, runs, behavior_map.retired_keys(state)), True,
-                                                           tuple(state.get("measuredItems", ()))):
-                rem["open"] = open_lines
-        result["remaining"] = rem
-    # Recovery feeds the router, which still needs the individual binding decisions.
-    if not recovery and "rejections" in result and (fields is None or "rejections" in fields):
-        result["rejections"] = behavior_map.group_rejections(rejection_rows(state))
+            if not _candidate_matches(identity, candidate):
+                raise RuntimeError("the checkout no longer is the reviewed tree")
+            _git(identity, "apply", "-", stdin=repair)
+            _EXECUTION.get()["candidates"].pop(identity.root, None)
+            applied = "applied to the checkout"
+        except RuntimeError as exc:
+            applied = f"not applied: {exc}"
+    tree = active_candidate_tree(identity)
+    repaired = applied == "applied to the checkout"
+    left = {**(after if repaired else reviewed), "folder": folder_tree(identity)}  # what this call leaves was judged above
+    pair = {"tree": tree if repaired else candidate, "folder": left["folder"]}
+    with _change(identity, f"record-{stage}", tree=tree) as (state, writes):
+        findings = state.setdefault("findings", [])
+        for entry in findings:  # an author's later record replaces its earlier questions
+            if entry["stage"] == stage and entry["status"] == "live" and ("decision" in entry or entry["id"] in withdrawn):
+                entry["status"] = "withdrawn" if entry["id"] in withdrawn else "replaced"
+        number = sum(entry["stage"] == stage for entry in findings)
+        for item in document["findings"]:
+            if "withdraws" not in item:
+                number += 1
+                found = "decision" in item or "probe" in item and rows[item["probe"]]["verdict"] != "pass"
+                findings.append({"id": f"{'F' if final else 'R'}{number}", "stage": stage, **item, "status": "live" if found else "note"})
+        writes += [_hold(state, left), evidence_write(state["workflowId"], f"findings-{stage}", {
+            "verdict": word, "findings": document["findings"], "reviewed": handed, "left": pair,
+            **({"repair": repair.decode("utf-8", "replace"), "applied": applied} if repair is not None else {})})]
+        entry = {"verdict": word, **pair}
+        if final:
+            state["final"] = {"started": True, "recorded": recorded, "verdict": word, "judged": pair,
+                              **({"repair": pair} if repaired else {"clean": pair} if word == "commit-ready" and repair is None else {})}
+            state.pop("settled", None)
+        else:
+            state["review"] = entry
+    return {"state": _live(identity, state), "recorded": word, **({"repair": applied} if applied else {}),
+            "coverage": [command for command in dict.fromkeys(probes) if rows[command]["verdict"] == "pass"]}
+
+
+def _sentence(identity: RepoIdentity, state: JsonObject) -> str:
+    """The lead's next step in one sentence. It never names a call that would change nothing."""
+    action, judged = state.get("nextAction"), state.get("judged") or {}
+    again = "call the workflow tool with args []"
+    if state.get("phase") in ENDED:
+        return "This pass was abandoned: begin --slug NAME starts another."
+    if action == "repo-context-forge":
+        return f"To build the context packet, {again}."
+    if action == "preflight":
+        outage = state.get("advisorPreflight", {})
+        if not folder_text(identity, "contract.md").strip():
+            return f"Write {FOLDER}/contract.md (the required outcomes, what must stay, the constraints and their sources), then {again}."
+        return {"unavailable": f"The preflight advisor was unavailable ({outage.get('reason')}). ",
+                "returned": "The preflight advisor left the folder out of order on the original. "}.get(outage.get("status"), "") + \
+            f"For the preflight advisor to write the probes and approve, {again}."
+    if action == "tdd":
+        if questions := _asks(state, "final"):
+            return (f"{questions[0]['id']} asks: {questions[0]['decision']} Edit the code and {again}, or answer it with args "
+                    '["dispute", "YOUR ANSWER"].')
+        candidate, gate = active_candidate_tree(identity), state.get("gate") or {}
+        if judged.get("tree") == candidate and judged.get("folder") == folder_tree(identity):
+            if not judged.get("green"):
+                return f"Edit the code or the probes in {FOLDER}/, then {again}."
+            if gate.get("valid") is False and _same_code(identity, gate.get("tree"), candidate):
+                return f"Repair what the quality gate reports, then {again}."
+        return f"To judge the probes and run the quality gate on this code, {again}."
+    if action == "code-review":
+        if questions := _asks(state, "code-review"):
+            return f"Answer {questions[0]['id']} in a follow-up task to the reviewer: {questions[0]['decision']}"
+        return f"Delegate code-review to the pass's reviewer now; once it has recorded its verdict, {again}."
+    if action == "final-review":
+        return f"For the final advisor's review, {again}."
+    return "Nothing is left to call: the pass is complete while this code and folder stand."
+
+
+def reply(identity: RepoIdentity, state: JsonObject, **details: object) -> JsonObject:
+    """What a lead acts on after an operation: the next step, the probes that do not pass with the version and last
+    output line of each, the cost line, the open findings."""
+    judged, action = state.get("judged") or {}, state.get("nextAction")
+    result = {"nextAction": action, "next": _sentence(identity, state)}
+    if judged and judged["tree"] == active_candidate_tree(identity) and judged["folder"] == folder_tree(identity):
+        result.update({key: judged[key] for key in ("probes", "cost") if key in judged})
+        result.update({name: judged[key] for name, key in (("folder", "errors"), ("failing", "failing")) if judged.get(key)})
+    if findings := open_findings(state):
+        result["findings"] = [{key: entry[key] for key in ("id", "claim", "probe", "decision") if key in entry} for entry in findings]
+    if action == "complete":  # the reply that reads complete opens the lead's final report
+        approved, folder = state["approval"]["folder"], folder_tree(identity)
+        changed = [os.fsdecode(name) for name in _git(identity, "diff", "--name-only", "-z", approved, folder).split(b"\0") if name] if folder else []
+        opening = [*(f"disputed: {entry['text']} Answer: {entry.get('answer', '')}"[:600] for entry in state.get("disputes", ())),
+                   *(line.strip() for line in folder_text(identity, "contract.md").splitlines() if re.match(r"\s*cost target:", line, re.IGNORECASE)),
+                   *([f"changed in {FOLDER}/ since approval: " + ", ".join(changed)] if changed else [])]
+        if opening:
+            result["finalReportBeginsWith"] = opening
+    return {**result, **details}
+
+
+def public_status(state: JsonObject, identity: RepoIdentity, *, fields: set[str] | None = None) -> JsonObject:
+    """The pass as stored, with its next action as the checkout stands."""
     if fields is None:
         # The recorded task text is multi-KB and already in the caller's context; it, and the identifiers a reader never
-        # sends back, are read on request (--fields intent) and by the advisor checkpoint, never by default.
-        return {key: value for key, value in result.items() if key not in ("intent", "schemaVersion", "slug", "workflowId")}
-    if "scratchPath" in fields:  # where the advisor's findings name its probes
-        result["scratchPath"] = scratch_path(identity, state)
-    return {key: value for key, value in result.items() if key in fields}
-
-
-def current_map(identity: RepoIdentity, state: JsonObject) -> tuple[list[JsonObject] | None, JsonObject | None]:
-    fields = ("preflightLatestEvidence",) if state.get("preflight") == "pending" else ()
-    for field in (*fields, "tddEvidence", "preflightEvidence"):
-        document = evidence_document(identity, state.get(field))
-        if (items := behavior_map.recorded_map(document)) is not None:
-            return items, document if "behaviorMap" in document else None
-    return None, None
-
-
-def _readiness_lines(identity: RepoIdentity, state: JsonObject, items: list[JsonObject] | None = None, *,
-                     documents: tuple[JsonObject | None, JsonObject | None] | None = None,
-                     candidate: str | None = None,
-                     evidence: Callable[[str | None], JsonObject | None] | None = None, keys: bool = False) -> JsonObject:
-    """Derive open obligations for the active candidate; cached per comparison scope."""
-    candidate = candidate or active_candidate_tree(identity)
-    held = scope.setdefault("readiness", {}) if items is None and documents is None and (scope := _EXECUTION.get()) else {}
-    key = (identity.root, candidate, keys, evidence is None and state.get("preflight") == "pending" and state.get("preflightLatestEvidence"),
-           _canonical({field: state.get(field) for field in READINESS_FIELDS}))
-    if key in held:
-        return held[key]
-    if evidence is not None:
-        documents = (evidence(state.get("tddEvidence")), evidence(state.get("preflightEvidence")))
-    if documents is None:
-        items, document = current_map(identity, state) if items is None else (items, evidence_document(identity, state.get("tddEvidence")))
-    else:
-        document = documents[0]
-        items = behavior_map.recorded_map(*documents) if items is None else items
-    observations, current = _derived_readiness(identity, state, items or [], document, candidate)
-    scratch = scratch_path(identity, state)
-    names = {(entry["id"], entry["comparison"]["command"]): behavior_map.case_key(entry["id"], entry["comparison"]) for entry in observations} if keys else {}
-    def display(identifier, command):
-        return names.get((identifier, command)) or display_case_command(identity, command, scratch)
-    work = {}
-    lines = behavior_map.open_obligations(items or [], observations, keys, tuple(state.get("measuredItems", [])), work=work, display=display)
-    due = {issue.index for issues in work.values() for issue in issues if issue.runnable}
-    held[key] = {"open": lines, "work": work, "due": due, "reviewCurrent": current}
-    return held[key]
-
-
-def _derived_readiness(identity: RepoIdentity, state: JsonObject, items: list[JsonObject], document: JsonObject | None,
-                       candidate: str) -> tuple[list[JsonObject], bool]:
-    """The judgment readiness lines are written from: the map's current cases judged for freshness on the candidate,
-    and whether the review is current."""
-    observations = behavior_map.current_cases(items, (document or {}).get("runs", []), behavior_map.retired_keys(state))
-    refresh_proof(identity, observations, candidate=candidate)
-    for entry in observations:
-        run = entry["comparison"]
-        if run["fresh"] and run["candidateTree"] != candidate and behavior_map._case_issue(entry):
-            preserved = run["originalTree"] if entry.get("kind") == "preservation" else None
-            if revised_probe(identity, run, candidate, preserved):
-                run.update(fresh=False, freshnessReason="bound case inputs changed")
-    review = evidence_document(identity, state.get("codeReviewEvidence"))
-    return observations, _review_current(state, review, candidate)
-
-def next_operation(identity: RepoIdentity, state: JsonObject, readiness: JsonObject | None = None, *,
-                   preflight_file: str | None = None, explicit_tdd: bool = False, open_listed: bool = False) -> JsonObject:
-    """Bind the selected operation once: `workflow.py next` and a stale context refresh run its command."""
-    scripts = Path(__file__).resolve().parents[2] / "skills"
-    cli = WORKFLOW
-    bound = ["--repo", identity.root, "--slug", state["slug"],
-             "--workflow-id", state["workflowId"]]
-    action = state.get("nextAction")
-    if state.get("phase") in ENDED or action == "complete":
-        return {"command": None}
-    if action == "repo-context-forge":
-        command = [sys.executable, str(scripts / "repo-context-forge/scripts/bootstrap.py"),
-                   "--repo", identity.root, "--workflow-slug", state["slug"],
-                   "--base", state.get("baseOid") or state["passStartOid"]]
-        command += ["--revalidate"] if state.get("repoContextForgeEvidence") else ["--mode", "intent"]
-    elif action == "verification":
-        command = [*cli, "verify", *bound, "--kind", "quality-gate", *([] if state.get("baseOid") else ["--base-ref", state["passStartOid"]])]
-    elif action in {"preflight", "final-review", "re-consult-final-review"}:
-        preflight = action == "preflight"
-        declaration = evidence_document(identity, state.get("governedDesignEvidence")) or {}
-        consult = [sys.executable, str(scripts / "codex-advisor/scripts/advisor_consult.py"), "--quiet", "--slug", state["slug"],
-                   "--phase", "preflight-advice" if preflight else "final-review", "--cwd", identity.root]
-        if not preflight:
-            reply = {"command": shlex.join(consult if declaration else [*cli, "paths", "--repo", identity.root, "--workflow-id", state["workflowId"]])}
-            if action == "re-consult-final-review" and (pending := open_findings(identity, state)):
-                reply["findings"] = pending
-            return reply
-        advice = state.get("advisorPreflight", {})
-        intake = evidence_document(identity, advice.get("intakeEvidence")) or {}
-        draft = intake.get("preflightDraft")
-        # Publish the advisor-approved preflight draft once recorded.
-        if advice.get("status") == "approved" and intake.get("verdict") == "approved" and draft and not state.get("preflightEvidence"):
-            return {"command": shlex.join([*cli, "record", "preflight", *bound])}
-        if state.get("preflightEvidence"):  # the lead's declines go to the session that bound the items
-            return {"command": shlex.join([*consult, "--reconsult"])}
-        design = repo_state_dir(identity) / "designs" / f"{state['workflowId']}.md"
-        if design.is_file():
-            consult += ["--design-file", str(design)]
-        elif declaration.get("status") == "absent":
-            consult += ["--design-absent", declaration["reason"]]
-        if state.get("heldDraft") is not None:  # the consult resumes the round that held it
-            return {"command": shlex.join(consult)}
-        reply = {"command": shlex.join(consult), "args": ["--preflight-file", preflight_file or "<current-draft.json>"]}
-        if not preflight_file:
-            reply["input"] = FIRST_DRAFT + RECORD_SHAPES["preflight"] + ". " + CASE
-        return reply
-    elif action == "code-review":
-        return {"command": None, "input": "Delegate code-review to the pass's reviewer now: until it is tasked the host runs no other call. Its checkpoint supplies the verdict command."}
-    elif action in {"tdd", "address-review-findings"}:
-        command = [*cli, "tdd", *bound]
-        if explicit_tdd:
-            return {"command": shlex.join(command)}
-        pending = open_findings(identity, state)
-        readiness = readiness if readiness is not None else _readiness_lines(identity, state, keys=True)
-        work, run = readiness["work"], readiness["due"]
-        stale = bool(run) or (not work and state.get("tdd") == "passed" and retained_stale(identity, state))
-        settles = not work and any(row.get("proof") for row in pending)  # bare tdd settles a finding whose named items have no open work
-        operation = {"command": shlex.join(command) if stale or settles or not (work or pending) else None}
-        grouped, advice = {}, {}  # each instruction once, naming every item it holds
-        decisions = rejections(state, "item") if work and not run else {}
-        for name, issues in (() if run else work.items()):
-            for issue in () if open_listed else issues:  # a receipt listing open says each there once
-                names = grouped.setdefault((issue.message, issue.command), [])
-                if issue.action not in {"ceiling", "metric"} and name not in names:
-                    names.append(name)
-            record = decisions.get(name, {})
-            if record.get("status") == "kept" and any(issue.action == "ceiling" for issue in issues):
-                if ref := record.get("advice"):
-                    advice.setdefault(ref, []).append(name)
-        scratch = scratch_path(identity, state) if grouped else None
-        instructions = [(", ".join(names) + ": " if names else "") + message + (": " + display_case_command(identity, command, scratch) if command else "")
-                        for (message, command), names in grouped.items()]
-        for ref, targets in advice.items():
-            document = evidence_document(identity, ref, restore_runs=False) or {}
-            reason = " ".join(f["claim"] for f in document.get("findings", ()) if f.get("claim"))
-            instructions.append(f"Advisor kept {', '.join(targets)}. {reason}".rstrip())
-        if advice:
-            operation["evidence"] = list(advice)
-        if pending:
-            operation["findings"] = pending
-            if not state.get("finalStarted") and _stage_unresolved(state, "code-review", "code-review"):
-                operation["input"] = "Repair every reviewer finding, then tdd; the reviewer gets the combined repair once."
-            elif not (stale or settles):
-                reasons = [*(f"{r['findingId']} failed {f['check']}: observed {f['observed']}, required {f['required']}" + (f" ({f['detail']})" if f.get("detail") else "")
-                             for r in pending for f in r.get("failures", ())),
-                           *(f"{r['findingId']} decision: {r['decision']}; edit the code or run tdd --dispute {r['findingId']} 'REASON'" for r in pending if r.get("decision"))]
-                if reasons:
-                    operation["input"] = "\n".join(dict.fromkeys(reasons))
-        if instructions:
-            if operation.get("input"):
-                instructions.append(operation["input"])
-            operation["input"] = "\n".join(dict.fromkeys(instructions))
-        return operation
-    else:
-        command = [*cli, "status", "--repo", identity.root]
-    return {"command": shlex.join(command)}
-
-
-def review_commands(identity: RepoIdentity, state: JsonObject, candidate: str, *, repo: bool = True) -> dict[str, str]:
-    """The reviewer's commands bound to this source and evidence; without `repo` they run from the checkout and do not name it."""
-    record = [*WORKFLOW, "tdd", *(("--repo", identity.root) if repo else ()), "--as", "review", "--workflow-id", str(instance_id(state))]
-    verdict = shlex.join([*record, "--expected-candidate-tree", candidate, "--tdd-evidence", state.get("tddEvidence") or "null"])
-    # Both verdicts ready to run, each taking the findings as --input VERDICT.json: an unmet requirement is recorded as easily as completion.
-    return {"verdictCommand": verdict + " --verdict complete", "unmetVerdictCommand": verdict + " --verdict incomplete"}
-
-
-def open_findings(identity: RepoIdentity, state: JsonObject) -> list[JsonObject]:
-    """Each unresolved finding as its author recorded it where it bound, stateless and self-contained."""
-    rows, scratch, checks = [], scratch_path(identity, state), {}
-    for entry in state.get("findingStates", []):
-        if not _finding_unresolved(entry):
-            continue
-        finding = bound_finding = None
-        refs = [*reversed(entry.get("observations", ())), {"id": entry["findingId"], "evidenceId": entry["intakeEvidenceId"]}]
-        for ref in refs:
-            document = evidence_document(identity, ref["evidenceId"], restore_runs=False) or {}
-            if match := next((item for item in reversed(document.get("findings", ())) if item["id"] == ref["id"]), None):
-                finding = match if finding is None or (match.get("material") and not finding.get("material")) else finding
-                bound_finding = bound_finding or (match if match.get("execution", {}).get("comparison") else None)
-        if finding is None:
-            continue
-        row = {"findingId": entry["findingId"], "claim": finding["claim"]}
-        if entry.get("proof"):
-            row["proof"] = sorted(entry["proof"])
-        if entry.get("decision") and finding.get("decision"):
-            row["decision"] = finding["decision"]
-        source = bound_finding or finding
-        if run := source.get("execution", {}).get("comparison"):
-            row["probe"] = display_case_command(identity, run["command"], scratch)
-            sides = ("candidate", "with the diff") if "change" in source else ("original", "candidate")
-            row["results"] = [f"{sides[arm['source'] == 'current']} {arm['outcome']} (exit {arm['exitCode']})" + (": " + arm["outputTail"].strip() if arm.get("outputTail") else "")
-                              for arm in behavior_map.comparison_view(run)["arms"]]
-        if (disp := entry.get("dispositionEvidenceId")):
-            if disp not in checks:
-                checks[disp] = {(r["evidenceId"], r["id"]): r["execution"]
-                                for r in (evidence_document(identity, disp, restore_runs=False) or {}).get("results", ())}
-            for ref in refs:
-                if ex := checks[disp].get((ref["evidenceId"], ref["id"])):
-                    if ex.get("counts"):
-                        row["counts"] = ex["counts"]
-                    if ex.get("failures"):
-                        row["failures"] = [*row.get("failures", ()), *ex["failures"]]
-                    elif ex.get("error"):
-                        row["failures"] = [*row.get("failures", ()), {"check": "probe", "observed": ex["error"], "required": "valid passing run"}]
-        rows.append(row)
-    return rows
-
-
-def next_step(identity: RepoIdentity, state: JsonObject, readiness: JsonObject | None = None, *, selected: JsonObject | None = None, **options: object) -> JsonObject:
-    """The next operation as a lead is told it: the blocking tool runs the bound command, so none is printed to paste into a shell."""
-    operation = dict(selected) if selected is not None else next_operation(identity, state, readiness, **options)
-    args = operation.pop("args", [])  # the tool's args as given, <…> placeholders filled as input describes
-    return {**({"tool": STEP_TOOL, "args": args} if operation.pop("command", None) else {}), **operation}
-
-
-def operation_receipt(state: JsonObject, identity: RepoIdentity, *, readiness: JsonObject | None = None, obligations: bool = True,
-                      selected: JsonObject | None = None, **details: object) -> JsonObject:
-    """Return the committed operation's result and its current continuation."""
-    if CHECK_ONLY.get():
-        return details
-    if listed := obligations and (details.get("kind") == "tdd" or state.get("nextAction") in {"tdd", "address-review-findings"}):
-        readiness = readiness if readiness is not None else _readiness_lines(identity, state)
-        details["open"] = readiness["open"]  # whether review is current is the state's
-    if state.get("nextAction") == "complete" and (reported := behavior_map.group_rejections(
-            [{key: value for key, value in row.items() if key != "output"} for row in rejection_rows(state) if row.get("status") != "kept"])):
-        details["finalReportBeginsWith"] = reported  # the reply that reads complete opens the lead's final report
-    return {"nextAction": state.get("nextAction"), "next": next_step(identity, state, readiness, selected=selected, open_listed=listed),
-            "phase": state.get("phase"), **details}  # no identifier: the lead sends none back
+        # sends back, are read on request (--fields intent).
+        return {key: value for key, value in state.items() if key not in ("intent", "schemaVersion", "slug", "workflowId")}
+    if "scratchPath" in fields:  # where a reviewer keeps its repair diff
+        state = {**state, "scratchPath": scratch_path(identity, state)}
+    return {key: value for key, value in state.items() if key in fields}
 
 
 @comparison_scope()
 def summary(identity: RepoIdentity, slug=None, workflow_id=None) -> str:
-    """The pass for a resuming lead; the compaction re-arm drops the review labels
-    which include settled review labels."""
+    """The pass for a resuming lead: what the last reply said."""
     state = read_workflow(identity)
     if state is None:
         return "Workflow state unavailable; do not infer that any workflow step passed."
     _require_instance(state, slug, workflow_id)
-    state = public_status(state, identity, recovery=True, fields=set(state) | {"activeCandidateTree"})
-    advisor, code_review, final_review = (
-        value if isinstance(value := state.get(field), dict) else {}
-        for field in ("advisorPreflight", "codeReview", "finalReview")
-    )
-    records = {"advisor-preflight": f"{advisor.get('status')}/{advisor.get('findings')}",
-               "code-review": f"{code_review.get('status')}/{code_review.get('findings')}",
-               "final-review": f"{final_review.get('status')}/{final_review.get('findings')}"}
-    action = state.get("nextAction")
-    readiness = _readiness_lines(identity, state, keys=True) if action in {"tdd", "address-review-findings"} else None
-    operation = next_step(identity, state, readiness)
-    tool = operation.pop("tool", None)
-    text = (
-        f"Active workflow: slug={state.get('slug')} workflowId={state.get('workflowId')} "
-        f"candidate={state.get('activeCandidateTree')} phase={state.get('phase')} next={action}. "
-        + "\nNext invocation: " + (f"tool {tool}" if tool else "none; see input" if operation.get("input")
-                                   else f"none; workflow {'abandoned' if state.get('phase') == 'abandoned' else 'complete'}") + "\n"
-        + "".join(f"{key}: {json.dumps(value) if isinstance(value, list) else value}\n" for key, value in operation.items())
-        + " ".join(f"{field}={state[field]}" for field in (
-            "preflightLatestEvidence", "tddEvidence", "verificationLatestEvidence", "qualityGateTree") if state.get(field)) + ". "
-        # Evidence-aware, not the raw status: a compacted session reads this line, and a phase
-        # claimed without producer evidence is pending everywhere else in the workflow.
-        # Open work only: a settled step or record is context the lead already holds.
-        + "Open: " + (", ".join(
-            f"{name}={records.get(name) or state.get(STEPS[name][0]) or 'pending'}" for name in (*STEPS, "advisor-preflight")
-            if not (STEPS[name][1](state) if name in STEPS else advisor.get("findings") not in {None, "pending"})
-        ) or "none") + ". "
-        + (f" Advisor outage: {advisor.get('reason')}." if advisor.get("status") == "unavailable" else "")
-        + (
-            f" Paused: {str(paused.get('reason'))[:160]}."
-            if isinstance(paused := state.get("paused"), dict)
-            else ""
-        )
-        + " Missing state is pending, never success."
-    )
+    lines = reply(identity, state)
+    text = (f"Active workflow: slug={state.get('slug')} workflowId={state.get('workflowId')} next={state.get('nextAction') or state.get('phase')}.\n"
+            + "".join(f"{key}: {value if isinstance(value, str) else json.dumps(value)}\n" for key, value in lines.items() if key != "nextAction")
+            + "Missing state is pending, never success.")
     suffix = " …"
     return text if len(text) <= 3000 else text[:3000 - len(suffix)].rsplit(" ", 1)[0] + suffix

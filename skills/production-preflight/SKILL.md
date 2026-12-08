@@ -1,6 +1,6 @@
 ---
 name: production-preflight
-description: Produce the required before-edit proof for production code changes — the authoritative contract and the Behavior Map of attacks that falsify it. Use before writing code on implementation, refactor, bug-fix, or review-comment passes.
+description: Produce the required before-edit proof for production code changes — the authoritative contract and the probes that falsify it. Use before writing code on implementation, refactor, bug-fix, or review-comment passes.
 ---
 
 # Production Preflight
@@ -24,13 +24,14 @@ invariants and proof surface; an unnamed material part blocks recording.
 
 ## What To Produce
 
-Two fields: `authoritativeContract` (concise prose for the reviewers who read it) and `behaviorMap`. `behaviorMap` is authoritative for the obligations TDD must reconcile, not for
-choosing the architecture; a plan may reference it but owns no copy. Record required
+One file: `.workflow-probes/contract.md`, concise prose for the advisor and reviewers who read it.
+The preflight advisor writes the probes that falsify it into the same folder and edits the
+contract in place; a plan may reference the contract but owns no copy. Record required
 outcomes, not provisional implementation choices. Keep design reasoning in the
 existing advisor context. Keep ordinary local work short; transaction-sensitive
 work names the full surrounding surface.
 
-### `authoritativeContract`
+### The contract
 
 State required outcomes, preservation obligations, applicable constraints and their sources.
 Keep unresolved predictions visible. Preserve required outcomes rather than a proposed mechanism's intermediate
@@ -57,30 +58,29 @@ predicate that decides an outcome:
    compatible with the governing evidence, keep the choice unsettled before
    dependent code.
 
-State the reachable values and decision rules concisely in this contract and the
-existing `behaviorMap`. Investigation is complete when each
+State the reachable values and decision rules concisely in the contract.
+Investigation is complete when each
 decision's meaning is established over its reachable values or its uncertainty
 is explicit. Unambiguous predicates need no additional fields or inventory.
 
 ### Unknowns
 
-A settled choice still needing falsification, or unsettled
-readings of one behavior, is a pending `behaviorMap` item, not an unknown.
+A settled choice still needing falsification is a probe to write. Unsettled readings of one
+behavior are a contract line stating each with a concrete discriminating input: settle them
+from authority before dependent code, or leave them visibly unsettled for the advisor, who
+challenges the expectation itself against the request.
 
-### `behaviorMap`
+### Probes
 
-Quote each load-bearing promise in TDD's Behavior Map
-and name its responsible production Interface and real setup. Preservation uses the
-original's result, including other decisions controlled by shared logic the edit
-removes. New terms use the existing owner's result; use request-grounded properties
+Quote each load-bearing promise and name its responsible production Interface and real setup.
+Preservation uses the original's result, including other decisions controlled by shared logic
+the edit removes. New terms use the existing owner's result; use request-grounded properties
 only when no owner exists. A round-trip must also establish the requested effect.
-The advisor's deciding work and runtime assertions supplement functional proof.
 
-Describe concrete inputs and outcomes. Name each item's test, existing or to be written.
-
-Record materially different readings as the owning item's `interpretations` with concrete discriminating `boundaryInputs`; settle them from authority before dependent code, or leave them visibly unsettled, which keeps TDD incomplete. The existing advisor challenges the expectation itself against the request. No authored proof status exists; the runner derives it.
-
-Use `items` for preflight and `record tdd-map`. Edit tests in place and rerun `tdd` (or `tdd --case`); approved requirements stay locked with the advisor, and the runner derives proof and completion. Empty `items` only when no behavior is claimed.
+Describe concrete inputs and outcomes. Name each promise's probe, existing or to be written,
+as TDD's [probe loop](../tdd/SKILL.md#required-probe-loop) builds it. No authored proof status
+exists: the judge derives it. A probe is edited in place; what the contract requires changes
+through `dispute`.
 
 ## Recording
 

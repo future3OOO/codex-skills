@@ -52,10 +52,6 @@ def is_test_like_path(path: str) -> bool:
             or name.endswith(".schema.json"))
 
 
-def is_test_path(path: str) -> bool:
-    return _is_test(normalize_path(path))
-
-
 def _is_test(normalized: str) -> bool:
     entry = Path(normalized)
     name = entry.name.casefold()

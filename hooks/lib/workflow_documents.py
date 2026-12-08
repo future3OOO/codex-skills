@@ -1,26 +1,22 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
 import sys
-import uuid
 from pathlib import Path
-from .behavior_map import CREATION_SHAPE, _strings, map_errors, merge, parse_input, validate_items
 from .state_store import utc_timestamp
 
 JsonObject = dict[str, object]
-_NO_DECISION = frozenset({"none", "n/a", "na", "null", "no"})
 
 
-def load_json(path: str, *, label: str, unique: bool = False, allow_list: bool = False):
+def load_json(path: str, *, label: str, unique: bool = False):
     try:
         raw = sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8")
         value = json.loads(raw, object_pairs_hook=_unique if unique else None)
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
         raise ValueError(f"cannot read {label} JSON: {exc}") from exc
-    if not isinstance(value, (dict, list) if allow_list else dict):
+    if not isinstance(value, dict):
         raise ValueError(f"{label} input must be a JSON object")
     return value
 
@@ -34,161 +30,36 @@ def _unique(pairs: list[tuple[str, object]]) -> JsonObject:
     return result
 
 
-def preflight_document(path: str) -> JsonObject:
-    raw = load_json(path, label="preflight", unique=True)
-    value = parse_input(raw, creation=True)
+FINDINGS_SHAPE = ('{"findings":[{"claim":"what is wrong, and what decides it","probe":"COMMAND"},'
+                  '{"claim":"...","decision":"the question to settle"},{"claim":"why","withdraws":"R1"},{"claim":"a report line"}]}'
+                  ', and with a repair "repair":"/a/path/outside/the/checkout/repair.diff"')
+
+
+def findings_document(source: str) -> JsonObject:
+    """A reviewer's or the final advisor's findings, from a path, `-` or inline JSON: each claim with its probe's
+    command, its decision question, the earlier finding of its own it withdraws, or nothing more (a report line);
+    and the path of one repair diff. Every error is returned at once."""
+    if source.lstrip().startswith("{"):  # inline: the workflow tool gives a command no stdin
+        try:
+            value = json.loads(source, object_pairs_hook=_unique)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"cannot read findings JSON: {exc}") from exc
+    else:
+        value = load_json(source, label="findings", unique=True)
+    findings = value.get("findings", []) if isinstance(value, dict) else None
+    if not isinstance(findings, list) or set(value) - {"findings", "repair"}:
+        raise ValueError(f"findings take the shape {FINDINGS_SHAPE}")
     errors = []
-    if not _text(value.get("authoritativeContract")):
-        errors.append("preflight authoritativeContract must be non-empty text")
-    errors.extend(map_errors(value.get("items"), allow_runtime=False))
-    if errors:
-        raise ValueError("; ".join(errors))
-    return {"authoritativeContract": str(value["authoritativeContract"]).strip(),
-            "behaviorMap": validate_items(value["items"], allow_runtime=False)}
-
-
-def finalised_draft(draft: JsonObject, changes: object, *, collect: bool = False):
-    """Apply `changes` to `draft`. With `collect=True`, return `(errors, merged_draft_or_none, candidate_items)` without raising;
-    a merged draft is always returned when `changes` is a valid draft object so valid edits can be held across retries."""
-    if not isinstance(changes, dict) or set(changes) - {"authoritativeContract", "items", "behaviorMap", "removed"}:
-        err = f"an answer's draft takes authoritativeContract, items and removed (canonical {CREATION_SHAPE})"
-        return ([err], None, []) if collect else (_ for _ in ()).throw(ValueError(err))
-    map_fields = {k: v for k, v in changes.items() if k != "authoritativeContract"}
-    try:
-        normalized = parse_input(map_fields, creation=False) if map_fields else {}
-    except ValueError as exc:
-        return ([str(exc)], None, []) if collect else (_ for _ in ()).throw(exc)
-    contract = changes.get("authoritativeContract", draft["authoritativeContract"])
-    merge_errors, candidate_items = merge(draft["behaviorMap"], normalized, collect=True)
-    map_validation = list(dict.fromkeys([*merge_errors, *map_errors(candidate_items, allow_runtime=False)]))
-    errors = ([] if _text(contract) else ["preflight authoritativeContract must be non-empty text"]) + map_validation
-    if not errors:
-        candidate_items = validate_items(candidate_items, allow_runtime=False)
-    merged = {"authoritativeContract": contract.strip() if _text(contract) else draft["authoritativeContract"],
-              "behaviorMap": candidate_items}
-    if collect:
-        return errors, merged, candidate_items
-    if errors:
-        raise ValueError("; ".join(errors))
-    return merged
-
-
-def advisor_envelope(
-    path: str, *, slug: str, workflow_id: str, stage: str, producer: str,
-) -> tuple[JsonObject, str]:
-    try:
-        raw = sys.stdin.buffer.read() if path == "-" else Path(path).read_bytes()
-        # the envelope is the answer's first JSON value, after a code fence's opening line: what follows it is not read
-        value = json.JSONDecoder(object_pairs_hook=_unique).raw_decode(re.sub(r"\A```[^\n]*\n\s*", "", raw.decode("utf-8").strip()))[0]
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        raise ValueError(f"cannot read advisor envelope JSON: {exc}") from exc
-    # a reviewer's verdict file carries no verdict, its command does; the recorder binds workflow, tree and evidence, an echoed id is ignored
-    stage_spec = {
-        "preflight": ({"schemaVersion", "findings", "verdict"}, {"draft"}, {"approved"}),
-        "final": ({"schemaVersion", "findings", "verdict"}, {"workflowId", "candidateTree", "tddEvidence"}, FINAL_ENVELOPE_VERDICTS),
-        "review": ({"schemaVersion", "findings"}, {"causes", "repair"}, {None}),
-    }
-    fields, extra, allowed = stage_spec[stage]
-    if not isinstance(value, dict) or not fields <= set(value) <= fields | extra:
-        raise ValueError("advisor envelope fields do not match its stage: " + ", ".join(sorted(fields)))
-    findings, verdict = value.get("findings"), value.get("verdict")
-    if type(value.get("schemaVersion")) is not int or value.get("schemaVersion") != 1 or not isinstance(findings, list):
-        raise ValueError("advisor envelope requires schemaVersion 1 and a findings array")
-    if verdict not in allowed:
-        raise ValueError(f"advisor envelope verdict {verdict!r} is incompatible with stage {stage}")
-    typed = []
-    identifiers = set()
     for position, item in enumerate(findings, 1):
-        if not isinstance(item, dict) or not {"id", "claim"} <= set(item):
-            raise ValueError(f"advisor finding {position} requires id and claim")
-        identifier, kind = item["id"], item.get("kind")
-        if not _text(identifier) or identifier in identifiers:
-            raise ValueError("advisor finding ids must be non-empty and unique")
-        if not _text(item["claim"]) or not isinstance(item.get("material", False), bool):
-            raise ValueError(f"advisor finding {identifier} requires claim and material boolean")
-        if kind not in ("behavioral", "nonbehavioral"):
-            kind = "behavioral"
-        identifiers.add(identifier)
-        if (stage != "preflight" and any(key in item and not _text(item[key]) for key in ("decides", "quote"))
-                or stage != "preflight" and item.get("decision") is not None and not isinstance(item["decision"], str)
-                or "items" in item and (stage == "preflight" or (_strings(item["items"]) or ()) != item["items"])):
-            raise ValueError(f"advisor finding {identifier}: decides, quote and decision are text when given; items is a non-empty string list")
-        decision = item["decision"].strip() if stage != "preflight" and _text(item.get("decision")) else None
-        if decision and decision.rstrip(".").lower() in _NO_DECISION:
-            decision = None
-        prior, withdrawn = item.get("priorFinding"), stage == "review" and item.get("rejected") is True  # its author's withdrawal
-        valid_prior = (
-            isinstance(prior, dict) and set(prior) == {"evidenceId", "id"} and all(map(_text, prior.values()))
-            or isinstance(prior, str) and bool(_text(prior))
-        )
-        if (prior is not None or withdrawn) and not valid_prior:
-            raise ValueError("priorFinding requires {evidenceId, id} or an open finding id")
-        prior = prior.strip() if isinstance(prior, str) else prior
-        # a verdict's finding binds through its cause, or stays open with the user's decision; a preflight finding says itself
-        finding = {"id": identifier, "claim": item["claim"], "kind": kind,
-                   "material": item.get("material") is True if stage == "preflight" else bool(decision)}
-        if prior is not None:
-            finding["priorFinding"] = prior
-        if withdrawn:
-            finding["rejected"] = True
-        if stage != "preflight":
-            for key in ("decides", "quote", "items"):
-                if key in item:
-                    finding[key] = item[key]
-            if decision:
-                finding["decision"] = decision
-        typed.append(finding)
-    causes, repair = value.get("causes", []), value.get("repair") or None  # a blank repair names none
-    if not isinstance(causes, list) or not all(isinstance(cause, dict) and _text(cause.get("id")) and _text(cause.get("test"))
-                                               and isinstance(cause.get("findings"), list) and all(_text(name) for name in cause["findings"])
-                                               and isinstance(cause.get("retires", []), list) and all(_text(value) or isinstance(value, list) and all(map(_text, value))
-                                                                                                      for value in cause.get("retires", [])) for cause in causes) \
-            or len(identifiers | {cause["id"] for cause in causes}) != len(identifiers) + len(causes):
-        raise ValueError("each cause needs its own id, its findings' ids, its test command and retires as a list")
-    if repair is not None and not _text(repair):
-        raise ValueError("repair is the path of the one diff that repairs every cause")
-    return {
-        "schemaVersion": 1,
-        "slug": slug,
-        "workflowId": workflow_id,
-        "producer": producer,
-        "stage": stage,
-        "verdict": verdict,
-        "findings": typed,
-        **({"causes": causes} if causes else {}), **({"repair": repair} if repair is not None else {}),
-        **({"draft": value["draft"]} if "draft" in value else {}),  # the approving consult's changes to the lead's draft
-        "sha256": hashlib.sha256(raw).hexdigest(),
-        "recordedAt": utc_timestamp(),
-        "observationId": uuid.uuid4().hex,
-    }, str(verdict)
-
-
-FINAL_ENVELOPE_VERDICTS = {"commit-ready", "fix-before-commit", "context-mismatch"}
-
-
-ITEM_SHAPE = ('{"id":"BM_X","measured":true,"remaining":0,"kind":"conformance|contract|preservation","basis":"request words or preservation, deciding each input",'
-              '"behavior":"the property","seam":"...","expected":"...",'
-              '"boundaryInputs":["the bounds, and what a cut leaves out"],"cases":["COMMAND"],"dependsOn":["BM_PREREQ"],'
-              '"interpretations":["reading a","reading b"],"interpretation":"...","authority":"..."}')
-CASE = "A case is one command the workflow runs on both trees, printing WORKFLOW_RESULT=<JSON> and, for a cost, WORKFLOW_METRICS=<JSON counts by item id>."
-ADVISOR_SHAPES = {
-    "preflight": '{"schemaVersion":1,"findings":[{"id":"SPEC-1","claim":"..."}],"verdict":"approved","draft":{"authoritativeContract":"text","items":[' + ITEM_SHAPE + '],"removed":["BM_Y"]}}',
-    "final": ('{"schemaVersion":1,"verdict":"commit-ready|fix-before-commit|context-mismatch","findings":[{"id":"F1","claim":"...",'
-              '"items":["BM_X"],'
-              '"decision":"omit unless an unanswered semantic question requires reconsultation: evidence and exact question"}]}'),
-    # the reviewer's verdict file: its command carries the verdict
-    "review": ('{"schemaVersion":1,"findings":[{"id":"F1","claim":"...",'
-               '"decides":"what decides its input","quote":"request words it relies on","decision":"evidence and the exact user decision needed",'
-               '"items":["BM_X"]}],'
-               '"causes":[{"id":"C1","findings":["F1"],"cause":"where it starts, what else it breaks",'
-               '"test":"COMMAND","lines":{"added":0,"removed":0},"functions":{"name":"why the owner could not hold it"},"retires":[["ITEM","COMMAND"]]}],'
-               '"repair":"/scratch/repair.diff"}'),
-}
-RECORD_SHAPES = {
-    "preflight": f'{{"authoritativeContract":"text","items":[{ITEM_SHAPE}]}}',
-    "advisor-result": "; ".join(f"{stage}: {ADVISOR_SHAPES[stage]}" for stage in ("preflight", "final")),
-    "tdd-map": f'{{"items":[{ITEM_SHAPE}],"removed":["BM_X"]}}; use tdd --case for case-only changes; approved requirements stay locked',
-}
+        extra = set(item) & {"probe", "decision", "withdraws"} if isinstance(item, dict) else set()
+        if (not isinstance(item, dict) or not _text(item.get("claim")) or set(item) - {"claim", "probe", "decision", "withdraws"}
+                or len(extra) > 1 or not all(_text(item[key]) for key in extra)):
+            errors.append(f"finding {position} takes a claim and at most one of probe, decision and withdraws, each as text")
+    if "repair" in value and not _text(value["repair"]):
+        errors.append("repair is the path of the one diff that repairs every finding")
+    if errors:
+        raise ValueError("; ".join(errors))
+    return {"findings": [{key: item[key].strip() for key in item} for item in findings], **({"repair": value["repair"].strip()} if "repair" in value else {})}
 
 
 def validate_design_declaration(value: object) -> JsonObject:
@@ -207,10 +78,6 @@ def validate_design_declaration(value: object) -> JsonObject:
             raise ValueError("absent governed design declaration requires only a non-empty reason")
         return {"schemaVersion": 1, "status": "absent", "reason": str(value["reason"])}
     raise ValueError("governed design declaration status must be present or absent")
-
-
-def design_declaration(path: str) -> JsonObject:
-    return validate_design_declaration(load_json(path, label="governed design declaration"))
 
 
 def validate_gate_result(value: object) -> JsonObject:

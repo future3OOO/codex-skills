@@ -6,9 +6,9 @@ The [workflow skill](SKILL.md) owns the lead's method and review obligations.
 
 ## State Interface
 
-Use the runtime's emitted [continuation](SKILL.md#continuation). Status reports current state;
-checkpoint supplies the role's source-bound package and commands; evidence exposes
-retained execution details. Follow the returned continuation.
+Follow each reply's `next` ([the lead's four calls](SKILL.md#the-leads-four-calls)). `status` reports
+current state; `review` supplies a reviewer's package; `evidence` exposes a judgment's
+runs on both versions.
 
 State records continuity and proof. It never authorizes Git or proves semantic
 completeness. The request and original operations govern preserved behavior.
@@ -16,9 +16,9 @@ completeness. The request and original operations govern preserved behavior.
 ## Hook roles
 
 The only hook is the read-only `SessionStart(compact)` re-arm, which prints the
-pass's summary. Nothing observes edits: every read of the pass judges its evidence
-against the live candidate tree, so an edit that changes a reviewable path reopens
-the steps whose tree it changed.
+pass's summary. Nothing observes edits: every read of the pass judges what it holds
+against the live code and `.workflow-probes/` folder, so an edit of either reopens
+what was judged on another.
 
 ## Delivery is separate
 

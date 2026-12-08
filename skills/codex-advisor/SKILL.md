@@ -9,28 +9,27 @@ description: Consult the Codex advisor at the workflow preflight and final-revie
 
 ### `preflight-advice`
 
-Investigate the request and original source before production preflight is recorded.
-Supply `--preflight-file <draft.json>`; the wrapper snapshots it before consultation.
-The advisor designs against [Production Preflight's frozen evaluation and architecture rules](../production-preflight/SKILL.md#behaviormap),
+Investigate the request and original source before the lead edits. The pass's next step
+submits `.workflow-probes/contract.md`. The advisor designs against
+[Production Preflight's contract and architecture rules](../production-preflight/SKILL.md#the-contract),
 checking preservation against executed original results and challenging change expectations and costs.
 
-The advisor derives required work and outcomes using the proposed owners and reuse
-paths as inputs, profiles on a frozen read-only workload, applies all edits directly in
-`draft`, and returns `approved` in one consultation so the wrapper publishes the approved map
-and starts ready baselines in that same lead call. Derivable fields (`basis`, `seam`,
-`expected`) are filled in; a case that cannot start, measure or prove its item, or an unmeasured
-count, holds the merged draft for one in-turn correction, and any other error ends the consult.
-`--reconsult` resumes the preflight session only for post-preflight item declines (changing or
-removing an agreed requirement); unchanged requirements settle mechanically in TDD. A resumed
-consult carries only sections changed since its session last received them, ignoring tree, run
+The advisor has full access and writes the probes. It derives required work and outcomes
+using the proposed owners and reuse paths as inputs, writes each probe and its manifest line
+into the folder, among them the one probe that times the whole operation, edits the contract
+in place, and replies `approved` with its findings. The workflow judges the folder on the
+original: one that is out of order goes back once in the same call, and the next call resumes
+the same session with what was wrong. `dispute` resumes that session with the lead's text and
+the folder's diff since approval; approval moves to the folder the advisor leaves. A resumed
+consult carries only sections changed since its session last received them, ignoring tree
 and evidence ids.
 
-Preflight records the governing-design declaration: `--design-file` with the
-durable design artifact of a planned stack, or `--design-absent` with a reason; a
-single-PR pass passes neither and records absence.
+Preflight records the governing-design declaration: the durable design artifact of a
+planned stack, read from the `designPath` that `paths --workflow-id` names; a single-PR
+pass has none and records absence.
 Final review reuses that declaration in its own advisor session, which later final
-consults resume; do not repeat it or supply `--reconsult`. Declare absence rather than
-manufacture a trivial design document. The declaration travels verbatim; reasons over 2000 bytes are refused.
+consults resume. Declare absence rather than
+manufacture a trivial design document. The declaration travels verbatim.
 An architecture choice is settled by evidence, not by the consult.
 
 A design artifact carries: the chosen architecture and rationale; every
@@ -47,22 +46,24 @@ framed evidence, and the advisor never owns dispositions.
 `AGENTS.md` governs architecture-family decisions (imaginary-risk ban and
 premise/occurrence checks). Any selection or rejection resting on an unmeasured
 falsifiable prediction stays explicitly unresolved until the smallest real-Seam
-measurement settles it; the advisor finalizes the draft in the single preflight consult.
+measurement settles it; the advisor settles the contract in the single preflight consult.
 
 ### `final-review`
 
-Request approval after implementation, verification and native delegate code review. This
+Request approval after implementation, the quality gate and native delegate code review. This
 independent checkpoint verifies the candidate by running code rather than trusting the lead
-or delegate verdict. The wrapper sends the recorded original request once, the checkpoint's
-retained advisor projection, the current governing-design declaration (a deepened design
-records as new evidence), the finding ledger, and one direct `passStartOid^{tree} ->
-activeCandidateTree` diff, each deleted file as its header and line count.
+or delegate verdict. The wrapper sends the recorded original request once, the context
+projection, the current governing-design declaration (a deepened design records as new
+evidence), the contract, each probe's result on both versions, the finding ledger, and one
+diff of code and folder, each deleted file as its header and line count.
 The consult runs in the lead checkout with full execution access and its installed estate.
-The wrapper supplies and cleans an original snapshot at passStartOid and scratch for probes.
-This is trusted access;
-preflight skips the candidate-staleness check, which neither restores nor confines writes.
+The wrapper supplies and cleans an original snapshot at passStartOid and a scratch directory
+for the repair diff. This is trusted access.
 
-The final advisor records each cause through the workflow while it consults: the workflow runs the cause's test on the reviewed tree and with its repair, and the recorded cases, and returns the results. The wrapper records the answer, a verdict with report lines. `context-mismatch` is reserved for candidate/projection identity mismatch and advances nothing.
+The final advisor writes its probes into the folder and records its findings, its verdict and
+one repair in one call: the workflow judges the folder, applies an accepted repair to the
+lead's checkout and returns the result. An advisor that ends without recording is resumed
+once. `context-mismatch` is reserved for candidate/projection identity mismatch and advances nothing.
 
 ## Failure and disposition
 
@@ -71,4 +72,4 @@ If transport is genuinely unavailable, record the preflight result as
 review. No nonce, skip file, stamp, attestation, or audited exception authorizes
 completion.
 
-Rechecks settle behavior and measured cost failures; shared failures stay pending.
+A finding closes when its probe passes; the cost is met on the whole operation's time.

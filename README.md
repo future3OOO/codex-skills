@@ -111,8 +111,8 @@ Back up and remove only explicitly owned obsolete files. Record the source SHA,
 selected paths and backup location; run the relevant existing probe against the
 installed entrypoint. Leave other estate paths unchanged.
 
-Update `hooks/` and `skills/` together when a change migrates the workflow ledger:
-the first new-estate read migrates it, where the old CLI refuses by name.
+Update `hooks/` and `skills/` together. A change of the ledger format refuses a
+ledger an earlier estate wrote: no pass crosses such an install.
 `install.sh` retires the per-tool hooks earlier estates registered.
 
 ### Advisor estate

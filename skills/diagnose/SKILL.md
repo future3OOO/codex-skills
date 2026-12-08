@@ -49,7 +49,7 @@ Observe the earliest established defect-generating event before recovery through
 its responsible real Interface and effects. Temporary internal traces support
 diagnosis; they do not replace production proof. Keep the outcome check too.
 Show the detector fires on the original, then freeze its elimination criterion
-and relevant scenarios in the existing Behavior Map. A catch, retry, default or
+and relevant scenarios in the pass's existing probes. A catch, retry, default or
 guard leaving that event intact must not satisfy the criterion.
 
 Validate equivalent event coverage on the candidate, including relocated work.

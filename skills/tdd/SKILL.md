@@ -5,27 +5,19 @@ description: TDD for production behavior changes through recorded original/candi
 
 # TDD through recorded source comparisons
 
-The original source is the baseline. The request decides which differences are correct. One direct batch proves both: the workflow runner executes it on the original and the edited source. Probe quality is in [tests.md](tests.md).
+The original source is the baseline. The request decides which differences are correct. A probe proves both at once: the workflow runs it on the original and on the edited source. Probe quality is in [tests.md](tests.md).
 
-Start with the smallest decisive slice (`tdd --only ITEM [ITEM ...]`) while the first edit is easy to change, reusing its baseline across edits. Bare `tdd` verifies the full affected set before review. Keep manual diagnostic output in a file (at most one short line).
+A probe is a file in `.workflow-probes/` at its repo-relative path, run from the checkout root as written, with one `manifest` line: `change: COMMAND` fails on the original and passes on the candidate; `kept: COMMAND` passes on both. It prints `WORKFLOW_RESULT=<JSON>` for what both versions must keep, before it asserts what changes. Keep manual diagnostic output in a file (at most one short line).
 
 ## Required probe loop
 
-Work in vertical slices; bare `tdd` verifies the full affected set before review.
-
-1. **Establish the original's responsibilities.** Start from the preflight's Behavior Map and the deciding original source. Trace every consumer of a producer or guard the edit will remove or rewrite. Find the affected decisions' decisive contexts and value boundaries with [MC/DC](tests.md#mcdc). A plan's sole-use claim is not evidence. A decision the request keeps has its inputs in a preservation test.
-2. **Record the baseline before editing.** Run the smallest slice (`tdd --only ...` or `tdd`) through the public Interface with real inputs and collaborators; reuse its baseline and original failure as sensitivity proof. Use [mocking.md](mocking.md) for runtime/failure-path selection.
-3. **Edit and re-run the slice.** Implement the cleanest design, removing unneeded code. Re-run `tdd --only ...` after each edit; unchanged baselines are cached and passes settle automatically (use `tdd --dispute` only for genuine requirement changes).
-4. **Verify the full set.** Run bare `tdd` before review so all affected items and dependencies run on the candidate. The call closing the last item also verifies; when its receipt says `code-review`, delegate immediately.
-5. **Judge and continue.** No surviving candidate reads does not mean an original producer had no other job. A passing case proves its observed behavior, not a whole hunk. The lead and existing reviewer judge coverage and authority. Never weaken an approved expectation. After final review starts, continue with that final advisor.
-
+1. **Establish the original's responsibilities.** Start from the approved probes and the deciding original source. Trace every consumer of a producer or guard the edit will remove or rewrite. Find the affected decisions' decisive contexts and value boundaries with [MC/DC](tests.md#mcdc). A plan's sole-use claim is not evidence. A decision the request keeps has its inputs in a `kept` probe.
+2. **Probe before editing.** Add what the approved folder lacks through the public Interface with real inputs and collaborators; a `change` probe's failure on the original is its sensitivity proof. Use [mocking.md](mocking.md) for runtime/failure-path selection.
+3. **Edit and call the next step.** Implement the cleanest design, removing unneeded code. The workflow tool with args `[]` judges every probe on both versions; the original's runs stand while the folder is unchanged. A probe that is wrong is edited in place; what the contract requires changes only by `dispute`.
+4. **Judge and continue.** No surviving candidate reads does not mean an original producer had no other job. A passing probe proves its observed behavior, not a whole hunk. The lead and existing reviewer judge coverage and authority. Never weaken an approved expectation: both reviews read every folder edit.
 
 Bound claims to executed inputs. Equal failures establish no success. The existing reviewer must judge failure cause and coverage; exit codes do not prove that the Interface ran. Timeouts are not completed operations.
 
 ## Review findings
 
-Follow the runner's finding receipt. Verify its premise against required behavior;
-repair it or demonstrate why its proposed alternative is invalid. Reuse valid
-executions.
-
-After coherent repair and cleanup, follow the [verification step](../repo-production-workflow/SKILL.md#9-verification).
+A finding is a probe in the folder, open while it fails. Verify its premise against required behavior; repair the code, or show why the probe is wrong by editing it, which the final advisor then reads.

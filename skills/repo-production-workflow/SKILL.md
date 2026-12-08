@@ -13,30 +13,52 @@ maps the remaining owners.
 Workflow governance and project verification have different responsibilities.
 Repo Production Workflow establishes context, coordinates work, runs source
 comparisons and delivers evidence. It does not prescribe bootstrap as the project's
-test Interface. Apply the same rule when editing the workflow itself: reuse valid
-source-bound evidence instead of repeating project verification at each stage.
+test Interface. Apply the same rule when editing the workflow itself.
 
-## One stable workflow
+## The lead's four calls
 
-Follow AGENTS.md's Production Repo Workflow section for isolation.
-After the required relocation confirms the task checkout, begin a new task with the
-workflow tool, `args` `["begin", "--slug", "<task>"]`; the same call runs the context
-bootstrap. Reuse its slug and pass for related corrections, including after review.
+Follow AGENTS.md's Production Repo Workflow section for isolation. Every call goes
+through the workflow tool, runs to its end and returns the result: there is nothing
+to wait on or poll.
 
-In a fresh session `begin` records the opening message verbatim; add `--intent-file`
-with the verbatim body of a document it names. Deep in a session, or outside Codex,
-pass the task's exact requirements, in the user's words, with `--intent-file`.
+- `["begin", "--slug", "<task>"]` starts a pass and runs the context bootstrap. In a
+  fresh session it records the opening message verbatim; add `--intent-file` with the
+  verbatim body of a document it names. Deep in a session, or outside Codex, pass the
+  task's exact requirements, in the user's words, with `--intent-file`.
+- `[]` runs the next step. After `--`, pass only user instructions given after
+  `begin`, each line verbatim after `> `.
+- `["dispute", "<text>"]` asks the last judge: the preflight advisor until final
+  review starts, the final advisor after. It is never required.
+- `["abandon"]` asks the user, through the host, to confirm; the pass ends only when
+  they accept.
 
-The repository-scoped SQLite event ledger remembers accepted transitions, evidence, phase, and next action across restarts; its active projection rebuilds from that history. Workflow state is continuity only — never an attestation, approval, or Git boundary.
+Each reply holds what to act on: `next` (the next step, in one sentence), the probes
+that do not pass with their version and last output line, the `cost` line, and open
+`findings`. Reuse the slug and pass for related corrections, including after review
+and after delivery. The repository-scoped SQLite event ledger keeps the pass across
+restarts. Workflow state is continuity only — never an attestation, approval, or Git
+boundary.
 
-## Continuation
+## Proof is one folder
 
-Each operation's result names the next step. Where `next.tool` is set, call that
-tool with `next.args` as its `args`, filling the `<…>`
-placeholders `next.input` describes: it runs the step to its end and returns the
-result, so there is nothing to wait on or poll. Without a tool, `next.input` names
-the judgment or delegation still needed; the ledger retains all evidence IDs.
-Resume the same pass. When the user drops it, `args` `["abandon"]` asks them, through the host, to confirm; it ends the pass only when they accept, and leaves it open on a decline or when the host cannot ask.
+`.workflow-probes/` in the checkout is the pass's whole proof. It ignores itself and
+never enters Git. Every role writes there, and nothing in it is locked: a wrong probe
+is edited in place, and each review's diff covers the folder like code.
+
+- `contract.md`: the required outcomes, what must stay, the constraints and sources.
+- Probe files, each at its repo-relative path. The workflow puts them into the
+  original and the candidate, at those paths and in the folder itself, and runs
+  each command from the checkout root: as you run it by hand, or under the
+  project's own test runner. A probe's path is its own: no existing file's.
+- `manifest`: one line per probe. `change: COMMAND` fails on the original and passes
+  on the candidate; it names a probe file or its directory. `kept: COMMAND` passes on
+  both and may run tracked tests.
+
+A probe prints `WORKFLOW_RESULT=<JSON>` for what both versions keep, before asserting
+what changes: the two values must be equal. One probe prints
+`WORKFLOW_COST=<seconds>` for the whole operation; `code-quality` owns that rule. A
+run that times out (30 s; 300 s for one that writes a real model session log) or is
+killed for memory decides nothing.
 
 ## Mandatory order
 
@@ -58,92 +80,61 @@ preserved surfaces, and establish review-budget fit.
 The bootstrap already ran and recorded the packet's graph checks. Before editing, run
 AGENTS.md's GitNexus checks on what the packet's rows leave unanswered.
 
-### 4. Draft and advisor review
+### 4. Contract and preflight
 
-Draft the two fields with `production-preflight`; the draft owns the contract and planned attacks.
+Write `.workflow-probes/contract.md` with `production-preflight`, then call `[]`.
+The preflight advisor investigates the same operation with full access, writes the
+probes and their manifest lines, edits the contract in place (settled readings, the
+cost target) and approves; the workflow judges the folder on the original.
+The lead builds to the approved folder: its first implementation meets the cost
+target on the whole operation.
 
-Submit the exact draft as the next step's `--preflight-file`; after `--`, pass only user
-instructions given after `begin`, each line verbatim after `> `.
-The advisor investigates the same operation, finds further savings, and finalises and approves the draft in that one call.
-The lead builds the approved draft: its first implementation meets every approved remaining count on the whole operation.
+### 5. Implement and compare
 
-### 5. One recorded preflight
+Invoke `production-code` for its standards. Reuse the existing Module and remove the
+machinery the change replaces. Follow TDD's
+[required probe loop](../tdd/SKILL.md#required-probe-loop): edit, then `[]`, which
+judges every probe on both versions and, once all pass and the cost is met, runs the
+typed quality gate. Run the project's own lint, type checks and build as well.
 
-Related corrections stay in this pass; reuse untouched proof.
+### 6. Delegate code review
 
-### 6. Exercise the first decisive slice
+When the reply says `code-review`, delegate immediately and make no other call
+first. Lead self-cleanup and later GitHub review do not replace this step. Use a
+fresh native Codex background delegate (`spawn_agent`, `agent_type=reviewer`,
+`fork_turns="none"`, normal native model selection) in the lead's native task
+checkout. Instruct it to apply `code-review`, which loads the request, contract,
+probe results and diff itself. Wait for it in one `wait_agent` call with
+`timeout_ms` 1800000, without editing the candidate; on timeout, wait again rather
+than re-tasking. Then call `[]`.
 
-Run `tdd --only ITEM [ITEM ...]` (or `tdd`) on the smallest decisive public behavior before editing (AGENTS.md Real-Seam proof / Attack probes first), reusing its recorded baseline across edits.
+The reviewer records its findings and verdict in one call: each finding is a probe
+it wrote into the folder or a decision question, and its tested repair is applied to
+the checkout. It is consulted once. A finding closes when its probe passes, and the
+final advisor's diff covers every later edit; only its own open question returns to
+it, answered in a follow-up task.
 
-### 7. Production code
+### 7. Final Codex Advisor review
 
-Invoke `production-code` for its standards and baseline gate. Reuse the existing Module and remove the machinery the change replaces.
+`[]` runs the final Codex Advisor in the lead checkout, in one session for the pass.
+It probes, records its findings and verdict in one call, and its tested repair is
+applied to the checkout; the lead's next `[]` reruns the probes and the gate. Its
+open question is answered by an edit or a `dispute`.
 
-### 8. Implement and compare
+### 8. Completion
 
-Continue TDD's [required probe loop](../tdd/SKILL.md#required-probe-loop): edit code or its test, re-run the active slice against the cached baseline, and run bare `tdd` for full affected verification before review. TDD owns per-requirement verdicts (including dependencies) and settles passes automatically; local probes never authorize dropping a required field or job.
+Completion is a state, with no call left: every probe passes, the cost is met, the
+gate passes, no finding is open, and the code and folder are exactly those the final
+advisor judged clean, those its applied repair left, or those on which the lead's
+fix closed its last finding. The reply that reaches it says so; open the final report
+with its `finalReportBeginsWith`. Any other edit of code or folder continues the same
+pass and returns to the same final advisor.
 
-The lead resolves named-case obligations against the original and request, then verifies and obtains the existing independent review. After final review starts, targeted repair returns to that final advisor.
+### 9. Delivery
 
-### 9. Verification
-
-Assess the intended outcome against step 2's verification. Reuse current real
-comparisons; run missing or invalidated operations and required lint, type checks
-and build. The typed quality gate and retained findings must pass on the current
-candidate. Follow the receipt for stale comparisons, failed checks and continuation.
-
-### 10. Delegate code review
-
-When verification passes and its receipt says `code-review`, delegate immediately and
-make no other call first. Afterwards reopen work only for a specific uncovered
-outcome or an invalidated result, reusing current test and performance evidence.
-
-Before final advisor review, obtain independent `code-review` of the original
-objective and current candidate. Lead self-cleanup and later GitHub review do not replace this
-step. For initial non-trivial review use a fresh native Codex background
-delegate (`spawn_agent`, `agent_type=reviewer`, `fork_turns="none"`, normal native
-model selection) in the lead's native task checkout. Supply the target and correction delta; instruct it to apply `code-review`,
-which loads the request, contract, comparison outcomes and diff itself.
-Wait for it in one `wait_agent` call with `timeout_ms` 1800000, without editing the candidate; on timeout, wait again rather than re-tasking. The reviewer records executable findings and
-its source-bound verdict through the existing workflow command, then returns its
-Standards/Spec report and receipt references. Follow the runtime continuation.
-For genuinely trivial work, use the runtime's existing not-required operation.
-
-Retain the reviewer agent and finding identities. Do not reload unchanged skills or repeat
-valid execution solely for handoff. The lead owns repairs, TDD and verification;
-the reviewer owns its evidence and verdict. Start a fresh reviewer only when its
-context is unavailable or scope/architecture makes it unusable, naming the reason.
-
-Required behavior stays fixed. The runtime owns acceptance and rechecks retained findings after
-repair, including reopening when waste returns. For a missing request promise,
-reconcile the requirement and extend affected coverage before implementing it.
-After an incomplete verdict, finish the code fixes and proof corrections together.
-Use TDD during repair. Bound finding tests and owed item proof stay with the lead and close mechanically on pass; reconsult only for a semantic dispute or open decision finding. Every map item closes before review.
-
-### 11. Final Codex Advisor review
-
-Before the consult, reconcile known material obligations using step 2's verification
-and the delegate's findings. Reference the applicable observations and unresolved
-acceptance gaps; load only missing evidence, not the verification history.
-
-The final Codex Advisor investigates in the lead checkout using the recorded project executable and original source; its
-causes are recorded through the workflow while it consults, which runs each cause's test and repair, returns the results and records a cause only when it holds; recording its verdict applies the tested repair while the checkout still is the reviewed tree. After the first final consult, a correction
-needs the affected `tdd` rerun, verification for the new tree, and the final advisor's re-check. Reuse independent review and applicable evidence. Each retained finding runs once per tree, before the review that reads it. Once every
-final finding is settled (`nextAction` `complete`), a requested
-reassessment of the unchanged candidate runs the same `final-review` phase and records
-as a fresh final result.
-
-### 12. Delivery and reviewer completion
-
-After the final advisor finds the candidate ready, commit, push, and open/update
-the PR when intended for integration, following [PR delivery](PR-DELIVERY.md) on the current head. Merge only with explicit
+Then commit, push, and open/update the PR when intended for integration, following
+[PR delivery](PR-DELIVERY.md) on the current head. Merge only with explicit
 maintainer authorization; passing checks and reviews do not authorize merge.
-Keep the pass active through reviewer closure; corrections repeat only the
-affected steps.
-
-### 13. Completion
-
-The pass is complete, with no call left, while every current probe has fresh passing comparison evidence, required phases carry producer evidence references, the final advisor's clean verdict covers the working tree, no finding is open and each retained finding has a result on that tree: the reply that reaches it says so. An edit afterwards continues the same pass.
 
 When the completed work is intentionally not delivered as a PR — local-only
 config, an estate sync, or work the user told you not to push — report the change
@@ -154,13 +145,9 @@ gate applies. The pass remains until the next `begin` replaces it.
 
 Missing or corrupt workflow state is pending, never success. A genuinely unavailable
 preflight advisor is recorded `unavailable` with the measured reason and approves nothing;
-final review has no such exception.
-Incoming findings can be recorded while verification is pending; that receipt
-does not certify review. Readiness is judged when state is read ([hook roles](WORKFLOW-MAP.md#hook-roles)).
-Use the task repository as the tool workdir.
+final review has no such exception. Readiness is judged when state is read
+([hook roles](WORKFLOW-MAP.md#hook-roles)). Use the task repository as the tool workdir.
 
 Locate the file or symbol first; read the returned path, never a filename inferred
-from its concept. Retain that owner path with its supported command across resumes.
-Keep searches separate from independent actions; handle expected no-match results
-explicitly. Serialize ledger mutations and stop dependent batches on unexpected
-failure (`set -euo pipefail`; Python `check=True`).
+from its concept. Keep searches separate from independent actions; handle expected
+no-match results explicitly.
