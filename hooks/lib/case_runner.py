@@ -143,9 +143,9 @@ def _rests_on(identity: RepoIdentity, words: list[str], environment: dict[str, s
     return _sample_input(("rests", identity.root, *words, *sorted(environment.items())), digest)
 
 
-def _stamp(path: Path):
+def _stamp(path: Path | str):
     try:
-        info = path.lstat()
+        info = os.lstat(path)
     except (FileNotFoundError, NotADirectoryError):
         return None
     return (info.st_mode, info.st_ino, info.st_size, info.st_mtime_ns)
@@ -495,8 +495,8 @@ def _printed(raw: bytes, name: bytes) -> bytes | None:
 
 
 def _protocol(raw: bytes, stderr: bytes) -> JsonObject:
-    """A run's declarations, each the last of its kind on stdout, else on stderr: the result both versions print
-    alike, and the total work count its operation did."""
+    """A run's declarations, each on stdout, else on stderr: the result both versions print alike, the last of its
+    kind, and the total work count its operation did, which a run declares once."""
     fields: JsonObject = {}
     for field in ("result", "cost"):
         name = f"WORKFLOW_{field.upper()}=".encode()
@@ -506,6 +506,8 @@ def _protocol(raw: bytes, stderr: bytes) -> JsonObject:
         try:
             if field == "result":
                 fields[field] = json.loads(text)
+            elif sum(stream.count(b"\n" + name) + stream.startswith(name) for stream in (raw, stderr)) > 1:
+                fields["protocolError"] = "invalid WORKFLOW_COST: more than one in a run, where each measured cost takes its own `floor:` command"
             else:
                 matched = _COST_VALUE.fullmatch(text)
                 if not matched:
@@ -594,7 +596,7 @@ def _execute_case(identity: RepoIdentity, root: Path, command: list[str], timeou
             arm["error"] = f"memory: the run held {cpu[1] >> 20} MB over its {memory >> 20} MB share"
         if saw_session:
             arm["session"] = True
-        if outcome != "passed" and output and (cache_root := (_EXECUTION.get() or {}).get("cache_root")) is not None:
+        if output and (cache_root := (_EXECUTION.get() or {}).get("cache_root")) is not None:  # a compact package names it
             kept = secure_dir(cache_root / "output") / f"{hashlib.sha256(output).hexdigest()[:16]}.txt"
             if not kept.exists():
                 kept.write_bytes(output)
@@ -644,7 +646,7 @@ def folder_tree(identity: RepoIdentity) -> str | None:
     folder = os.path.join(identity.root, FOLDER)
     if not os.path.isdir(folder) or os.path.islink(folder):
         return None
-    stamps = sorted((os.path.join(top, name), *_stamp(Path(top, name))) for top, _, names in os.walk(folder) for name in names)
+    stamps = sorted((path, *_stamp(path)) for top, _, names in os.walk(folder) for name in names for path in (f"{top}{os.sep}{name}",))
     # compiled Python is no probe: a run by hand rewrites it
     return _sample_input(("folder", *stamps), lambda: _indexed(identity, "--empty", (
         ("--work-tree", folder, "add", "-A", "-f", "--", ".", ":(exclude,glob)**/__pycache__/**"), None)))
@@ -658,10 +660,16 @@ def folder_text(identity: RepoIdentity, name: str) -> str:
         return ""
 
 
-def manifest_lines(identity: RepoIdentity) -> tuple[list[tuple[str, str]], list[str]]:
-    """The manifest's probes in order, each its kind and command, and the lines that are neither."""
+def manifest_lines(identity: RepoIdentity, folder: str | None = None) -> tuple[list[tuple[str, str]], list[str]]:
+    """The manifest's probes in order, each its kind and command, and the lines that are neither: of the folder as it
+    stands, or of a stored `folder`."""
     probes, others = [], []
-    for line in map(str.strip, folder_text(identity, "manifest").splitlines()):
+    if folder is None:
+        text = folder_text(identity, "manifest")
+    else:
+        entry = _tree_entries(identity, folder).get("manifest")
+        text = _reader(identity)(entry[1]).decode("utf-8", "replace") if entry else ""
+    for line in map(str.strip, text.splitlines()):
         if found := _MANIFEST.fullmatch(line):
             probes.append((found[1], found[2].strip()))
         elif line:
@@ -699,7 +707,7 @@ def read_folder(identity: RepoIdentity, versions: tuple[str, ...]):
     return folder, errors, probes, manifest
 
 
-def _named_probes(identity: RepoIdentity, words: list[str], probes: dict) -> set[str]:
+def _named_probes(identity: RepoIdentity, words: list[str], probes: dict, *, direct: bool = False) -> set[str]:
     """Probe files a command names directly or by a directory holding them, as written in the folder or laid over."""
     matched: set[str] = set()
     for word in words:
@@ -710,9 +718,9 @@ def _named_probes(identity: RepoIdentity, words: list[str], probes: dict) -> set
             path = os.path.normpath(path).removeprefix(FOLDER + "/") if path else ""
             if path in probes:
                 matched.add(path)
-            elif path not in ("", ".", FOLDER):
+            elif not direct and path not in ("", ".", FOLDER):
                 matched.update(name for name in probes if name.startswith(path + "/"))
-            elif path in (".", FOLDER):
+            elif not direct and path in (".", FOLDER):
                 matched.update(name for name in probes if deep or path == FOLDER or "/" not in name)
     return matched
 
@@ -722,19 +730,41 @@ def _folder_probes(identity: RepoIdentity, folder: str) -> dict[str, tuple[str, 
             if name not in CONTROL and value[0] in {"100644", "100755"}}
 
 
+def standing_lines(identity: RepoIdentity, before: str | None, folder: str | None) -> set[tuple[str, str]]:
+    """The manifest lines of the `before` folder whose probes stand unchanged in `folder`: every line while no probe
+    file differs; else each line naming probe files of which none differs, while each file that differs is directly
+    named by some line (any other is a helper any probe may load: a line's `.` or directory names those too)."""
+    if not before or not folder:
+        return set()
+    was = set(manifest_lines(identity, before)[0])
+    if before == folder:
+        return was
+    old, new = _folder_probes(identity, before), _folder_probes(identity, folder)
+    moved = {name for name in {*old, *new} if old.get(name) != new.get(name)}
+    if not moved:
+        return was
+    all_probes, names, direct = {**old, **new}, {}, set()
+    for line in {*was, *manifest_lines(identity, folder)[0]}:
+        try:
+            words = probe_command(identity, line[1])[0]
+        except ValueError:
+            names[line] = set()
+            continue
+        names[line] = _named_probes(identity, words, all_probes)
+        direct |= _named_probes(identity, words, all_probes, direct=True)
+    return {line for line in was if names[line] and not names[line] & moved} if moved <= direct else set()
+
+
 @comparison_scope()
 def restore_floor(identity: RepoIdentity, author_folder: str | None) -> None:
     """Put back every `floor:` line and each probe file its command names from `author_folder` into `.workflow-probes/`."""
     folder_root = Path(identity.root) / FOLDER
     if not author_folder or author_folder == folder_tree(identity) or not folder_root.is_dir() or folder_root.is_symlink():
         return
-    entries = _tree_entries(identity, author_folder)
-    read = _reader(identity)
-    floors = [found[2].strip() for line in map(str.strip, read(entries["manifest"][1]).decode("utf-8", "replace").splitlines())
-              if (found := _MANIFEST.fullmatch(line)) and found[1] == "floor"] if "manifest" in entries else []
+    floors = [command for kind, command in manifest_lines(identity, author_folder)[0] if kind == "floor"]
     if not floors:
         return
-    author_probes = _folder_probes(identity, author_folder)
+    author_probes, read = _folder_probes(identity, author_folder), _reader(identity)
     for command in floors:
         try:
             words, _ = probe_command(identity, command)

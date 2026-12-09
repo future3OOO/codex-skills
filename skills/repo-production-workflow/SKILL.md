@@ -56,7 +56,7 @@ is edited in place, and each review's diff covers the folder like code.
   (original may pass or fail) and belongs to its author.
 
 A probe prints `WORKFLOW_RESULT=<JSON>` for what both versions keep, before asserting
-what changes: the two values must be equal. A floor probe prints
+what changes: the two values must be equal. A floor probe prints one
 `WORKFLOW_COST=<count>` (with an optional unit word); nothing is timed. An approved
 `floor:` is mandatory implementation work for the lead, never a report line, never waived
 on functional-only requests, and never repaired by the preflight advisor. A
@@ -87,9 +87,9 @@ AGENTS.md's GitNexus checks on what the packet's rows leave unanswered.
 
 Write `.workflow-probes/contract.md` with `production-preflight`, then call `[]`.
 The preflight advisor investigates the same operation with full access, writes the
-probes (including `floor:` probes) and edits the contract in place (design, settled
-readings) and approves; the workflow judges the folder on the original.
-The lead builds to the approved folder and its floor.
+probes (including `floor:` probes) and replies with its design and settled readings.
+The workflow judges the folder on the original and approves a manifest of probes in
+order there, whatever the reply says. The lead builds to the approved folder and its floor.
 
 ### 5. Implement and compare
 
@@ -119,9 +119,9 @@ it, answered in a follow-up task.
 ### 7. Final Codex Advisor review
 
 `[]` runs the final Codex Advisor in the lead checkout, in one session for the pass.
-It probes, records its findings and verdict in one call, and its tested repair is
-applied to the checkout; the lead's next `[]` reruns the probes and the gate. Its
-open question is answered by an edit or a `dispute`.
+It probes, records its findings and verdict in one call, and repairs what it finds: its
+tested repair is applied to the checkout, and the lead's next `[]` reruns the probes and
+the gate. Only its open question, answered by an edit or a `dispute`, returns to the lead.
 
 ### 8. Completion
 

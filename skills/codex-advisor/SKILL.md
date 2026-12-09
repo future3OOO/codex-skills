@@ -16,17 +16,20 @@ checking preservation against executed original results and challenging change e
 
 The advisor has full access and writes the probes. It derives required work and outcomes
 using the proposed owners and reuse paths as inputs, writes each probe and its manifest line
-into the folder, among them the floor probe that counts the whole operation's work, edits the contract
-in place, and replies `approved` with its findings. The workflow judges the folder on the
-original: one that is out of order goes back once in the same call, and the next call resumes
+into the folder, among them the floor probes that count the whole operation's work, and
+replies with its design and settled readings. The workflow judges the folder on the
+original and approves a manifest of probes in order there, whatever the reply says: one that
+is out of order goes back once in the same call, and the next call resumes
 the same session with what was wrong. `dispute` resumes that session with the lead's text and
-the folder's diff since approval; approval moves to the folder the advisor leaves. A resumed
+the folder's diff since approval; unchanged probes keep the ruling, and approval moves to
+the probes the advisor leaves. A resumed
 consult carries only sections changed since its session last received them, ignoring tree
 and evidence ids.
 
 Preflight records the governing-design declaration: the durable design artifact of a
 planned stack, read from the `designPath` that `paths --workflow-id` names; a single-PR
-pass has none and records absence.
+pass has none and records absence. A design deepened after that consult is carried
+and bound by the next `dispute`, whether or not its probes change.
 Final review reuses that declaration in its own advisor session, which later final
 consults resume. Declare absence rather than
 manufacture a trivial design document. The declaration travels verbatim.
@@ -62,7 +65,8 @@ for the repair diff. This is trusted access.
 
 The final advisor writes its probes into the folder and records its findings, its verdict and
 one repair in one call: the workflow judges the folder, applies an accepted repair to the
-lead's checkout and returns the result. An advisor that ends without recording is resumed
+lead's checkout and returns the result. A failing probe comes with its repair, or with a
+decision question when a blocker needs the user or cannot be repaired safely. An advisor that ends without recording is resumed
 once. `context-mismatch` is reserved for candidate/projection identity mismatch and advances nothing.
 
 ## Failure and disposition

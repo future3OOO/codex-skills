@@ -211,26 +211,34 @@ _FOLDER = (
     "`change: COMMAND` fails original, passes candidate; `kept: COMMAND` passes both; "
     "`floor: COMMAND` passes on candidate (original may pass or fail). "
     "Print WORKFLOW_RESULT=<JSON> for kept outputs only (no counts/timings) before asserts; `change` names a probe file or directory. "
+    "Each command runs from the root of a clean checkout of tracked files with the probes laid in (of untracked files only dependencies "
+    "installed at the root remain; /tmp is private) and prints at most one `WORKFLOW_COST=<count>`. "
 )
 _PREFLIGHT = (
     "Checkpoint Interface: preflight-advice\n"
     "Design the solution and write compact probes covering the requested change, kept behaviour at affected original decision sites, and the cost floor. "
     + _FOLDER +
-    f"Edit {FOLDER}/contract.md in place: settled readings, design, deletion scope and reuse verified against the original's deciding source. "
+    "Record in your reply: settled readings, deletion scope and reuse verified against the original's deciding source. "
     "Bind kept behaviour to exact original results, apparent defects included (report them); never write competing production code.\n"
     "Bind kept outputs through the printed `WORKFLOW_RESULT=<JSON>` the engine compares, with no stored copy of original outputs. "
     "In a `change:` probe assert only what changes; keep every other check where the original runs it at approval. "
-    "Follow the `code-quality` rubric's cost rule to set `floor:` ceilings: each stage may have its own `floor:` line, "
-    "running its sizes in one command and printing `WORKFLOW_COST=<count>` (optional unit word). "
-    "Verify the folder once, then reply `approved` with the design and baseline-versus-ceiling counts."
+    "For every guard, branch or value the design deletes or stops reading, bind in a `kept:` probe each other outcome it decides in the original.\n"
+    "Stay brief: profile once, write compact functional and `floor:` probes, verify once. "
+    "Original is a baseline, never the target. Measure the operation as its production callers run it: their entry, arguments and state, from a fresh process. "
+    "Attribute the dominant work to its cause — removing a smaller or unrelated term never excuses leaving the dominant cost. "
+    "Measure real-size inputs at two scales (both active content and unused state) "
+    "in exact runtime/tooling or boundary counters (profiler calls/ops, allocations, store/content reads, footprint; no private helpers, never ban library calls), "
+    "separating setup from hot distinct-input calls after warmup (no input-keyed cache). "
+    "Eliminate every avoidable class (repeated store reads allowing a constant-cost freshness check, unused-data growth allowing modest margin, extra passes/rescans, per-item allocations): "
+    "set `floor:` ceilings on total work/scaling strictly below original waste at minimum needed work (unless none remains). "
+    "Print `WORKFLOW_COST=<count>`. Reply briefly with design and baseline vs floor counts."
 )
 _DISPUTE = (
     "Checkpoint Interface: the lead's dispute\n"
     f"The lead disputes your ruling; its text and any {FOLDER}/ diff follow. "
     "Apply the `code-quality` rubric's floor and dispute rules. "
     f"Write any one-off diagnostic scripts in the scratch directory, never in {FOLDER}/. "
-    "Edit contract or probes in place only when justified. "
-    "If your ruling is unchanged, begin your reply with `stands`; if you edited the folder, begin with `approved`, followed by your reasons."
+    "Edit contract or probes in place only when justified: unchanged probes keep your ruling. Reply briefly with reasons."
 )
 _FINAL_BASE = (
     "Checkpoint Interface: final-review\n"
@@ -242,8 +250,9 @@ _FINAL_BASE = (
     "Enforce the `code-quality` rubric's cost and dispute rules: reject surviving waste, benchmark-only or unsafe shortcuts, "
     f"and any weakened probe in the {FOLDER}/ diff.\n"
     "Group failures by root cause and repair in the owning module (codebase-design). " + _FOLDER +
-    "Write probes there (manifest lines added for you); optional repair is one cumulative diff outside the checkout. "
-    "Record once below: claims with probe command or decision question, and optional repair. "
+    "Write probes there (manifest lines added for you). For actionable, in-scope defects supply a failing probe and one cumulative verified repair diff "
+    "outside the checkout; return to the lead only with a decision question, when a concrete blocker requires a user decision or cannot be repaired safely. "
+    "Record once below: claims with probe command or decision question, and the repair. "
     "Failing probes stay open; passing probes are coverage; repairs must pass all probes and apply to the checkout. "
     "Keep probes under 1 minute. `commit-ready` only with nothing open; `context-mismatch` only for identity mismatch. "
     "Reply briefly."

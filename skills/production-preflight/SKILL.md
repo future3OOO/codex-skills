@@ -25,8 +25,8 @@ invariants and proof surface; an unnamed material part blocks recording.
 ## What To Produce
 
 One file: `.workflow-probes/contract.md`, concise prose for the advisor and reviewers who read it.
-The preflight advisor writes the probes that falsify it into the same folder and edits the
-contract in place; a plan may reference the contract but owns no copy. Record required
+The preflight advisor writes the probes that falsify it into the same folder and records its
+settled readings in its reply; a plan may reference the contract but owns no copy. Record required
 outcomes, not provisional implementation choices. Keep design reasoning in the
 existing advisor context. Keep ordinary local work short; transaction-sensitive
 work names the full surrounding surface.

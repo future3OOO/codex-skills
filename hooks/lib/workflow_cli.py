@@ -181,7 +181,7 @@ def _consult(identity: RepoIdentity, state: JsonObject, *, dispute: str | None =
     final review has started. It prints the reply."""
     command = [*ENTRY["consult"], "--slug", state["slug"], "--cwd", identity.root,
                "--phase", "final-review" if state.get("final") or dispute is None and state.get("nextAction") == "final-review" else "preflight-advice"]
-    design = repo_state_dir(identity) / "designs" / f"{state['workflowId']}.md"
+    design = ws.design_path(identity, state["workflowId"])
     if command[-1] == "preflight-advice" and design.is_file():
         command += ["--design-file", str(design)]
     return subprocess.run(command + ([] if dispute is None else [f"--dispute={dispute}"]), check=False).returncode
@@ -240,7 +240,7 @@ def _dispatch(args: argparse.Namespace, *, evidence_file: bool = False) -> int:
         directory = repo_state_dir(identity)
         out = {"stateRoot": str(state_root()), "repoKey": identity.key, "repoStateDir": str(directory)}
         if args.workflow_id:
-            out["designPath"] = str(directory / "designs" / f"{args.workflow_id}.md")
+            out["designPath"] = str(ws.design_path(identity, args.workflow_id))
         _emit_json(out)
     elif args.command == "summary":
         print(ws.summary(identity, args.slug, args.workflow_id))
