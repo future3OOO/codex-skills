@@ -56,8 +56,8 @@ is edited in place, and each review's diff covers the folder like code.
   (original may pass or fail) and belongs to its author.
 
 A probe prints `WORKFLOW_RESULT=<JSON>` for what both versions keep, before asserting
-what changes: the two values must be equal. A floor probe may print
-`WORKFLOW_COST=<seconds>` for reporting only; nothing gates on time. A
+what changes: the two values must be equal. A floor probe prints
+`WORKFLOW_COST=<count>` (with an optional unit word) for reporting only; nothing is timed. A
 run that times out (30 s; 300 s for one that writes a real model session log) or is
 killed for memory decides nothing.
 

@@ -16,7 +16,7 @@ checking preservation against executed original results and challenging change e
 
 The advisor has full access and writes the probes. It derives required work and outcomes
 using the proposed owners and reuse paths as inputs, writes each probe and its manifest line
-into the folder, among them the one probe that times the whole operation, edits the contract
+into the folder, among them the floor probe that counts the whole operation's work, edits the contract
 in place, and replies `approved` with its findings. The workflow judges the folder on the
 original: one that is out of order goes back once in the same call, and the next call resumes
 the same session with what was wrong. `dispute` resumes that session with the lead's text and

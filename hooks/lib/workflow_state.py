@@ -397,10 +397,22 @@ def commit_gate(identity: RepoIdentity, run: JsonObject, *, tree: str, report: J
 def record_approval(identity: RepoIdentity, answer: str, *, design: JsonObject | None = None, dispute: str | None = None) -> JsonObject:
     """The preflight advisor's answer. It approves when it begins with `approved` and the folder it leaves is in
     order on the original: every `change` probe fails there, every `kept` probe passes, and every `floor` probe
-    finishes. Approval records that folder, and after a dispute moves to it; anything else records nothing."""
+    finishes. Approval records that folder, and after a dispute moves to it; a dispute answered `stands` records
+    the dispute and keeps the ruling and last judgment unchanged; anything else records nothing."""
+    if dispute is not None and re.match(r"\W*stands\b", answer, re.IGNORECASE):
+        with _change(identity, "advisor-dispute") as (state, _):
+            state.setdefault("disputes", []).append({
+                "text": dispute, "to": "preflight", "at": utc_timestamp(),
+                "answer": answer.strip()[:2000], "stands": True, "tree": active_candidate_tree(identity),
+            })
+        return _live(identity, state)
     state = bound_state(identity)
     if not re.match(r"\W*approved\b", answer, re.IGNORECASE):
-        raise ValueError("the answer does not begin with `approved`: reply `approved`, then your findings, once the folder holds the contract, the probes and their manifest lines")
+        raise ValueError(
+            "the answer does not begin with `stands` or `approved`: reply `stands` if the ruling is unchanged, or `approved` if you edited the folder"
+            if dispute is not None else
+            "the answer does not begin with `approved`: reply `approved`, then your findings, once the folder holds the contract, the probes and their manifest lines"
+        )
     original = original_tree(identity, state)
     document = _judge(identity, {**state, "approval": None}, original)
     if not document["approvable"]:
@@ -679,6 +691,10 @@ def _sentence(identity: RepoIdentity, state: JsonObject) -> str:
             return (f"{questions[0]['id']} asks: {questions[0]['decision']} Edit the code and {again}, or answer it with args "
                     '["dispute", "YOUR ANSWER"].')
         candidate, gate = active_candidate_tree(identity), state.get("gate") or {}
+        failing_floor = not judged.get("green") and any(row.get("probe", "").startswith("floor:") for row in judged.get("failing", ()))
+        if failing_floor and (judged.get("tree") == candidate
+                              or (disputes := state.get("disputes")) and disputes[-1].get("stands") and disputes[-1].get("tree") == candidate):
+            return f"The floor is unchanged — the pass is not blocked; the code must change to meet it, then {again}."
         if judged.get("tree") == candidate and judged.get("folder") == folder_tree(identity):
             if not judged.get("green"):
                 return f"Edit the code or the probes in {FOLDER}/, then {again}."

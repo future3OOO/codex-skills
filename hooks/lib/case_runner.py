@@ -35,6 +35,7 @@ CONTROL = (".gitignore", "contract.md", "manifest")  # the folder's own files, n
 OUTPUT_KEPT = 4000  # characters of a run's output a judgment keeps; a failing run's whole output is its log
 NAMES_NONE = f"names no file in {FOLDER}/: a change probe runs the same probe code on both versions"
 _MANIFEST = re.compile(r"(change|kept|floor):\s*(\S.*)")
+_COST_VALUE = re.compile(rb"([^\s]+)(?:\s+([A-Za-z][A-Za-z0-9_/-]*))?")
 
 
 class Unstartable(WorkflowError):
@@ -494,18 +495,26 @@ def _printed(raw: bytes, name: bytes) -> bytes | None:
 
 def _protocol(raw: bytes, stderr: bytes) -> JsonObject:
     """A run's declarations, each the last of its kind on stdout, else on stderr: the result both versions print
-    alike, and the seconds its operation took."""
+    alike, and the total work count its operation did."""
     fields: JsonObject = {}
-    for field, read in (("result", json.loads), ("cost", float)):
+    for field in ("result", "cost"):
         name = f"WORKFLOW_{field.upper()}=".encode()
         text = _printed(raw, name)
         if text is None and (text := _printed(stderr, name)) is None:
             continue
         try:
-            value = read(text)
-            if field == "cost" and not (math.isfinite(value) and value >= 0):
-                raise ValueError(value)
-            fields[field] = value
+            if field == "result":
+                fields[field] = json.loads(text)
+            else:
+                matched = _COST_VALUE.fullmatch(text)
+                if not matched:
+                    raise ValueError(text)
+                value = float(matched[1])
+                if not (math.isfinite(value) and value >= 0):
+                    raise ValueError(value)
+                fields["cost"] = value
+                if matched[2]:
+                    fields["costUnit"] = matched[2].decode("ascii")
         except ValueError:
             fields["protocolError"] = f"invalid WORKFLOW_{field.upper()}"
     return fields
@@ -741,12 +750,20 @@ def verdict(kind: str, original: JsonObject, tree: JsonObject) -> JsonObject:
     return {"verdict": "pass"}
 
 
+def _format_count(value: float, unit: str = "") -> str:
+    shown = f"{int(value):,}" if value.is_integer() else f"{value:.4g}"
+    return f"{shown} {unit}" if unit else shown
+
+
 def _cost(rows: list[JsonObject]) -> JsonObject:
-    """The seconds a probe prints on each version, reported only; nothing is gated by it."""
-    timed = [row for row in rows if len(arms := row.get("arms", ())) == 2 and all("cost" in arm for arm in arms)]
-    if timed:
-        pair = tuple(arm["cost"] for arm in timed[0]["arms"])
-        return {"line": f"original {pair[0]:.4g} s, now {pair[1]:.4g} s" + (f" ({pair[0] / pair[1]:.3g}x)" if pair[1] else ""), "original": pair[0], "now": pair[1]}
+    """The total work count a probe prints on each version, reported only; nothing is gated by it."""
+    measured = [row for row in rows if len(arms := row.get("arms", ())) == 2 and all("cost" in arm for arm in arms)]
+    if measured:
+        arms = measured[0]["arms"]
+        pair = tuple(arm["cost"] for arm in arms)
+        units = tuple(str(arm.get("costUnit") or "") for arm in arms)
+        line = f"original {_format_count(pair[0], units[0])}, now {_format_count(pair[1], units[1])}" + (f" ({pair[0] / pair[1]:.3g}x)" if pair[1] else "")
+        return {"line": line, "original": pair[0], "now": pair[1]}
     return {}
 
 

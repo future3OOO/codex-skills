@@ -214,31 +214,32 @@ _FOLDER = (
 )
 _PREFLIGHT = (
     "Checkpoint Interface: preflight-advice\n"
-    "Design the solution and write compact probes. " + _FOLDER +
-    f"Edit {FOLDER}/contract.md in place (design, readings, deletion, reuse); bind kept outputs to original; never write production code.\n"
-    "Stay brief: profile once, write one functional and one small `floor:` probe, verify once, approve. "
-    "Original is a baseline, never the target. Measure real-size inputs at two scales (both active content and unused state) "
-    "in exact runtime/tooling or boundary counters (profiler calls/ops, allocations, store/content reads, footprint; no private helpers, never ban stdlib methods), "
-    "separating setup from hot distinct-input calls after warmup (no input-keyed cache). "
-    "Eliminate every avoidable class (repeated store reads allowing O(1) stat, unused-data growth allowing modest margin, extra passes/rescans, per-item allocations): "
-    "set `floor:` ceilings on total work/scaling strictly below original waste at minimum needed work (unless none remains). "
-    "Print `WORKFLOW_COST=<seconds>` (reporting only). Reply `approved` with design and baseline vs floor counts."
+    "Design the solution and write compact probes covering the requested change, kept behaviour at affected original decision sites, and the cost floor. "
+    + _FOLDER +
+    f"Edit {FOLDER}/contract.md in place: settled readings, design, deletion scope and reuse verified against the original's deciding source. "
+    "Bind kept behaviour to exact original results, apparent defects included (report them); never write competing production code.\n"
+    "Bind kept outputs through the printed `WORKFLOW_RESULT=<JSON>` the engine compares, with no stored copy of original outputs. "
+    "In a `change:` probe assert only what changes; keep every other check where the original runs it at approval. "
+    "Follow the `code-quality` rubric's cost rule once to set `floor:` ceilings, run all sizes in one `floor:` command, "
+    "and print `WORKFLOW_COST=<count>` (optional unit word) at the larger size. "
+    "Verify the folder once, then reply `approved` with the design and baseline-versus-ceiling counts."
 )
 _DISPUTE = (
     "Checkpoint Interface: the lead's dispute\n"
     f"The lead disputes your ruling; its text and any {FOLDER}/ diff follow. "
-    "Keep every floor and cost finding open unless the lead shows a measurement proving removing the work costs more; "
-    "wording, contract-scope, or probe-style arguments never withdraw avoidable work. "
-    "Edit contract or probes in place only when justified, then reply `approved` with reasons."
+    "Apply the `code-quality` rubric's floor and dispute rules. "
+    "Edit contract or probes in place only when justified. "
+    "If your ruling is unchanged, begin your reply with `stands`; if you edited the folder, begin with `approved`, followed by your reasons."
 )
 _FINAL_BASE = (
     "Checkpoint Interface: final-review\n"
-    "Start from probe results and diff; inspect the original overlay only where needed. "
-    "Probe uncovered paths, regressions, spec boundaries, teardown on every exit, and state order. "
-    "Verify no avoidable work survives; reject benchmark-only or unsafe shortcuts and any weakened probe in the "
-    f"{FOLDER}/ diff. Every cost finding must be a failing `floor:` probe (`floor: COMMAND`), never a question or passing probe; "
-    "under dispute, keep every cost finding open (replacing any question or weak probe with a failing `floor:` probe) "
-    "unless shown a measurement proving removing the work costs more.\n"
+    "Start from probe results and diff against the request; inspect the original overlay wherever the diff deletes or rewrites a decision. "
+    "Audit every condition, branch or guard the diff deletes against the original and the request — never trusting contract.md or existing probes alone — "
+    "and record any outcome that changes unasked as a failing `kept:` probe (apparent defects included). "
+    "Probe uncovered paths, regressions and surviving outcomes at original decision sites beyond existing fixtures: "
+    "spec-grammar boundaries, resource teardown on every exit (close, return, finally, cancellation), state-transition order around removed items. "
+    "Enforce the `code-quality` rubric's cost and dispute rules: reject surviving waste, benchmark-only or unsafe shortcuts, "
+    f"and any weakened probe in the {FOLDER}/ diff.\n"
     "Group failures by root cause and repair in the owning module (codebase-design). " + _FOLDER +
     "Write probes there (manifest lines added for you); optional repair is one cumulative diff outside the checkout. "
     "Record once below: claims with probe command or decision question, and optional repair. "
@@ -499,7 +500,7 @@ def main(argv: list[str] | None = None) -> int:
                         call = RECORD.format("commit-ready|fix-before-commit|context-mismatch")
                         call = f"the workflow tool's run with {call}" if provider == "codex" else f"`{SCRIPT_DIR.parents[1]}/repo-production-workflow/scripts/workflow.py` with {call}"
                         hdr = f"{_FINAL_BASE}\nRecording call, which returns its result: {call}\nFINDINGS.json: {FINDINGS_SHAPE}\n\n=== This consult: " + (
-                            "a return review\nJudge what changed since you last judged, open findings and any dispute. Never withdraw a cost finding over wording, scope, or prior probe style without a measurement proving removal costs more; convert any question or diagnostic into a failing `floor:` probe. Reuse current proof."
+                            "a return review\nJudge what changed since you last judged, open findings and any dispute. Enforce the `code-quality` rubric's dispute rule: keep each cost finding open as a failing `floor:` probe (replacing any question or diagnostic) unless a counter-measurement disproves it. Reuse current proof."
                             if cp["return"] else "the first final review\nJudge the whole change.")
                     parts = [
                         f"=== {hdr}\n\n=== Advisor checkpoint binding\nworkflowId: {active_wid}\nphase: {phase}\nnextAction: {cp.get('nextAction')}\npassStartOid: {cp.get('passStartOid')}\nactiveCandidateTree: {cp.get('activeCandidateTree')}\n",
