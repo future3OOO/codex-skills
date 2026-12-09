@@ -73,6 +73,7 @@ def run(
     env: dict[str, str] | None = None,
     cancel: threading.Event | None = None,
     split: bool = False,
+    pass_fds: tuple[int, ...] = (),
 ):
     """Run one command; a command is complete when its owned process group is.
 
@@ -89,6 +90,7 @@ def run(
             stderr=errors,
             start_new_session=os.name == "posix",
             env=env,
+            pass_fds=pass_fds,
         )
         timed_out = True
         try:

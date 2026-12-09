@@ -220,14 +220,15 @@ _PREFLIGHT = (
     "Bind kept behaviour to exact original results, apparent defects included (report them); never write competing production code.\n"
     "Bind kept outputs through the printed `WORKFLOW_RESULT=<JSON>` the engine compares, with no stored copy of original outputs. "
     "In a `change:` probe assert only what changes; keep every other check where the original runs it at approval. "
-    "Follow the `code-quality` rubric's cost rule once to set `floor:` ceilings, run all sizes in one `floor:` command, "
-    "and print `WORKFLOW_COST=<count>` (optional unit word) at the larger size. "
+    "Follow the `code-quality` rubric's cost rule to set `floor:` ceilings: each stage may have its own `floor:` line, "
+    "running its sizes in one command and printing `WORKFLOW_COST=<count>` (optional unit word). "
     "Verify the folder once, then reply `approved` with the design and baseline-versus-ceiling counts."
 )
 _DISPUTE = (
     "Checkpoint Interface: the lead's dispute\n"
     f"The lead disputes your ruling; its text and any {FOLDER}/ diff follow. "
     "Apply the `code-quality` rubric's floor and dispute rules. "
+    f"Write any one-off diagnostic scripts in the scratch directory, never in {FOLDER}/. "
     "Edit contract or probes in place only when justified. "
     "If your ruling is unchanged, begin your reply with `stands`; if you edited the folder, begin with `approved`, followed by your reasons."
 )
@@ -461,8 +462,9 @@ def main(argv: list[str] | None = None) -> int:
             with _flock(sessions_dir / f"{identity.key}-{norm_slug}.lock"):
                 try:
                     with comparison_scope():
-                        for line in refresh_context(identity):
-                            log(line + "\n")
+                        if final or args.dispute is None:
+                            for line in refresh_context(identity):
+                                log(line + "\n")
                         cp = package(identity, "final" if final else "preflight", str(tdir / "channels"), dispute=args.dispute)
                 except (WorkflowError, LedgerError, ValueError) as exc:
                     msg = str(exc)

@@ -293,6 +293,9 @@ def main(argv: list[str] | None = None, *, evidence_file: bool = False) -> int:
                 if not state.get("approval"):
                     raise WorkflowError(f"nothing is approved yet to dispute: {ws._sentence(identity, state)}")
                 restore_floor(identity, state.get("floorFolder"))  # the author is asked about its own floor, never the lead's edit of it
+                if (prior := ws.standing_dispute(identity, state, final=bool(state.get("final")))) is not None:
+                    sys.stdout.write(prior.strip() + "\n" + json.dumps(ws.reply(identity, state), sort_keys=True) + "\n")
+                    return 0
             elif identity is not None:
                 state = _next(identity, values[first == "next":])
             else:

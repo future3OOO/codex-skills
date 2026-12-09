@@ -241,9 +241,7 @@ def _prepared_tree(identity: RepoIdentity, scope, laid: str, tree: str, probes: 
                 (cache / "alternates").write_text("".join(path + "\n" for path in paths))
         for path in paths:
             if path not in scope["objects"]:
-                mount = scope["root"] / ("objects-" + str(len(scope["objects"])))
-                mount.mkdir()
-                scope["objects"][path] = mount
+                scope["objects"][path] = Path("/tmp") / f".workflow-objects-{len(scope['objects'])}"
         snapshot = RepoIdentity(CanonicalRoot(str(root)), identity.key)
         entries = {name: value for name, value in _tree_entries(identity, tree).items() if value[0] != "160000"}
         places = {place + name: value for name, value in probes.items() for place in ("", FOLDER + "/") if place or name not in entries}
@@ -277,7 +275,7 @@ def _prepared_tree(identity: RepoIdentity, scope, laid: str, tree: str, probes: 
         scope["sources"][laid] = {"root": root, "metadata": metadata, "managed": entries | places,
                                   "directories": [str(path.relative_to(root)) for path in (root / ".git").rglob("*") if path.is_dir()],
                                   "ignore": None, "read": read, "resources": scope["resources"],
-                                  "cache": cache, "wait": wait, "measure": measure, "times": [], "temporary": scope["root"]}
+                                  "cache": cache, "wait": wait, "measure": measure, "times": []}
     return scope["sources"][laid]
 
 
@@ -377,10 +375,10 @@ def _after(previous, identity, state, command, timeout, environment, cancel, mem
         with ExitStack() as resources:
             private = {**state, "root": origin["root"], "ignore": None}
             if not restore:
-                directory = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="case-", dir=state["temporary"])))
+                directory = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="case-", dir="/tmp")))  # under the /tmp a run does not see
                 for name in ("upper", "work"):
                     (directory / name).mkdir()
-                private.update(root=directory / "upper", lower=origin["root"], work=directory / "work")
+                private.update(root=directory / "upper", lower=origin["root"], work=directory / "work", scratch=directory)
             else:
                 state["primer"] = private
             if cancel.is_set():
@@ -405,9 +403,11 @@ def _after(previous, identity, state, command, timeout, environment, cancel, mem
 _CPU_SUPERVISOR = '''import ctypes,json,os,re,signal,sys,time
 if ctypes.CDLL(None,use_errno=True).prctl(36,1,0,0,0):
     raise OSError(ctypes.get_errno(),"cannot supervise case descendants")
-share=int(sys.argv[2]);over=0;session=re.compile(sys.argv[3])
+ctrl=int(sys.argv[1]);share=int(sys.argv[2]);over=0;session=re.compile(sys.argv[3])
 pid=os.fork()
-if pid==0: os.execv(sys.argv[4],sys.argv[4:])
+if pid==0:
+    os.close(ctrl)
+    os.execv(sys.argv[4],sys.argv[4:])
 def owned():
     found=[os.getpid()]
     for parent in found:
@@ -445,7 +445,7 @@ def check(signum,frame):
     started=time.monotonic()
     pids=owned()
     if session and logging(pids):
-        open(sys.argv[1]+".session","w").close();session=None
+        os.write(ctrl,b"S\\n");session=None
     if not over and charged(pids,cheap)>share and (used:=charged(pids,("smaps_rollup",("Pss_Anon:","SwapPss:")),cheap))>share: over=used
     for child in pids if over else ():
         try: os.kill(child,signal.SIGKILL)
@@ -460,7 +460,8 @@ while True:
     cpu+=usage.ru_utime+usage.ru_stime
     if child==pid: status=os.waitstatus_to_exitcode(result)
 signal.setitimer(signal.ITIMER_REAL,0)
-with open(sys.argv[1],"w") as output: json.dump([cpu,over],output)
+os.write(ctrl,json.dumps([cpu,over]).encode()+b"\\n")
+os.close(ctrl)
 if status<0:
     if status!=-signal.SIGKILL: signal.signal(-status,signal.SIG_DFL)
     os.kill(os.getpid(),-status)
@@ -522,13 +523,17 @@ def _protocol(raw: bytes, stderr: bytes) -> JsonObject:
 
 def _execute_case(identity: RepoIdentity, root: Path, command: list[str], timeout: float, environment: dict[str, str],
                   cancel, memory: int, objects, *, overlay=None) -> JsonObject:
-    with tempfile.TemporaryDirectory(prefix="workflow-proof-") as temporary:
+    with ExitStack() as resources:
+        base = overlay["scratch"] if overlay else Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="workflow-proof-", dir="/tmp")))
+        private_tmp = base / "tmp"
+        private_tmp.mkdir()
         snapshot = RepoIdentity(CanonicalRoot(str(root)), identity.key)
         runner_env = dict(environment)
         env = dict(runner_env)
-        env.update(PWD=identity.root, TMPDIR=temporary, CODEX_WORKFLOW_STATE_ROOT=str(Path(temporary) / "state"))
+        env.update(PWD=identity.root, TMPDIR="/tmp", CODEX_WORKFLOW_STATE_ROOT="/tmp/.workflow-state")
         actual = [_executable(identity, command[0], env), *command[1:]]
         binding = ["bwrap", "--die-with-parent", "--dev-bind", "/", "/",
+                   "--bind", str(private_tmp), "/tmp",
                    *(arg for original, mount in objects for arg in ("--ro-bind", original, str(mount)))]
         if overlay:
             binding.extend(("--overlay-src", str(overlay["lower"]), "--overlay", str(root), str(overlay["work"]), identity.root))
@@ -541,28 +546,53 @@ def _execute_case(identity: RepoIdentity, root: Path, command: list[str], timeou
         if runtime.is_relative_to(identity.root) and (runtime / "pyvenv.cfg").is_file():
             runtimes.append(runtime)
         for index, runtime in enumerate(runtimes):
-            runtime_upper = Path(temporary) / f"runtime-{index}"
-            runtime_work = Path(temporary) / f"runtime-work-{index}"
+            runtime_upper = base / f"runtime-{index}"
+            runtime_work = base / f"runtime-work-{index}"
             runtime_upper.mkdir()
             runtime_work.mkdir()
             binding.extend(("--overlay-src", str(runtime), "--overlay", str(runtime_upper), str(runtime_work), str(runtime)))
         started = time.perf_counter()
-        cpu_path = Path(temporary) / "cpu"
-        session = Path(temporary) / "cpu.session"  # its supervisor's word that the case writes a model session log
+        ctrl_r, ctrl_w = os.pipe()
+        os.set_blocking(ctrl_r, False)
+        buf, saw_session = bytearray(), False
+        def drain() -> None:
+            nonlocal saw_session
+            while True:
+                try:
+                    chunk = os.read(ctrl_r, 4096)
+                except BlockingIOError:
+                    break
+                if not chunk:
+                    break
+                buf.extend(chunk)
+            if not saw_session and (buf.startswith(b"S\n") or b"\nS\n" in buf):
+                saw_session = True
         launched = time.monotonic()
-        stop = SimpleNamespace(is_set=lambda: cancel.is_set() or (spent := time.monotonic() - launched) >= timeout
-                               and (spent >= SESSION_SECONDS or not session.exists()))
-        raw, err, code, timed_out = _run([*binding, "--chdir", identity.root, "--", sys.executable, "-I", "-S", "-c", _CPU_SUPERVISOR,
-                                          str(cpu_path), str(memory), SESSION_LOG.pattern, *actual],
-                                         snapshot, max(timeout, SESSION_SECONDS), env=runner_env, cancel=stop, split=True)
-        cpu = json.loads(cpu_path.read_bytes()) if cpu_path.exists() else [None, 0]
+        def should_stop() -> bool:
+            if cancel.is_set():
+                return True
+            if (spent := time.monotonic() - launched) < timeout:
+                return False
+            drain()
+            return spent >= SESSION_SECONDS or not saw_session
+        stop = SimpleNamespace(is_set=should_stop)
+        try:
+            raw, err, code, timed_out = _run([*binding, "--chdir", identity.root, "--", sys.executable, "-I", "-S", "-c", _CPU_SUPERVISOR,
+                                              str(ctrl_w), str(memory), SESSION_LOG.pattern, *actual],
+                                             snapshot, max(timeout, SESSION_SECONDS), env=runner_env, cancel=stop, split=True, pass_fds=(ctrl_w,))
+        finally:
+            os.close(ctrl_w)
+            drain()
+            os.close(ctrl_r)
+        lines = [line for line in buf.splitlines() if line and line != b"S"]
+        cpu = json.loads(lines[-1]) if lines else [None, 0]
         outcome = "incomplete" if timed_out or cpu[1] else "passed" if code == 0 else "failed"
         output = join_streams(raw, err)
         arm = {"outcome": outcome, "exitCode": code, "timedOut": timed_out, "seconds": round(time.perf_counter() - started, 3),
                "cpuSeconds": cpu[0], "output": _tail(output)[-OUTPUT_KEPT:], **_protocol(raw, err)}
         if cpu[1]:
             arm["error"] = f"memory: the run held {cpu[1] >> 20} MB over its {memory >> 20} MB share"
-        if session.exists():
+        if saw_session:
             arm["session"] = True
         if outcome != "passed" and output and (cache_root := (_EXECUTION.get() or {}).get("cache_root")) is not None:
             kept = secure_dir(cache_root / "output") / f"{hashlib.sha256(output).hexdigest()[:16]}.txt"
@@ -756,15 +786,17 @@ def _format_count(value: float, unit: str = "") -> str:
 
 
 def _cost(rows: list[JsonObject]) -> JsonObject:
-    """The total work count a probe prints on each version, reported only; nothing is gated by it."""
+    """Each probe's work count on both versions, reported in manifest order."""
     measured = [row for row in rows if len(arms := row.get("arms", ())) == 2 and all("cost" in arm for arm in arms)]
-    if measured:
-        arms = measured[0]["arms"]
+    if not measured:
+        return {}
+    def format_row(row: JsonObject) -> str:
+        arms = row["arms"]
         pair = tuple(arm["cost"] for arm in arms)
         units = tuple(str(arm.get("costUnit") or "") for arm in arms)
-        line = f"original {_format_count(pair[0], units[0])}, now {_format_count(pair[1], units[1])}" + (f" ({pair[0] / pair[1]:.3g}x)" if pair[1] else "")
-        return {"line": line, "original": pair[0], "now": pair[1]}
-    return {}
+        summary = f"original {_format_count(pair[0], units[0])}, now {_format_count(pair[1], units[1])}" + (f" ({pair[0] / pair[1]:.3g}x)" if pair[1] else "")
+        return f"{row['command']}: {summary}" if len(measured) > 1 else summary
+    return {"line": "; ".join(map(format_row, measured))}
 
 
 def _reusable(identity: RepoIdentity, held: JsonObject | None, version: str, original: str,
