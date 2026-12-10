@@ -120,8 +120,8 @@ it, answered in a follow-up task.
 
 `[]` runs the final Codex Advisor in the lead checkout, in one session for the pass.
 It probes, records its findings and verdict in one call, and repairs what it finds: its
-tested repair is applied to the checkout, and the lead's next `[]` reruns the probes and
-the gate. Only its open question, answered by an edit or a `dispute`, returns to the lead.
+tested repair is applied to the checkout, and the same call reruns the probes and the
+gate. Only its open question, answered by an edit or a `dispute`, returns to the lead.
 
 ### 8. Completion
 

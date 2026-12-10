@@ -556,7 +556,8 @@ def main(argv: list[str] | None = None) -> int:
                             raise _ConsultError(str(exc), 2, final_answerless=final) from exc
                         answer = runner.ask(f"The workflow could not use your answer:\nerror: {exc}\nCorrect it in place and answer again.\n", out_file)
                 with comparison_scope():
-                    sys.stdout.write(answer.strip() + "\n" + json.dumps(reply(identity, state), sort_keys=True) + "\n")
+                    # a final consult's reply is the next step's, which the same workflow call takes
+                    sys.stdout.write(answer.strip() + "\n" + ("" if final else json.dumps(reply(identity, state), sort_keys=True) + "\n"))
                 sys.stdout.flush()
         log(f"codex_advisor_complete status=0 provider={provider}\n")
         return 0

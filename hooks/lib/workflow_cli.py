@@ -176,21 +176,21 @@ def _advance(identity: RepoIdentity) -> tuple[JsonObject, JsonObject]:
     return state, {}
 
 
-def _consult(identity: RepoIdentity, state: JsonObject, *, dispute: str | None = None) -> int:
+def _consult(identity: RepoIdentity, state: JsonObject, final: bool, dispute: str | None) -> int:
     """The advisor consult the pass is at, or the lead's dispute to the last judge: the preflight advisor until the
-    final review has started. It prints the reply."""
-    command = [*ENTRY["consult"], "--slug", state["slug"], "--cwd", identity.root,
-               "--phase", "final-review" if state.get("final") or dispute is None and state.get("nextAction") == "final-review" else "preflight-advice"]
+    final review has started. It prints the advisor's answer, and a preflight consult its reply."""
+    command = [*ENTRY["consult"], "--slug", state["slug"], "--cwd", identity.root, "--phase", "final-review" if final else "preflight-advice"]
     design = ws.design_path(identity, state["workflowId"])
-    if command[-1] == "preflight-advice" and design.is_file():
+    if not final and design.is_file():
         command += ["--design-file", str(design)]
     return subprocess.run(command + ([] if dispute is None else [f"--dispute={dispute}"]), check=False).returncode
 
 
-def _next(identity: RepoIdentity, values: list[str]) -> int | JsonObject:
+def _next(identity: RepoIdentity, values: list[str], *, chained: bool = False) -> int | JsonObject:
     """The pass's next step, to its end: the context bootstrap, the judgment of every probe with the quality gate
     once it is green, or the state a consult starts from. After `--`, the user's later instructions, each line
-    verbatim after `> `, are kept for every consult and review."""
+    verbatim after `> `, are kept for every consult and review. `chained`, after a final consult, it takes the step
+    that consult left when no decision is in it: the gate on an applied repair."""
     lines = [line for value in values[1:] for line in value.splitlines() if line.strip()]
     if values[:1] not in ([], ["--"]) or not all(re.match(r">(?: |$)", line) for line in lines):
         raise WorkflowError("the next step takes no options: args [] run it; after \"--\", only the user's instructions given after begin, "
@@ -202,8 +202,9 @@ def _next(identity: RepoIdentity, values: list[str]) -> int | JsonObject:
         if code := subprocess.run(ws.context_command(identity, state), check=False).returncode:
             return code
     elif state.get("approval"):
-        state, details = _advance(identity)
-        if state["nextAction"] != "final-review":
+        # a failing probe the final advisor left is the lead's: it is not judged again before the lead's edit
+        state, details = _advance(identity) if not chained or (state.get("judged") or {}).get("green") else (state, {})
+        if state["nextAction"] != "final-review" or chained:
             _emit_json(ws.reply(identity, state, **details))
             return 0
     elif folder_text(identity, "contract.md").strip():
@@ -279,31 +280,39 @@ def _dispatch(args: argparse.Namespace, *, evidence_file: bool = False) -> int:
 
 def main(argv: list[str] | None = None, *, evidence_file: bool = False) -> int:
     """Run one workflow command. With no word, or `next`, the active pass's next step; a consult it reaches runs
-    after this process has let go of the pass's trees, as its own process."""
+    after this process has let go of the pass's trees, as its own process. A final consult, a dispute to it too, is
+    followed by the next step: the call ends where a decision is the lead's or the pass is complete."""
     values = list(sys.argv[1:] if argv is None else argv)
     try:
         first = values[0] if values else "next"
         if first in ENTRY:
             return subprocess.run([*ENTRY[first], *values[1:]], check=False).returncode
         dispute = " ".join(values[1:]) if first == "dispute" else None
-        with interruptible(), comparison_scope():
-            identity = resolve_repo_identity(".") if dispute is not None or first == "next" or first.startswith("-") else None
-            if dispute is not None:
-                state = bound_state(identity)
-                if not state.get("approval"):
-                    raise WorkflowError(f"nothing is approved yet to dispute: {ws._sentence(identity, state)}")
-                restore_floor(identity, state.get("floorFolder"))  # the author is asked about its own floor, never the lead's edit of it
-                if (prior := ws.standing_dispute(identity, state, final=bool(state.get("final")))) is not None:
-                    sys.stdout.write(prior.strip() + "\n" + json.dumps(ws.reply(identity, state), sort_keys=True) + "\n")
-                    return 0
-            elif identity is not None:
-                state = _next(identity, values[first == "next":])
-            else:
-                commands = parser()
-                if first not in next(action.choices for action in commands._actions if isinstance(action, argparse._SubParsersAction)):
-                    raise WorkflowError(f"no workflow command {first!r}: args [] run the pass's next step")
-                return _dispatch(commands.parse_args(values), evidence_file=evidence_file)
-        return state if isinstance(state, int) else _consult(identity, state, dispute=dispute)
+        chained = False
+        while True:
+            with interruptible(), comparison_scope():
+                identity = resolve_repo_identity(".") if dispute is not None or first == "next" or first.startswith("-") else None
+                if dispute is not None:
+                    state = bound_state(identity)
+                    if not state.get("approval"):
+                        raise WorkflowError(f"nothing is approved yet to dispute: {ws._sentence(identity, state)}")
+                    restore_floor(identity, state.get("floorFolder"))  # the author is asked about its own floor, never the lead's edit of it
+                    if (prior := ws.standing_dispute(identity, state, final=bool(state.get("final")))) is not None:
+                        sys.stdout.write(prior.strip() + "\n" + json.dumps(ws.reply(identity, state), sort_keys=True) + "\n")
+                        return 0
+                elif identity is not None:
+                    state = _next(identity, values[first == "next":], chained=chained)
+                else:
+                    commands = parser()
+                    if first not in next(action.choices for action in commands._actions if isinstance(action, argparse._SubParsersAction)):
+                        raise WorkflowError(f"no workflow command {first!r}: args [] run the pass's next step")
+                    return _dispatch(commands.parse_args(values), evidence_file=evidence_file)
+            if isinstance(state, int):
+                return state
+            final = bool(state.get("final")) or dispute is None and state.get("nextAction") == "final-review"
+            if (code := _consult(identity, state, final, dispute)) or not final:
+                return code
+            first, values, dispute, chained = "next", [], None, True
     except (RepoIdentityError, LedgerError, WorkflowError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
