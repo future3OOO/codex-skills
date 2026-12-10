@@ -707,7 +707,7 @@ def read_folder(identity: RepoIdentity, versions: tuple[str, ...]):
     return folder, errors, probes, manifest
 
 
-def _named_probes(identity: RepoIdentity, words: list[str], probes: dict, *, direct: bool = False) -> set[str]:
+def _named_probes(identity: RepoIdentity, words: list[str], probes: dict) -> set[str]:
     """Probe files a command names directly or by a directory holding them, as written in the folder or laid over."""
     matched: set[str] = set()
     for word in words:
@@ -718,9 +718,9 @@ def _named_probes(identity: RepoIdentity, words: list[str], probes: dict, *, dir
             path = os.path.normpath(path).removeprefix(FOLDER + "/") if path else ""
             if path in probes:
                 matched.add(path)
-            elif not direct and path not in ("", ".", FOLDER):
+            elif path not in ("", ".", FOLDER):
                 matched.update(name for name in probes if name.startswith(path + "/"))
-            elif not direct and path in (".", FOLDER):
+            elif path in (".", FOLDER):
                 matched.update(name for name in probes if deep or path == FOLDER or "/" not in name)
     return matched
 
@@ -728,31 +728,6 @@ def _named_probes(identity: RepoIdentity, words: list[str], probes: dict, *, dir
 def _folder_probes(identity: RepoIdentity, folder: str) -> dict[str, tuple[str, str]]:
     return {name: value for name, value in _tree_entries(identity, folder).items()
             if name not in CONTROL and value[0] in {"100644", "100755"}}
-
-
-def standing_lines(identity: RepoIdentity, before: str | None, folder: str | None) -> set[tuple[str, str]]:
-    """The manifest lines of the `before` folder whose probes stand unchanged in `folder`: every line while no probe
-    file differs; else each line naming probe files of which none differs, while each file that differs is directly
-    named by some line (any other is a helper any probe may load: a line's `.` or directory names those too)."""
-    if not before or not folder:
-        return set()
-    was = set(manifest_lines(identity, before)[0])
-    if before == folder:
-        return was
-    old, new = _folder_probes(identity, before), _folder_probes(identity, folder)
-    moved = {name for name in {*old, *new} if old.get(name) != new.get(name)}
-    if not moved:
-        return was
-    all_probes, names, direct = {**old, **new}, {}, set()
-    for line in {*was, *manifest_lines(identity, folder)[0]}:
-        try:
-            words = probe_command(identity, line[1])[0]
-        except ValueError:
-            names[line] = set()
-            continue
-        names[line] = _named_probes(identity, words, all_probes)
-        direct |= _named_probes(identity, words, all_probes, direct=True)
-    return {line for line in was if names[line] and not names[line] & moved} if moved <= direct else set()
 
 
 @comparison_scope()

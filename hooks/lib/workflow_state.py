@@ -15,7 +15,7 @@ from typing import Sequence
 from ._workflow_db import EvidenceWrite, LedgerError, LedgerMutation, WorkflowError, evidence_write, mutation as _ledger_mutation, read_active, read_evidence
 from .case_runner import (
     FOLDER, _MANIFEST, _indexed, _tree_entries, folder_text, folder_tree, judge, manifest_lines, new_folder, remove_execution_tree, restore_floor,
-    scratch_path as scratch_path, standing_lines, store_folder,
+    scratch_path as scratch_path, store_folder,
 )
 from .repo_identity import RepoIdentity
 from .workflow_documents import validate_advisor_projection, validate_design_declaration
@@ -495,8 +495,8 @@ CHANNELS = (
     ("intent", "original request, then the user's instructions after begin: the completeness oracle this pass answers to"),
     ("advisor-projection", "advisor projection (schemaVersion 1)"),
     ("contract", f"{FOLDER}/contract.md as it stands"),
-    ("probes", "each probe's verdict and its run on both versions, with cost, CPU seconds and last output line (one that passes and stands "
-               "as you last judged it: cost and output path only); then the cost line"),
+    ("probes", "each probe's verdict; for one that does not pass, its run on both versions with cost, CPU seconds and output; for one "
+               "that passes, its cost and output path; then the cost line"),
     ("findings", "finding ledger: every recorded claim with its probe or question, its status (a withdrawal with its reason), and whether it is open"),
     ("diff", "the pass's diff of the code (passStartOid^{tree} -> candidate; a deleted file is its header and line count), then of "
              f"{FOLDER}/ since approval"),
@@ -565,15 +565,14 @@ def package(identity: RepoIdentity, role: str, directory: str, *, dispute: str |
               "contract": None if last or dispute is not None else folder_text(identity, "contract.md") or None}
     if final:
         rows = (evidence_document(identity, (state.get("judged") or {}).get("evidence")) or {}).get("rows", ())
-        standing = standing_lines(identity, last["folder"], folder) if last else ()
-        def run(arm, whole):  # a passing run shows its last line too: a runner that selected no test says so there
-            if not whole:
+        def run(arm, passed):  # a probe that passes is its verdict; one that does not shows each run, its last line too
+            if passed:
                 return {key: arm[key] for key in ("cost", "log") if arm.get(key) is not None}
             failed = arm["outcome"] != "passed"
             return {key: arm[key] for key in ("outcome", "exitCode", "cost", "cpuSeconds", "seconds", "result", "error", *(("log",) if failed else ()))
                     if arm.get(key) is not None} | ({"output": arm["output"][-800:]} if failed else _last_line(arm))
         probes = [{"probe": f"{row['kind']}: {row['command']}", **{key: row[key] for key in ("verdict", "version", "why") if key in row},
-                   **{side: run(arm, row["verdict"] != "pass" or (row["kind"], row["command"]) not in standing)
+                   **{side: run(arm, row["verdict"] == "pass")
                       for side, arm in zip(("original", "candidate"), row.get("arms", ()))}} for row in rows]
         original, opened = original_tree(identity, state), open_findings(state)
         if last:

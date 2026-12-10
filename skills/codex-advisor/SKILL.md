@@ -57,7 +57,7 @@ Request approval after implementation and the quality gate, in two looks, each a
 independent checkpoint verifies the candidate by running code rather than trusting the lead's
 verdict. The wrapper sends the recorded original request once, the context
 projection, the current governing-design declaration (a deepened design records as new
-evidence), the contract, each probe's result on both versions, the finding ledger, and one
+evidence), the contract, each probe's result (in full only when it does not pass), the finding ledger, and one
 diff of code and folder, each deleted file as its header and line count.
 The consult runs in the lead checkout with full execution access and its installed estate.
 The wrapper supplies and cleans an original snapshot at passStartOid and a scratch directory
