@@ -71,7 +71,7 @@ For a full project installation:
 ```
 
 Backs up touched paths to `~/.codex-backups/<ts>/`, rsyncs `agents/` (the
-workflow's reviewer role), `hooks/` and `skills/` (excluding tests), copies the
+code reviewer role), `hooks/` and `skills/` (excluding tests), copies the
 global rules, merges `hooks.json` entries,
 and appends `[mcp_servers.gitnexus]` and `[mcp_servers.workflow]` (the
 workflow's blocking tool) to `config.toml` when absent. Codex

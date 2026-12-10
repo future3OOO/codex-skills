@@ -36,7 +36,7 @@ FINDINGS_SHAPE = ('{"findings":[{"claim":"what is wrong, and what decides it","p
 
 
 def findings_document(source: str) -> JsonObject:
-    """A reviewer's or the final advisor's findings, from a path, `-` or inline JSON: each claim with its probe's
+    """The final advisor's findings, from a path, `-` or inline JSON: each claim with its probe's
     command, its decision question, the earlier finding of its own it withdraws, or nothing more (a report line);
     and the path of one repair diff. Every error is returned at once."""
     if source.lstrip().startswith("{"):  # inline: the workflow tool gives a command no stdin

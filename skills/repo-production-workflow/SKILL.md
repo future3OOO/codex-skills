@@ -28,7 +28,7 @@ to wait on or poll.
 - `[]` runs the next step. After `--`, pass only user instructions given after
   `begin`, each line verbatim after `> `.
 - `["dispute", "<text>"]` asks the last judge: the preflight advisor until final
-  review starts, the final advisor after. It is never required.
+  review starts, then the look that asked. It is never required.
 - `["abandon"]` asks the user, through the host, to confirm; the pass ends only when
   they accept.
 
@@ -75,7 +75,7 @@ initial target and coverage surface.
 Derive verification from the user's intended production behavior using
 [Production Code's outcome verification](../production-code/SKILL.md#lowest-cost-implementation-decision).
 The lead owns correctness and performance for every task, through implementation
-and repair; the independent reviewer challenges it. Use the packet to trace affected paths, state skipped and
+and repair; the final advisor's looks challenge it. Use the packet to trace affected paths, state skipped and
 preserved surfaces, and establish review-budget fit.
 
 ### 3. Packet-scoped GitNexus
@@ -99,40 +99,27 @@ machinery the change replaces. Follow TDD's
 judges every probe on both versions and, once all pass, runs the
 typed quality gate. Run the project's own lint, type checks and build as well.
 
-### 6. Delegate code review
+### 6. Final Codex Advisor review
 
-When the reply says `code-review`, delegate immediately and make no other call
-first. Lead self-cleanup and later GitHub review do not replace this step. Use a
-fresh native Codex background delegate (`spawn_agent`, `agent_type=reviewer`,
-`fork_turns="none"`, normal native model selection) in the lead's native task
-checkout. Instruct it to apply `code-review`, which loads the request, contract,
-probe results and diff itself. Wait for it in one `wait_agent` call with
-`timeout_ms` 1800000, without editing the candidate; on timeout, wait again rather
-than re-tasking. Then call `[]`.
+Once every probe and the gate pass, the same `[]` runs the final Codex Advisor in the
+lead checkout as two looks, each a fresh session given the whole change. A look probes,
+records its findings and verdict in one call, and repairs what it finds: its tested
+repair is applied to the checkout, the probes and the gate run again, and the second
+look judges the result. The call returns to the lead only for a failing probe or gate,
+a repair that could not be applied, a look's open question, which an edit or a
+`dispute` answers in that look's session, or a look that judged nothing
+(`context-mismatch`, or no verdict recorded), which `[]` resumes.
 
-The reviewer records its findings and verdict in one call: each finding is a probe
-it wrote into the folder or a decision question, and its tested repair is applied to
-the checkout. It is consulted once. A finding closes when its probe passes, and the
-final advisor's diff covers every later edit; only its own open question returns to
-it, answered in a follow-up task.
-
-### 7. Final Codex Advisor review
-
-`[]` runs the final Codex Advisor in the lead checkout, in one session for the pass.
-It probes, records its findings and verdict in one call, and repairs what it finds: its
-tested repair is applied to the checkout, and the same call reruns the probes and the
-gate. Only its open question, answered by an edit or a `dispute`, returns to the lead.
-
-### 8. Completion
+### 7. Completion
 
 Completion is a state, with no call left: every probe passes, the
 gate passes, no finding is open, and the code and folder are exactly those the final
-advisor judged clean, those its applied repair left, or those on which the lead's
+advisor's second look judged clean, those its applied repair left, or those on which the lead's
 fix closed its last finding. The reply that reaches it says so; open the final report
 with its `finalReportBeginsWith`. Any other edit of code or folder continues the same
-pass and returns to the same final advisor.
+pass and returns to the second look.
 
-### 9. Delivery
+### 8. Delivery
 
 Then commit, push, and open/update the PR when intended for integration, following
 [PR delivery](PR-DELIVERY.md) on the current head. Merge only with explicit

@@ -30,8 +30,8 @@ Preflight records the governing-design declaration: the durable design artifact 
 planned stack, read from the `designPath` that `paths --workflow-id` names; a single-PR
 pass has none and records absence. A design deepened after that consult is carried
 and bound by the next `dispute`, whether or not its probes change.
-Final review reuses that declaration in its own advisor session, which later final
-consults resume. Declare absence rather than
+Final review reuses that declaration in each look's own advisor session, which later
+consults of that look resume. Declare absence rather than
 manufacture a trivial design document. The declaration travels verbatim.
 An architecture choice is settled by evidence, not by the consult.
 
@@ -53,9 +53,9 @@ measurement settles it; the advisor settles the contract in the single preflight
 
 ### `final-review`
 
-Request approval after implementation, the quality gate and native delegate code review. This
-independent checkpoint verifies the candidate by running code rather than trusting the lead
-or delegate verdict. The wrapper sends the recorded original request once, the context
+Request approval after implementation and the quality gate, in two looks, each a fresh session. This
+independent checkpoint verifies the candidate by running code rather than trusting the lead's
+verdict. The wrapper sends the recorded original request once, the context
 projection, the current governing-design declaration (a deepened design records as new
 evidence), the contract, each probe's result on both versions, the finding ledger, and one
 diff of code and folder, each deleted file as its header and line count.

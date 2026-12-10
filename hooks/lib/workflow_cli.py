@@ -13,7 +13,7 @@ import tempfile
 from pathlib import Path
 
 from ._workflow_db import LedgerError, _canonical, history, read_evidence
-from .case_runner import FOLDER, folder_text, folder_tree, restore_floor
+from .case_runner import folder_text, folder_tree, restore_floor
 from .command_runner import emit_json as _emit_json, interruptible, print_output as _print_output
 from .repo_identity import RepoIdentity, RepoIdentityError, resolve_repo_identity
 from .state_prune import prune
@@ -53,7 +53,7 @@ def _repo(command: argparse.ArgumentParser, *, instance: bool = False) -> argpar
 
 def parser() -> argparse.ArgumentParser:
     """Every command but the pass's next step, which takes no word: a lead's begin and abandon (dispute is read by
-    main), the read-only views, and a reviewer's review and record."""
+    main), the read-only views, and the final advisor's record."""
     result = argparse.ArgumentParser(prog="workflow", description=__doc__)
     commands = result.add_subparsers(dest="command", required=True)
 
@@ -74,10 +74,9 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("--fields", nargs="+", help="comma- or space-separated document fields")
     commands.add_parser("prune", help="report or apply workflow-state retirement").add_argument("--apply", action="store_true")
 
-    _repo(commands.add_parser("review", help="a code reviewer's package: the request, contract, probe results, findings and diff"))
-    command = _repo(commands.add_parser("record", help="record a reviewer's verdict, findings and repair in one call",
+    command = _repo(commands.add_parser("record", help="record the final advisor's verdict, findings and repair in one call",
                                         epilog=f"findings: {wd.FINDINGS_SHAPE}", formatter_class=argparse.RawDescriptionHelpFormatter))
-    command.add_argument("--verdict", required=True, help="complete | incomplete (code review); commit-ready | fix-before-commit | context-mismatch (final review)")
+    command.add_argument("--verdict", required=True, help=" | ".join(ws.VERDICTS))
     command.add_argument("--input", default='{"findings": []}', help="FINDINGS.json: a path, - for stdin, or the JSON itself")
     return result
 
@@ -189,8 +188,8 @@ def _consult(identity: RepoIdentity, state: JsonObject, final: bool, dispute: st
 def _next(identity: RepoIdentity, values: list[str], *, chained: bool = False) -> int | JsonObject:
     """The pass's next step, to its end: the context bootstrap, the judgment of every probe with the quality gate
     once it is green, or the state a consult starts from. After `--`, the user's later instructions, each line
-    verbatim after `> `, are kept for every consult and review. `chained`, after a final consult, it takes the step
-    that consult left when no decision is in it: the gate on an applied repair."""
+    verbatim after `> `, are kept for every consult. `chained`, after a final consult, it takes the step that consult
+    left when no decision is in it: the gate on an applied repair, and a look that starts in a new session."""
     lines = [line for value in values[1:] for line in value.splitlines() if line.strip()]
     if values[:1] not in ([], ["--"]) or not all(re.match(r">(?: |$)", line) for line in lines):
         raise WorkflowError("the next step takes no options: args [] run it; after \"--\", only the user's instructions given after begin, "
@@ -202,9 +201,9 @@ def _next(identity: RepoIdentity, values: list[str], *, chained: bool = False) -
         if code := subprocess.run(ws.context_command(identity, state), check=False).returncode:
             return code
     elif state.get("approval"):
-        # a failing probe the final advisor left is the lead's: it is not judged again before the lead's edit
+        # a failing probe the look left is the lead's: it is not judged again before the lead's edit
         state, details = _advance(identity) if not chained or (state.get("judged") or {}).get("green") else (state, {})
-        if state["nextAction"] != "final-review" or chained:
+        if state["nextAction"] != "final-review" or chained and ws.fresh_look(state) is None:
             _emit_json(ws.reply(identity, state, **details))
             return 0
     elif folder_text(identity, "contract.md").strip():
@@ -261,17 +260,6 @@ def _dispatch(args: argparse.Namespace, *, evidence_file: bool = False) -> int:
         _emit_json({**value, "document": document if args.full else _compact({key: item for key, item in document.items() if not fields or key in fields})})
     elif args.command == "abandon":  # the workflow tool asks the user and abandons in its own process; a shell call is refused
         ws.abandon(identity, None)
-    elif args.command == "review":
-        for line in ws.refresh_context(identity):
-            print(line, file=sys.stderr)
-        state, _ = _advance(identity) if bound_state(identity).get("approval") else (bound_state(identity), {})
-        directory = secure_dir(Path(ws.scratch_path(identity, state))) / "review"
-        handed = ws.package(identity, "code-review", str(directory))
-        if not handed["ready"]:
-            raise WorkflowError("this pass gives out no code review: it needs " + "; ".join(handed["missing"]))
-        _emit_json({"package": str(directory), "channels": [{key: channel[key] for key in ("name", "contentPath", "bytes", "description")} for channel in handed["channels"]],
-                    "return": handed["return"], "record": ws.RECORD.format("complete|incomplete"), "findings": wd.FINDINGS_SHAPE,
-                    "probes": f"write each probe as a file under {FOLDER}/ at its repo-relative path; FINDINGS.json and a repair diff go in the package directory"})
     elif args.command == "record":
         result = ws.record_verdict(identity, args.verdict, wd.findings_document(args.input))
         _emit_json(ws.reply(identity, result.pop("state"), **result))

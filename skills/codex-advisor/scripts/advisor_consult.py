@@ -484,9 +484,10 @@ def main(argv: list[str] | None = None) -> int:
                     raise _ConsultError(f"{phase} is not reached: the pass needs " + "; ".join(cp.get("missing", ())))
                 active_wid = str(cp["workflowId"])
                 scratch_dir = str(secure_dir(Path(cp["scratchPath"])))
-                sid_file = sessions_dir / f"{identity.key}-{norm_slug}-{phase}-{active_wid}.{provider}.sid"
+                session = f"{phase}-look{cp['look']}" if final else phase  # each look of the final review is its own session
+                sid_file = sessions_dir / f"{identity.key}-{norm_slug}-{session}-{active_wid}.{provider}.sid"
                 held_file = sid_file.with_suffix(".held")
-                mode = "resume" if sid_file.is_file() and sid_file.stat().st_size > 0 else "create"  # each advisor keeps its one session for the pass
+                mode = "resume" if sid_file.is_file() and sid_file.stat().st_size > 0 else "create"  # each advisor keeps its one session
                 runner = _ProviderSession(provider, args.codex_model, args.codex_effort, sid_file, mode == "create", phase, repo_root, log)
 
                 overlay_header = ""

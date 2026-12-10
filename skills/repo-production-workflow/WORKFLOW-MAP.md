@@ -7,8 +7,7 @@ The [workflow skill](SKILL.md) owns the lead's method and review obligations.
 ## State Interface
 
 Follow each reply's `next` ([the lead's four calls](SKILL.md#the-leads-four-calls)). `status` reports
-current state; `review` supplies a reviewer's package; `evidence` exposes a judgment's
-runs on both versions.
+current state; `evidence` exposes a judgment's runs on both versions.
 
 State records continuity and proof. It never authorizes Git or proves semantic
 completeness. The request and original operations govern preserved behavior.

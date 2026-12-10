@@ -30,10 +30,9 @@ ENDED = {"abandoned"}  # a pass its user dropped; a complete one continues with 
 NO_INSTANCE_ID = "this state predates workflow instance identity and can no longer advance; begin a new workflow"
 SLUG_MISMATCH = "--slug does not match the active workflow"
 INSTANCE_MISMATCH = "--workflow-id does not match the active workflow instance"
-# The one recording call's verdict names its author: the code reviewer, or the final advisor.
-VERDICTS = {"complete": "code-review", "incomplete": "code-review",
-            "commit-ready": "final", "fix-before-commit": "final", "context-mismatch": "final"}
+VERDICTS = ("commit-ready", "fix-before-commit", "context-mismatch")  # the final advisor's one recording call
 RECORD = 'args ["record", "--verdict", "{}", "--input", "FINDINGS.json"]'
+LOOKS = 2  # the final review's fresh advisor sessions, each given the whole change
 
 
 class WorkflowMissing(WorkflowError):
@@ -82,17 +81,27 @@ def _at(identity: RepoIdentity, record: object, candidate: str, folder: str | No
     return isinstance(record, dict) and record.get("folder") == folder and _same_code(identity, record.get("tree"), candidate)
 
 
-def open_findings(state: JsonObject, stage: str | None = None) -> list[JsonObject]:
+def open_findings(state: JsonObject) -> list[JsonObject]:
     """Each finding still open: a question its author has not replaced, or a probe the last judgment did not pass.
     Nothing else closes a finding, and nothing else keeps one open: its probe is a manifest line like any other.
     A finding its author neither withdrew nor replaced is recorded `live`; one that was coverage or a report line, `note`."""
     failing = set((state.get("judged") or {}).get("open", ()))
-    return [entry for entry in state.get("findings", ()) if entry["status"] == "live" and stage in (None, entry["stage"])
+    return [entry for entry in state.get("findings", ()) if entry["status"] == "live"
             and ("decision" in entry or entry.get("probe") in failing)]
 
 
-def _asks(state: JsonObject, stage: str) -> list[JsonObject]:
-    return [entry for entry in open_findings(state, stage) if "decision" in entry]
+def _asks(state: JsonObject) -> list[JsonObject]:
+    return [entry for entry in open_findings(state) if "decision" in entry]
+
+
+def fresh_look(state: JsonObject) -> int | None:
+    """The look a final package starts in a new session: the first, or the next once the current one is done (no
+    question open, and it judged clean, applied its repair, or had its last finding closed by the lead); else None."""
+    final = state.get("final")
+    if final is None:
+        return 1
+    done = not _asks(state) and ("clean" in final or "repair" in final or "settled" in state)
+    return final.get("look", 1) + 1 if done and final.get("look", 1) < LOOKS else None
 
 
 def next_action(identity: RepoIdentity, state: JsonObject, candidate: str, folder: str | None) -> str:
@@ -105,10 +114,11 @@ def next_action(identity: RepoIdentity, state: JsonObject, candidate: str, folde
             and gate.get("valid") and _same_code(identity, gate.get("tree"), candidate)):
         return "tdd"
     final = state.get("final")
-    if final is None:  # the code reviewer is consulted once: only its own open question asks it again
-        return "code-review" if not state.get("review") or _asks(state, "code-review") else "final-review"
-    asks = _asks(state, "final")  # its open question keeps the pass from complete, on the code its applied repair left too
-    if not asks and any(_at(identity, pair, candidate, folder) for pair in (final.get("clean"), final.get("repair"), state.get("settled"))):
+    if final is None:
+        return "final-review"
+    asks = _asks(state)  # its open question keeps the pass from complete, on the code its applied repair left too
+    if not asks and final.get("look", 1) == LOOKS and any(
+            _at(identity, pair, candidate, folder) for pair in (final.get("clean"), final.get("repair"), state.get("settled"))):
         return "complete"
     # a question of the final advisor waits on an edit or a dispute: asking it again on what it judged changes nothing
     return "tdd" if asks and _at(identity, final.get("judged"), candidate, folder) else "final-review"
@@ -342,7 +352,7 @@ def _hold(state: JsonObject, document: JsonObject) -> EvidenceWrite:
     """Make a judgment the pass's last: what replies and the next action read of it. When it closes the final
     advisor's last probe finding with no repair of its applied and the folder as it judged it, this code and folder
     are pinned: the pass is complete on exactly them."""
-    final, before, errors = state.get("final") or {}, open_findings(state, "final"), document["errors"]
+    final, before, errors = state.get("final") or {}, open_findings(state), document["errors"]
     write = evidence_write(state["workflowId"], "judge", document)
     rows = document["rows"]
     failing = [row for row in rows if row["verdict"] != "pass"]
@@ -353,7 +363,7 @@ def _hold(state: JsonObject, document: JsonObject) -> EvidenceWrite:
                        **({"errors": errors} if errors else {}),
                        "failing": [{"probe": f"{row['kind'] or 'probe'}: {row['command']}", "version": row["version"], "why": row["why"], **_last(row)}
                                    for row in failing[:12]]}
-    if (before and not open_findings(state, "final") and document["green"] and "repair" not in final
+    if (before and not open_findings(state) and document["green"] and "repair" not in final
             and document["folder"] == (final.get("judged") or {}).get("folder")):
         state["settled"] = {"tree": document["tree"], "folder": document["folder"]}
     return write
@@ -422,7 +432,7 @@ def standing_dispute(identity: RepoIdentity, state: JsonObject, *, final: bool =
     target = "final" if final else "preflight"
     if last.get("to") != target or not isinstance(last.get("answer"), str) or last.get("lines", 0) != len(state.get("userLines", ())):
         return None
-    if final and (last.get("recorded") != (state.get("final") or {}).get("recorded", 0) or _asks(state, "final")):
+    if final and (last.get("recorded") != (state.get("final") or {}).get("recorded", 0) or _asks(state)):
         return None
     if last.get("tree") != active_candidate_tree(identity) or last.get("folder") != folder_tree(identity):
         return None
@@ -480,7 +490,7 @@ def record_note(identity: RepoIdentity, kind: str, **fields: object) -> JsonObje
     return _live(identity, state)
 
 
-# What a preflight advisor, a code reviewer and the final advisor are given, in prompt order: (name, description).
+# What a preflight advisor and the final advisor's looks are given, in prompt order: (name, description).
 CHANNELS = (
     ("intent", "original request, then the user's instructions after begin: the completeness oracle this pass answers to"),
     ("advisor-projection", "advisor projection (schemaVersion 1)"),
@@ -507,32 +517,31 @@ def _folder_diff(identity: RepoIdentity, before: str | None, after: str | None, 
 
 
 def package(identity: RepoIdentity, role: str, directory: str, *, dispute: str | None = None) -> JsonObject:
-    """What one consult or review reads, written as files under `directory`, and whether the pass has reached it.
-    A reviewer's package covers the code and folder as they stand, which the pass remembers as handed out; its diff
-    starts at approval for a first review and at what its author last judged, its own repair applied, for a return."""
+    """What one consult reads, written as files under `directory`, and whether the pass has reached it. A look's
+    package covers the code and folder as they stand, which the pass remembers as handed out. A look's first package,
+    which starts it in a new session, holds the contract and the diff since approval; a return to the same look
+    holds the diff since what it last judged, its own repair applied."""
     state = _require_state(read_workflow(identity))
     candidate, folder, action, final = active_candidate_tree(identity), folder_tree(identity), state.get("nextAction"), role == "final"
-    reviewing = role != "preflight"
-    last = ((state.get("final") or {}).get("judged") if final else state.get("review")) if reviewing else None
+    look = fresh_look(state) if final and (dispute is None or state.get("final") is None) else None
+    last = (state.get("final") or {}).get("judged") if final and look is None else None
     missing = []
     if state.get("phase") in ENDED or instance_id(state) is None:
         missing.append("an open workflow pass")
-    elif not reviewing:
+    elif not final:
         if dispute is None and action != "preflight" or dispute is not None and (not state.get("approval") or state.get("final")):
             missing.append("the preflight step" if dispute is None else "an approved contract whose final review has not started")
         if not folder_text(identity, "contract.md").strip():
             missing.append(f"{FOLDER}/contract.md: write the required outcomes, what stays and the constraints, then call again")
-    elif not final and state.get("final"):
-        missing.append("a pass whose final review has not started: the final advisor judges every later edit")
-    elif action not in ({"final-review"} if final else {"code-review"}) and not (final and dispute is not None and state.get("final")):
+    elif action != "final-review" and not (dispute is not None and state.get("final")):
         judged = state.get("judged") or {}
-        missing.append(f"a green pass at {'final' if final else 'code'} review (nextAction {action}"
+        missing.append(f"a green pass at final review (nextAction {action}"
                        + ("; " + "; ".join(str(row["probe"]) for row in judged.get("failing", ())) if action == "tdd" and judged.get("failing") else "") + ")")
     evidence_id = state.get("repoContextForgeEvidence")
     graph, projection = evidence_document(identity, evidence_id), None
     if not _own_graph(graph, state.get("slug"), state.get("workflowId")):
         missing.append("advisor projection evidence of this pass")
-    elif reviewing or dispute is None:
+    elif final or dispute is None:
         try:
             projection = graph_projection(identity, graph.get("advisorProjection"), candidate)
         except ValueError as exc:
@@ -540,20 +549,21 @@ def package(identity: RepoIdentity, role: str, directory: str, *, dispute: str |
     result = {"phase": role, "ready": not missing, "missing": missing, "slug": state.get("slug"), "workflowId": state.get("workflowId"),
               "nextAction": action, "passStartOid": state.get("passStartOid"), "activeCandidateTree": candidate,
               "scratchPath": scratch_path(identity, state), "recorded": (state.get("final") or {}).get("recorded", 0), "return": bool(last),
-              "returned": (state.get("advisorPreflight") or {}).get("returned")}
+              "returned": (state.get("advisorPreflight") or {}).get("returned"), "look": look or (state.get("final") or {}).get("look", 1)}
     if missing:
         return result
-    if reviewing:  # the pass remembers what it handed out, so its author copies no id; the first final package starts the final review
-        with _change(identity, f"{role}-package", tree=candidate) as (state, _):
-            state.setdefault("handed", {})[role] = {"tree": candidate, "folder": folder}
-            if final:
-                state.setdefault("final", {"started": True})
+    if final:  # the pass remembers what it handed out, so its author copies no id; a first package starts its look
+        with _change(identity, "final-package", tree=candidate) as (state, _):
+            state["handed"] = {"tree": candidate, "folder": folder}
+            if look is not None:
+                state["final"] = {"look": look, "recorded": result["recorded"]}
+                state.pop("settled", None)
     approved = state.get("approval", {}).get("folder")
     request = (state.get("intent") or "") + ("\n\nThe user's instructions after begin, verbatim:\n" + "\n".join(state["userLines"]) if state.get("userLines") else "")
     # the contract is read once: a return and a dispute read its changes in the folder's diff
     values = {"intent": request or None, "advisor-projection": projection,
               "contract": None if last or dispute is not None else folder_text(identity, "contract.md") or None}
-    if reviewing:
+    if final:
         rows = (evidence_document(identity, (state.get("judged") or {}).get("evidence")) or {}).get("rows", ())
         standing = standing_lines(identity, last["folder"], folder) if last else ()
         def run(arm, whole):  # a passing run shows its last line too: a runner that selected no test says so there
@@ -571,10 +581,8 @@ def package(identity: RepoIdentity, role: str, directory: str, *, dispute: str |
                     + (_pass_diff(identity, last["tree"], candidate) + _folder_diff(identity, last["folder"], folder) or b"no change since what you last judged\n"))
         else:
             diff = _pass_diff(identity, original, candidate) + _folder_diff(identity, approved, folder)
-            if final and (later := _folder_diff(identity, (state.get("review") or {}).get("folder"), folder)):  # the reviewer is not asked again
-                diff += f"{FOLDER}/ as edited after the code review:\n".encode() + later
         values.update(probes={"probes": probes, "cost": (state.get("judged") or {}).get("cost")} if probes else None, diff=diff,
-                      findings=[{key: entry[key] for key in ("id", "stage", "status", "claim", "probe", "decision", "withdrawnReason") if key in entry}
+                      findings=[{key: entry[key] for key in ("id", "status", "claim", "probe", "decision", "withdrawnReason") if key in entry}
                                 | {"open": entry in opened} for entry in state.get("findings", ())])
     elif dispute is not None:
         values["diff"] = _folder_diff(identity, approved, folder)
@@ -589,7 +597,7 @@ def package(identity: RepoIdentity, role: str, directory: str, *, dispute: str |
         if name == "diff" and last:
             description = (f"the whole pass's changed files (numstat), then the diff of the code and of {FOLDER}/ since what you last judged, "
                            f"your repair applied; full diff: git diff {state['passStartOid']} {candidate}")
-        elif name == "diff" and not reviewing:
+        elif name == "diff" and not final:
             description = f"the diff of {FOLDER}/ since your approval"
         path = os.path.join(directory, f"{position}-{name}")
         with open(path, "wb") as handle:
@@ -600,27 +608,24 @@ def package(identity: RepoIdentity, role: str, directory: str, *, dispute: str |
 
 @comparison_scope()
 def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> JsonObject:
-    """The one recording call of both reviewers: every claim with its probe's command or its decision question, a
-    withdrawal of the author's earlier finding, kept with its claim as the reason, and one repair. The folder is
+    """The final advisor's one recording call: every claim with its probe's command or its decision question, a
+    withdrawal of its earlier finding, kept with its claim as the reason, and one repair. The folder is
     judged as it stands by the judge every probe has. A probe not in the manifest takes its kind from its result on
     the original; one that fails on the reviewed tree is a finding, one that passes is coverage. A repair makes
-    every probe pass on the reviewed tree plus its diff, and is then applied to the checkout: the final advisor
-    gives one with a failing probe, or asks its decision question. A rejected call records nothing."""
+    every probe pass on the reviewed tree plus its diff, and is then applied to the checkout: the advisor gives one
+    with a failing probe, or asks its decision question. A rejected call records nothing."""
     if word not in VERDICTS:
-        raise ValueError("--verdict is complete or incomplete for the code reviewer; commit-ready, fix-before-commit or context-mismatch for the final advisor")
-    stage = VERDICTS[word]
-    final, state = stage == "final", bound_state(identity)
-    if not final and state.get("final"):
-        raise WorkflowError("this pass's final review has started, so it takes no code-review verdict: the final advisor judges every later edit")
-    candidate, handed = active_candidate_tree(identity), (state.get("handed") or {}).get(stage)
-    if not handed or handed["tree"] != candidate:
-        raise WorkflowError("the checkout is not the tree of your review package: " + ('args ["review"] gives the current one' if not final else "the lead's next call gives you the current one"))
+        raise ValueError("--verdict is commit-ready, fix-before-commit or context-mismatch")
+    state = bound_state(identity)
+    candidate, handed = active_candidate_tree(identity), state.get("handed")
+    if not handed or handed.get("tree") != candidate:
+        raise WorkflowError("the checkout is not the tree of your review package: the lead's next call gives you the current one")
     recorded = (state.get("final") or {}).get("recorded", 0) + 1
     if word == "context-mismatch":  # it judged nothing: the pass returns to the final review
         with _change(identity, "record-final", tree=candidate) as (state, _):
             state["final"] = {**state["final"], "verdict": word, "recorded": recorded}
         return {"state": _live(identity, state), "recorded": word}
-    mine = [entry for entry in state.get("findings", ()) if entry["stage"] == stage and entry["status"] == "live"]
+    mine = [entry for entry in state.get("findings", ()) if entry["status"] == "live"]
     withdrawn = {item["withdraws"]: item["claim"] for item in document["findings"] if "withdraws" in item}
     errors = [f"withdraws {name}: no open finding of yours has that id" for name in sorted(withdrawn.keys() - {entry["id"] for entry in mine})]
     repair = None
@@ -649,7 +654,7 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
         extra = [(extra_kinds.get(cmd), cmd) for cmd in dict.fromkeys(probes)]
         reviewed = after = _judge(identity, state, candidate, extra=extra)
         rows = {row["command"]: row for row in reviewed["rows"]}
-        check_rows = reviewed["rows"] if word in {"complete", "commit-ready"} or repair is not None else [
+        check_rows = reviewed["rows"] if word == "commit-ready" or repair is not None else [
             rows[cmd] for cmd in dict.fromkeys(probes) if cmd in rows]
         errors += [*reviewed["errors"], *(f"{row['command']}: {row['why']}" for row in check_rows
                                           if row["verdict"] == "incomplete" or row["verdict"] == "fail" and row["version"] == "original")]
@@ -663,10 +668,10 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
             except RuntimeError as exc:
                 errors.append(f"the repair does not apply to the reviewed tree: {exc}")
         asks = [item for item in document["findings"] if "decision" in item]
-        if word in {"complete", "commit-ready"} and (asks or failing and repair is None):
+        if word == "commit-ready" and (asks or failing and repair is None):
             errors.append(f"{word} leaves nothing open, but {len(failing) if repair is None else 0} probe(s) fail on the reviewed tree and {len(asks)} "
-                          f"question(s) are asked: give the repair, or record {'incomplete' if not final else 'fix-before-commit'}")
-        if word in {"incomplete", "fix-before-commit"} and not (failing or asks):
+                          "question(s) are asked: give the repair, or record fix-before-commit")
+        if word == "fix-before-commit" and not (failing or asks):
             errors.append(f"{word} names what is unmet: a probe that fails on the reviewed tree or a decision question")
         if word == "fix-before-commit" and failing and repair is None and not asks:
             errors.append(f"{len(failing)} probe(s) fail on the reviewed tree with no repair: give one cumulative diff that makes every probe pass, "
@@ -691,28 +696,25 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
         repaired = applied == "applied to the checkout"
         left = {**(after if repaired else reviewed), "folder": folder_tree(identity)}  # what this call leaves was judged above
         pair = {"tree": tree, "folder": left["folder"]}
-        with _change(identity, f"record-{stage}", tree=tree) as (state, writes):
+        with _change(identity, "record-final", tree=tree) as (state, writes):
             findings = state.setdefault("findings", [])
-            for entry in findings:  # an author's later record replaces its earlier questions
-                if entry["stage"] == stage and entry["status"] == "live" and ("decision" in entry or entry["id"] in withdrawn):
+            for entry in findings:  # a later record replaces the advisor's earlier questions
+                if entry["status"] == "live" and ("decision" in entry or entry["id"] in withdrawn):
                     entry.update({"status": "withdrawn", "withdrawnReason": withdrawn[entry["id"]]} if entry["id"] in withdrawn else {"status": "replaced"})
-            number = sum(entry["stage"] == stage for entry in findings)
+            number = len(findings)
             for item in document["findings"]:
                 if "withdraws" not in item:
                     number += 1
                     found = "decision" in item or "probe" in item and rows[item["probe"]]["verdict"] != "pass"
-                    findings.append({"id": f"{'F' if final else 'R'}{number}", "stage": stage, **item, "status": "live" if found else "note"})
-            writes += [_hold(state, left), evidence_write(state["workflowId"], f"findings-{stage}", {
+                    findings.append({"id": f"F{number}", **item, "status": "live" if found else "note"})
+            writes += [_hold(state, left), evidence_write(state["workflowId"], "findings-final", {
                 "verdict": word, "findings": document["findings"], "reviewed": handed, "left": pair,
                 **({"repair": repair.decode("utf-8", "replace"), "applied": applied} if repair is not None else {})})]
             repair_err = {"repairError": applied} if applied and not repaired else {}
             state["floorFolder"] = left["folder"]
-            if final:
-                state["final"] = {"started": True, "recorded": recorded, "verdict": word, "judged": pair, **repair_err,
-                                  **({"repair": pair} if repaired else {"clean": pair} if word == "commit-ready" and repair is None else {})}
-                state.pop("settled", None)
-            else:
-                state["review"] = {"verdict": word, **pair, **repair_err}
+            state["final"] = {"look": state["final"].get("look", 1), "recorded": recorded, "verdict": word, "judged": pair, **repair_err,
+                              **({"repair": pair} if repaired else {"clean": pair} if word == "commit-ready" and repair is None else {})}
+            state.pop("settled", None)
         saved = None
     finally:
         if saved is not None and manifest.is_file() and folder_text(identity, "manifest") != saved:
@@ -737,7 +739,7 @@ def _sentence(identity: RepoIdentity, state: JsonObject) -> str:
                 "returned": "The preflight advisor left the folder out of order on the original. "}.get(outage.get("status"), "") + \
             f"For the preflight advisor to write the probes and approve, {again}."
     if action == "tdd":
-        if questions := _asks(state, "final"):
+        if questions := _asks(state):
             return (f"{questions[0]['id']} asks: {questions[0]['decision']} Edit the code and {again}, or answer it with args "
                     '["dispute", "YOUR ANSWER"].')
         candidate, gate = active_candidate_tree(identity), state.get("gate") or {}
@@ -751,10 +753,6 @@ def _sentence(identity: RepoIdentity, state: JsonObject) -> str:
             if gate.get("valid") is False and _same_code(identity, gate.get("tree"), candidate):
                 return f"Repair what the quality gate reports, then {again}."
         return f"To judge the probes and run the quality gate on this code, {again}."
-    if action == "code-review":
-        if questions := _asks(state, "code-review"):
-            return f"Answer {questions[0]['id']} in a follow-up task to the reviewer: {questions[0]['decision']}"
-        return f"Delegate code-review to the pass's reviewer now; once it has recorded its verdict, {again}."
     if action == "final-review":
         return f"For the final advisor's review, {again}."
     return "Nothing is left to call: the pass is complete while this code and folder stand."
@@ -769,10 +767,9 @@ def reply(identity: RepoIdentity, state: JsonObject, **details: object) -> JsonO
     if judged and judged["tree"] == candidate and judged["folder"] == folder_tree(identity):
         result.update({key: judged[key] for key in ("probes", "cost") if key in judged})
         result.update({name: judged[key] for name, key in (("folder", "errors"), ("failing", "failing")) if judged.get(key)})
-    for stage_state in (state.get("final"), state.get("review")):
-        if isinstance(stage_state, dict) and stage_state.get("repairError") and stage_state.get("tree", (stage_state.get("judged") or {}).get("tree")) == candidate:
-            result.setdefault("repair", stage_state["repairError"])
-            break
+    final = state.get("final") or {}
+    if final.get("repairError") and (final.get("judged") or {}).get("tree") == candidate:
+        result["repair"] = final["repairError"]
     if findings := open_findings(state):
         result["findings"] = [{key: entry[key] for key in ("id", "claim", "probe", "decision") if key in entry} for entry in findings]
     if action == "complete":  # the reply that reads complete opens the lead's final report
