@@ -55,14 +55,19 @@ def unreferenced(repo: str) -> list[str]:
             options = {kw.arg: kw.value.value if isinstance(kw.value, ast.Constant) else False
                        for kw in getattr(decorator, "keywords", ())
                        if kw.arg in {"eq", "hash", "repr", "frozen", "unsafe_hash"}}
+            is_field = isinstance(field.value, ast.Call) and (
+                getattr(field.value.func, "id", None) == "field"
+                or getattr(field.value.func, "attr", None) == "field")
             own = {kw.arg: kw.value.value if isinstance(kw.value, ast.Constant) else True for kw in field.value.keywords} \
-                if isinstance(field.value, ast.Call) else {}
+                if is_field else {}
             compared = options.get("eq", True) and "__eq__" not in class_names and own.get("compare", True)
+            ordered = options.get("order") is True and own.get("compare", True) and any(
+                name not in class_names for name in ("__lt__", "__le__", "__gt__", "__ge__"))
             hashed = "__hash__" not in class_names and (
                 options.get("unsafe_hash") is True or options.get("eq", True) and options.get("frozen") is True)
             hashed = hashed and (own.get("compare", True) if own.get("hash") is None else own["hash"])
             shown = options.get("repr", True) and "__repr__" not in class_names and own.get("repr", True)
-            return compared or hashed or shown
+            return compared or ordered or hashed or shown
         return False
     found, fields, registered = [], [], set()
     for path, tree in trees.items():

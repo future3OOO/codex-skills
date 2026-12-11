@@ -403,16 +403,20 @@ def _recover_record(identity: RepoIdentity) -> None:
             return
         except RuntimeError:
             pass
-    if current == saved["tree"]:
-        (Path(identity.root) / FOLDER / "manifest").write_text(saved["manifest"])
-        if scope := _EXECUTION.get():
-            scope["candidates"].pop(identity.root, None)
+    (Path(identity.root) / FOLDER / "manifest").write_text(saved["manifest"])
+    if scope := _EXECUTION.get():
+        scope["candidates"].pop(identity.root, None)
     journal.unlink()
 
 
 def advance(identity: RepoIdentity) -> JsonObject:
     """The lead's run: judge the folder on the candidate and hold the result. A judgment already green on this code
     and folder stands; any other is made again, taking each run it can from the last."""
+    with _flock(repo_state_dir(identity) / "checkout.lock"):
+        return _advance(identity)
+
+
+def _advance(identity: RepoIdentity) -> JsonObject:
     _recover_record(identity)
     state = bound_state(identity)
     restore_floor(identity, state.get("floorFolder"))
@@ -651,6 +655,11 @@ def package(identity: RepoIdentity, role: str, directory: str, *, dispute: str |
 
 @comparison_scope()
 def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> JsonObject:
+    with _flock(repo_state_dir(identity) / "checkout.lock"):
+        return _record_verdict(identity, word, document)
+
+
+def _record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> JsonObject:
     """The final advisor's one recording call: every claim with its probe's command or its decision question, a
     withdrawal of its earlier finding, kept with its claim as the reason, and one repair. The folder is
     judged as it stands by the judge every probe has. A probe not in the manifest takes its kind from its result on

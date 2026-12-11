@@ -44,6 +44,7 @@ STATES = {  # the caller states a floor counts a change's cost in, each as a ref
 }
 _MANIFEST = re.compile(rf"(change|kept|floor\[(?:{'|'.join(STATES)})\] [1-9]\d*(?:\.\d+)?x|n/a\[(?:{'|'.join(STATES)})\]):\s*(\S.*)")
 _COST_VALUE = re.compile(rb"([^\s]+)(?:\s+([A-Za-z][A-Za-z0-9_/-]*))?")
+_MINIMUM_EXCEPTION = re.compile(rf"(?m)^Minimum exception:\s*({'|'.join(STATES)})\s+([1-9]\d*(?:\.\d+)?)x(?:\s|$)")
 
 
 class Unstartable(WorkflowError):
@@ -887,22 +888,24 @@ def restore_floor(identity: RepoIdentity, author_folder: str | None) -> None:
         _write_entry(folder_root, "manifest", "100644", updated.encode())
 
 
-def verdict(kind: str, original: JsonObject, tree: JsonObject) -> JsonObject:
+def verdict(kind: str, original: JsonObject, tree: JsonObject, *, enforce: str | None = None,
+            candidate_only: bool = False) -> JsonObject:
     """The one rule. A `change` probe fails on the original and passes on the tree; a `kept` probe passes on both;
     a `floor[STATE] Nx` probe passes on both, prints its WORKFLOW_COST on both, and counts on the tree, times N, at
     most what it counts on the original, compared exactly; a printed WORKFLOW_RESULT is the same on both; a run that
-    timed out or was killed for memory decides nothing.
+    timed out or was killed for memory decides nothing. A new entry runs the candidate only; a contract minimum
+    exception replaces N with its measured achievable bound.
     `version` names the side a verdict other than pass comes from: the original's makes a probe unfit for approval."""
     for version, arm in (("original", original), ("candidate", tree)):
         if arm["outcome"] == "incomplete":
             return {"verdict": "incomplete", "version": version, "why": "did not finish: " + str(arm.get("error") or "it ran past its limit")}
         if arm.get("protocolError"):
             return {"verdict": "fail", "version": version, "why": "prints an " + arm["protocolError"]}
-    if (original["outcome"] == "passed") == (kind == "change"):
+    if not candidate_only and (original["outcome"] == "passed") == (kind == "change"):
         return {"verdict": "fail", "version": "original", "why": "passes on the original: a change probe fails there" if kind == "change"
                 else f"fails on the original: a {kind.partition('[')[0]} probe passes on both versions"}
     floor = is_floor(kind)
-    if floor and "cost" not in original:
+    if floor and not candidate_only and "cost" not in original:
         return {"verdict": "fail", "version": "original", "why": "prints no WORKFLOW_COST on the original: a floor counts both versions"}
     if tree["outcome"] != "passed":
         return {"verdict": "fail", "version": "candidate", "why": "fails on the candidate"}
@@ -912,9 +915,11 @@ def verdict(kind: str, original: JsonObject, tree: JsonObject) -> JsonObject:
     if "result" in original and (found := _difference(original["result"], tree["result"])):
         return {"verdict": "fail", "version": "candidate", "why": "WORKFLOW_RESULT differs at " + found}
     if floor:
-        multiple = kind[kind.index(" ") + 1:-1]
+        multiple = (enforce or kind[kind.index(" ") + 1:-1]).removesuffix("x")
         if "cost" not in tree:
             return {"verdict": "fail", "version": "candidate", "why": "prints no WORKFLOW_COST on the candidate"}
+        if candidate_only:
+            return {"verdict": "pass"}
         if str(original.get("costUnit") or "") != str(tree.get("costUnit") or ""):
             return {"verdict": "fail", "version": "candidate", "why": "WORKFLOW_COST units differ: "
                     f"original {original.get('costUnit') or 'unitless'}, candidate {tree.get('costUnit') or 'unitless'}"}
@@ -967,6 +972,8 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
     name it or name no probe file). A floor's runs come last, one at a time."""
     scope, versions = _EXECUTION.get(), tuple(dict.fromkeys((original, tree)))
     folder, errors, probes, manifest = read_folder(identity, versions)
+    contract = folder_text(identity, "contract.md")
+    exceptions = dict(_MINIMUM_EXCEPTION.findall(contract))
     rows = [{"kind": kind, "command": command} for kind, command in manifest]
     listed = {line for _, line in manifest}
     for command in extra:
@@ -1028,8 +1035,11 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
         arms = [{**pending[key].result(), "key": key, "folder": folder} if key in pending else known[key] for key in row.pop("keys")]
         if row["kind"] is None and arms[0]["outcome"] != "incomplete":
             row["kind"] = "kept" if arms[0]["outcome"] == "passed" else "change"
+        floor = is_floor(row["kind"] or "")
+        state_name = _state(row["kind"]) if floor else None
         row.update(arms=arms, **({"verdict": "fail", "version": "original", "why": NAMES_NONE} if row["kind"] == "change" and not named
-                                 else verdict(row["kind"], *arms)))
+                                 else verdict(row["kind"], *arms, enforce=exceptions.get(state_name),
+                                              candidate_only=floor and "New entry:" in contract)))
     cost = _cost(rows)
     return {**document, "cost": cost, "approvable": all(row["verdict"] == "pass" or row["version"] == "candidate" for row in rows),
             "green": all(row["verdict"] == "pass" for row in rows)}
