@@ -136,6 +136,7 @@ def begin(identity: RepoIdentity, slug: str, intent: str = "") -> JsonObject:
              "passStartOid": head, "intent": intent, "phase": "active", "repoContextForge": "pending",
              "createdAt": now, "updatedAt": now}
     with _flock(repo_state_dir(identity) / "checkout.lock"):
+        _recover_record(identity)  # resolve the old pass before replacing its state and archiving its manifest
         with _ledger_mutation(identity, expected_candidate_tree=active_candidate_tree(identity)) as transaction:
             previous = instance_id(transaction.state or {})
             transaction.append(state, "begin", activate=True)
@@ -672,7 +673,6 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
     journal = repo_state_dir(identity) / "record-final.json"
     journal_doc = {"workflowId": state["workflowId"], "recorded": state.get("final", {}).get("recorded", 0),
                    "tree": candidate, "manifest": saved}
-    atomic_write_bytes(journal, json.dumps(journal_doc).encode())
     mine = [entry for entry in state.get("findings", ()) if entry["status"] == "live"]
     withdrawn = {item["withdraws"]: item["claim"] for item in document["findings"] if "withdraws" in item}
     errors = [f"withdraws {name}: no open finding of yours has that id" for name in sorted(withdrawn.keys() - {entry["id"] for entry in mine})]
@@ -682,7 +682,6 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
         if path.is_file() and not path.is_relative_to(identity.root):
             repair = path.read_bytes().rstrip(b"\n") + b"\n"
             journal_doc["repair"] = repair.decode("utf-8", "replace")
-            atomic_write_bytes(journal, json.dumps(journal_doc).encode())
         else:
             errors.append(f"the repair is no diff file outside the checkout: {document['repair']}")
     tagged = {}  # a look's floor, by the state whose line it replaces in place
@@ -704,6 +703,7 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
     kept = saved.splitlines()
     lines = [tagged.get(_state(found[1]), line) if found else line for line in kept
              if not ((found := _MANIFEST.fullmatch(line.strip())) and found[2].strip() in gone and _state(found[1]) not in tagged)]
+    atomic_write_bytes(journal, json.dumps(journal_doc).encode())
     try:
         if lines != kept:  # a withdrawn probe or a state's new floor updates the manifest; a rejected call puts it back
             manifest.write_text("".join(line + "\n" for line in lines))
@@ -788,8 +788,7 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
     finally:
         if saved is not None and manifest.is_file() and folder_text(identity, "manifest") != saved:
             manifest.write_text(saved)
-        if journal.is_file() and saved is not None:
-            journal.unlink()
+        journal.unlink(missing_ok=True)
     return {"state": _live(identity, state), "recorded": word, **({"repair": applied} if applied else {}),
             "coverage": [command for command in dict.fromkeys(probes) if rows[command]["verdict"] == "pass"]}
 
