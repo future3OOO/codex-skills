@@ -51,7 +51,8 @@ def unreferenced(repo: str) -> list[str]:
         for decorator in node.decorator_list:
             if "dataclass" not in ast.unparse(decorator):
                 continue
-            options = {kw.arg: ast.literal_eval(kw.value) for kw in getattr(decorator, "keywords", ()) if kw.arg in {"eq", "hash"}}
+            options = {kw.arg: kw.value.value if isinstance(kw.value, ast.Constant) else False
+                       for kw in getattr(decorator, "keywords", ()) if kw.arg in {"eq", "hash"}}
             return options.get("eq", True) or options.get("hash") is True
         return False
     found, fields, registered = [], [], set()
