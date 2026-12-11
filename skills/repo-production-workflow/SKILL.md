@@ -88,7 +88,10 @@ AGENTS.md's GitNexus checks on what the packet's rows leave unanswered.
 
 ### 4. Contract and preflight
 
-Write `.workflow-probes/contract.md` with `production-preflight`, then call `[]`.
+Write `.workflow-probes/contract.md` with `production-preflight`, then call `[]`. Where the
+change serves a command a user runs, give it on a line `User operation: COMMAND`: the workflow
+runs it once (unpinned, cut at 30 s, its writes kept off the checkout) and shows the advisors
+each program's share of its CPU, which gates nothing.
 The preflight advisor investigates the same operation with full access, writes the
 probes (including each state's floor) and replies with its design and settled readings.
 The workflow judges the folder on the original and approves a manifest of probes in

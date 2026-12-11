@@ -420,11 +420,12 @@ def _after(previous, identity, state, command, timeout, environment, cancel, mem
 _CPU_SUPERVISOR = '''import ctypes,json,os,re,signal,sys,time
 if ctypes.CDLL(None,use_errno=True).prctl(36,1,0,0,0):
     raise OSError(ctypes.get_errno(),"cannot supervise case descendants")
-ctrl=int(sys.argv[1]);share=int(sys.argv[2]);over=0;session=re.compile(sys.argv[3])
+ctrl=int(sys.argv[1]);share=int(sys.argv[2]);over=0;session=re.compile(sys.argv[3]);limit=float(sys.argv[4])
+root=os.getcwd();hz=os.sysconf("SC_CLK_TCK");seen={};cut=0;end=time.monotonic()+limit if limit else float("inf")
 pid=os.fork()
 if pid==0:
     os.close(ctrl)
-    os.execv(sys.argv[4],sys.argv[4:])
+    os.execv(sys.argv[5],sys.argv[5:])
 def owned():
     found=[os.getpid()]
     for parent in found:
@@ -449,6 +450,18 @@ def charged(pids,*sources):
     return total*1024
 def calls(path):
     with open(path) as handle: return sum(int(line.split()[1]) for line in handle if line.startswith("sysc"))
+def shown(word,cwd):
+    path=os.path.normpath(os.path.join(cwd,word))
+    return "./"+os.path.relpath(path,root) if path.startswith(root+"/") and os.path.exists(path) else word
+def sample(pids):
+    for child in pids:
+        try:
+            with open(f"/proc/{child}/stat") as handle: fields=handle.read().rsplit(")",1)[1].split()
+            with open(f"/proc/{child}/cmdline") as handle: words=handle.read().split("\\0")
+            cwd=os.readlink(f"/proc/{child}/cwd")
+        except OSError: continue
+        name=" ".join(shown(word,cwd) for word in [words[0],*[word for word in words[1:] if word[:1] not in ("","-")][:1]]) if words[0] else ""
+        seen[child]=(name or seen.get(child,("",))[0],(int(fields[11])+int(fields[12]))/hz)
 def logging(pids):
     for child in pids:
         try: descriptors=os.listdir(f"/proc/{child}/fd")
@@ -460,18 +473,20 @@ def logging(pids):
                     if flags&os.O_ACCMODE!=os.O_RDONLY: return True
             except (OSError,IndexError,ValueError): continue
 def check(signum,frame):
-    global over,session
+    global over,session,cut,end
     started=time.monotonic()
     pids=owned()
     if session and logging(pids):
         os.write(ctrl,b"S\\n");session=None
     if not over and charged(pids,cheap)>share and (used:=charged(pids,("smaps_rollup",("Pss_Anon:","SwapPss:")),cheap))>share: over=used
-    for child in pids if over else ():
+    if limit: sample(pids)
+    if started>=end: cut=1;end=float("inf")
+    for child in pids if over or cut else ():
         try: os.kill(child,signal.SIGKILL)
         except ProcessLookupError: pass
-    signal.setitimer(signal.ITIMER_REAL,max(.1,50*(time.monotonic()-started)))
+    signal.setitimer(signal.ITIMER_REAL,min(max(.02 if limit else .1,50*(time.monotonic()-started)),max(.001,end-time.monotonic())))
 signal.signal(signal.SIGALRM,check)
-signal.setitimer(signal.ITIMER_REAL,.1)
+signal.setitimer(signal.ITIMER_REAL,.02 if limit else .1)
 cpu=0.;status=None
 while True:
     try: child,result,usage=os.wait4(-1,0)
@@ -479,8 +494,10 @@ while True:
     cpu+=usage.ru_utime+usage.ru_stime
     if child==pid: status=os.waitstatus_to_exitcode(result)
 signal.setitimer(signal.ITIMER_REAL,0)
+programs={}
+for name,seconds in seen.values(): programs[name]=programs.get(name,0)+seconds
 # the reaped tree's read and write calls: this process's with its children's, less its own, of which two read the first file
-os.write(ctrl,json.dumps([cpu,over,2+calls("/proc/self/io")-calls("/proc/thread-self/io")]).encode()+b"\\n")
+os.write(ctrl,json.dumps([cpu,over,2+calls("/proc/self/io")-calls("/proc/thread-self/io"),sorted(programs.items(),key=lambda item:-item[1])[:8],cut]).encode()+b"\\n")
 os.close(ctrl)
 if status<0:
     if status!=-signal.SIGKILL: signal.signal(-status,signal.SIG_DFL)
@@ -544,7 +561,9 @@ def _protocol(raw: bytes, stderr: bytes) -> JsonObject:
 
 
 def _execute_case(identity: RepoIdentity, root: Path, command: list[str], timeout: float, environment: dict[str, str],
-                  cancel, memory: int, objects, *, overlay=None) -> JsonObject:
+                  cancel, memory: int, objects, *, overlay=None, profile: bool = False) -> JsonObject:
+    """One run of `command` on `root`. A `profile` run is cut by its own supervisor at `timeout` whatever it does,
+    and holds what its programs spent until then."""
     with ExitStack() as resources:
         base = overlay["scratch"] if overlay else Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="workflow-proof-", dir="/tmp")))
         private_tmp = base / "tmp"
@@ -600,18 +619,21 @@ def _execute_case(identity: RepoIdentity, root: Path, command: list[str], timeou
         stop = SimpleNamespace(is_set=should_stop)
         try:
             raw, err, code, timed_out = _run([*binding, "--chdir", identity.root, "--", sys.executable, "-I", "-S", "-c", _CPU_SUPERVISOR,
-                                              str(ctrl_w), str(memory), SESSION_LOG.pattern, *actual],
-                                             snapshot, max(timeout, SESSION_SECONDS), env=runner_env, cancel=stop, split=True, pass_fds=(ctrl_w,))
+                                              str(ctrl_w), str(memory), SESSION_LOG.pattern, str(timeout if profile else 0), *actual],
+                                             snapshot, timeout + 1 if profile else max(timeout, SESSION_SECONDS), env=runner_env,
+                                             cancel=cancel if profile else stop, split=True, pass_fds=(ctrl_w,))
         finally:
             os.close(ctrl_w)
             drain()
             os.close(ctrl_r)
         lines = [line for line in buf.splitlines() if line and line != b"S"]
-        cpu, over, calls = json.loads(lines[-1]) if lines else (None, 0, None)
-        outcome = "incomplete" if timed_out or over else "passed" if code == 0 else "failed"
+        cpu, over, calls, programs, cut = json.loads(lines[-1]) if lines else (None, 0, None, [], 0)
+        outcome = "incomplete" if timed_out or over or cut else "passed" if code == 0 else "failed"
         output = join_streams(raw, err)
         arm = {"outcome": outcome, "exitCode": code, "timedOut": timed_out, "seconds": round(time.perf_counter() - started, 3),
                "cpuSeconds": cpu, "ioCalls": calls, "output": _tail(output)[-OUTPUT_KEPT:], **_protocol(raw, err)}
+        if profile:
+            arm.update(programs=programs, cut=bool(cut))
         if over:
             arm["error"] = f"memory: the run held {over >> 20} MB over its {memory >> 20} MB share"
         if saw_session:
@@ -622,6 +644,36 @@ def _execute_case(identity: RepoIdentity, root: Path, command: list[str], timeou
                 kept.write_bytes(output)
             arm["log"] = str(kept)
         return arm
+
+
+@comparison_scope()
+def operation_share(identity: RepoIdentity, contract: str) -> str:
+    """One line for the advisors on where the contract's `User operation: COMMAND` spends its CPU, by program: a
+    program of the checkout shows as `./…`, any other is none of the product's. The command runs once, unpinned,
+    over an overlay of the checkout, and is cut at the case limit with the shares seen until then. Empty without
+    such a line; a command that cannot run says so. It decides nothing."""
+    if not (found := re.search(r"^User operation:[ \t]*(\S.*)$", contract, re.M)):
+        return ""
+    try:
+        words, environment = probe_command(identity, found[1].strip())
+        _require_overlay(_executable(identity, "bwrap", environment))
+        with tempfile.TemporaryDirectory(prefix="case-", dir="/tmp") as directory:
+            scratch = Path(directory)
+            for name in ("upper", "work"):
+                (scratch / name).mkdir()
+            arm = _execute_case(identity, scratch / "upper", words, MAX_CASE_SECONDS, environment, _EXECUTION.get()["cancel"], _memory_available(), (),
+                                overlay={"lower": identity.root, "work": scratch / "work", "scratch": scratch}, profile=True)
+    except (ValueError, WorkflowError, OSError) as exc:
+        return f"User operation share: not measured ({exc})\n"
+    if arm["ioCalls"] is None:
+        return "User operation share: not measured (the run ended without its report)\n"
+    total = max(arm["cpuSeconds"], sum(seconds for _, seconds in arm["programs"]))
+    names = [(" ".join(name.split()), seconds) for name, seconds in arm["programs"]]
+    shares = [f"{name if len(name) <= 80 else name[:39] + '…' + name[-40:]} {seconds / total:.0%}" for name, seconds in names if total]
+    other = 1 - sum(seconds for _, seconds in arm["programs"]) / total if total else 1
+    ended = f"cut at {MAX_CASE_SECONDS:g} s" if arm["cut"] else f"exit {arm['exitCode']} in {arm['seconds']} s"
+    return (f"User operation share (run once, unpinned; {ended}; CPU {total:.2f} s; ioCalls {arm['ioCalls']}; `./` is the checkout): "
+            + "; ".join([*shares, f"other {other:.0%}"]) + "\n")
 
 
 def _indexed(identity: RepoIdentity, tree: str, *steps: tuple[tuple[str, ...], bytes | None]) -> str:

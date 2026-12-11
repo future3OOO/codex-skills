@@ -14,8 +14,8 @@ from typing import Sequence
 
 from ._workflow_db import EvidenceWrite, LedgerError, LedgerMutation, WorkflowError, evidence_write, mutation as _ledger_mutation, read_active, read_evidence
 from .case_runner import (
-    FOLDER, _MANIFEST, _indexed, _state, _tree_entries, folder_text, folder_tree, is_floor, judge, manifest_lines, new_folder, remove_execution_tree,
-    restore_floor, scratch_path as scratch_path, standing_lines, store_folder,
+    FOLDER, _MANIFEST, _indexed, _state, _tree_entries, folder_text, folder_tree, is_floor, judge, manifest_lines, new_folder, operation_share,
+    remove_execution_tree, restore_floor, scratch_path as scratch_path, standing_lines, store_folder,
 )
 from .repo_identity import RepoIdentity
 from .workflow_documents import validate_advisor_projection, validate_design_declaration
@@ -494,7 +494,7 @@ def record_note(identity: RepoIdentity, kind: str, **fields: object) -> JsonObje
 CHANNELS = (
     ("intent", "original request, then the user's instructions after begin: the completeness oracle this pass answers to"),
     ("advisor-projection", "advisor projection (schemaVersion 1)"),
-    ("contract", f"{FOLDER}/contract.md as it stands"),
+    ("contract", f"{FOLDER}/contract.md as it stands, then, when it names a `User operation:` command, each program's share of that command's CPU"),
     ("probes", "each probe's verdict and its run on both versions, with cost, ioCalls (the read and write calls of its whole process tree), "
                "CPU seconds and last output line (one that passes and stands as you last judged it: cost and output path only); then the cost line"),
     ("findings", "finding ledger: every recorded claim with its probe or question, its status (a withdrawal with its reason), and whether it is open"),
@@ -561,8 +561,10 @@ def package(identity: RepoIdentity, role: str, directory: str, *, dispute: str |
     approved = state.get("approval", {}).get("folder")
     request = (state.get("intent") or "") + ("\n\nThe user's instructions after begin, verbatim:\n" + "\n".join(state["userLines"]) if state.get("userLines") else "")
     # the contract is read once: a return and a dispute read its changes in the folder's diff
-    values = {"intent": request or None, "advisor-projection": projection,
-              "contract": None if last or dispute is not None else folder_text(identity, "contract.md") or None}
+    contract = None if last or dispute is not None else folder_text(identity, "contract.md") or None
+    if contract and (share := operation_share(identity, contract)):
+        contract += "\n" * (not contract.endswith("\n")) + share
+    values = {"intent": request or None, "advisor-projection": projection, "contract": contract}
     if final:
         rows = (evidence_document(identity, (state.get("judged") or {}).get("evidence")) or {}).get("rows", ())
         standing = standing_lines(identity, last["folder"], folder) if last else ()
