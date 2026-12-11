@@ -14,7 +14,7 @@ from typing import Sequence
 
 from ._workflow_db import EvidenceWrite, LedgerError, LedgerMutation, WorkflowError, evidence_write, mutation as _ledger_mutation, read_active, read_evidence
 from .case_runner import (
-    FOLDER, _MANIFEST, _indexed, _state, _tree_entries, folder_text, folder_tree, is_floor, judge, manifest_lines, new_folder, operation_share,
+    FOLDER, _MANIFEST, _indexed, _state, _tree_entries, bound_declarations, folder_text, folder_tree, is_floor, judge, manifest_lines, new_folder, operation_share,
     remove_execution_tree, restore_floor, scratch_path as scratch_path, standing_lines, store_folder,
 )
 from .repo_identity import RepoIdentity
@@ -348,7 +348,7 @@ def _last(row: JsonObject) -> JsonObject:
     arms = row.get("arms")
     if not arms:
         return {}
-    arm = arms[row.get("version") == "candidate"]
+    arm = arms[-1 if row.get("version") == "candidate" else 0]
     return {"exit": arm["exitCode"], **_last_line(arm), **({"log": arm["log"]} if arm.get("log") else {})}
 
 
@@ -455,6 +455,8 @@ def _runnable_unchanged(identity: RepoIdentity, approved_folder: str | None, cur
         return True
     approved = _tree_entries(identity, approved_folder)
     current = _tree_entries(identity, current_folder)
+    if approved.get("contract.md") != current.get("contract.md") and bound_declarations(identity, approved) != bound_declarations(identity, current):
+        return False
     approved = {name: value for name, value in approved.items() if name != "contract.md"}
     current = {name: value for name, value in current.items() if name != "contract.md"}
     return "manifest" in approved and current == approved
@@ -621,7 +623,7 @@ def package(identity: RepoIdentity, role: str, directory: str, *, dispute: str |
                     if arm.get(key) is not None} | ({"output": arm["output"][-800:]} if failed else _last_line(arm))
         probes = [{"probe": f"{row['kind']}: {row['command']}", **{key: row[key] for key in ("verdict", "version", "why") if key in row},
                    **{side: run(arm, row["verdict"] != "pass" or (row["kind"], row["command"]) not in standing)
-                      for side, arm in zip(("original", "candidate"), row.get("arms", ()))}} for row in rows]
+                      for side, arm in zip(("candidate",) if len(row.get("arms", ())) == 1 else ("original", "candidate"), row.get("arms", ()))}} for row in rows]
         original, opened = original_tree(identity, state), open_findings(state)
         if last:
             diff = (_git(identity, "diff", "--numstat", original, candidate) + _folder_diff(identity, approved, folder, "--numstat")

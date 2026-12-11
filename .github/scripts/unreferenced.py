@@ -54,7 +54,7 @@ def unreferenced(repo: str) -> list[str]:
                 continue
             options = {kw.arg: kw.value.value if isinstance(kw.value, ast.Constant) else False
                        for kw in getattr(decorator, "keywords", ())
-                       if kw.arg in {"eq", "hash", "repr", "frozen", "unsafe_hash"}}
+                       if kw.arg in {"eq", "order", "repr", "frozen", "unsafe_hash"}}
             is_field = isinstance(field.value, ast.Call) and (
                 getattr(field.value.func, "id", None) == "field"
                 or getattr(field.value.func, "attr", None) == "field")

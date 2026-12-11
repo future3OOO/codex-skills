@@ -44,7 +44,14 @@ STATES = {  # the caller states a floor counts a change's cost in, each as a ref
 }
 _MANIFEST = re.compile(rf"(change|kept|floor\[(?:{'|'.join(STATES)})\] [1-9]\d*(?:\.\d+)?x|n/a\[(?:{'|'.join(STATES)})\]):\s*(\S.*)")
 _COST_VALUE = re.compile(rb"([^\s]+)(?:\s+([A-Za-z][A-Za-z0-9_/-]*))?")
-_MINIMUM_EXCEPTION = re.compile(rf"(?m)^Minimum exception:\s*({'|'.join(STATES)})\s+([1-9]\d*(?:\.\d+)?)x(?:\s|$)")
+_MULTIPLE = r"[1-9]\d*(?:\.\d+)?"
+_MINIMUM_EXCEPTION = re.compile(rf"Minimum exception:[ \t]*({'|'.join(STATES)}) +({_MULTIPLE}) *x +\(MIN +({_MULTIPLE})x, +MAX +({_MULTIPLE})x?\)")
+_NEW_ENTRY = re.compile(r"New entry:[ \t]+\S.*")
+
+
+def _floor_declarations(contract: str) -> list[str]:
+    return [line for line in contract.splitlines() if _NEW_ENTRY.fullmatch(line) or _MINIMUM_EXCEPTION.fullmatch(line)]
+
 
 
 class Unstartable(WorkflowError):
@@ -109,6 +116,12 @@ def _reader(identity: RepoIdentity):
     if scope["reader"] is None:
         scope["reader"] = scope["resources"].enter_context(blob_reader(Path(identity.root)))
     return scope["reader"]
+
+
+@comparison_scope()
+def bound_declarations(identity: RepoIdentity, entries: dict[str, tuple[str, str]]) -> list[str]:
+    entry = entries.get("contract.md")
+    return _floor_declarations(_reader(identity)(entry[1]).decode("utf-8", "replace")) if entry else []
 
 
 def _tool_input(name: str) -> tuple:
@@ -871,6 +884,13 @@ def restore_floor(identity: RepoIdentity, author_folder: str | None) -> None:
             data = read(oid)
             if not target.is_file() or target.is_symlink() or target.read_bytes() != data or bool(target.stat().st_mode & 0o111) != (mode == "100755"):
                 _write_entry(folder_root, name, mode, data)
+    approved = bound_declarations(identity, _tree_entries(identity, author_folder))
+    contract = folder_text(identity, "contract.md")
+    present = _floor_declarations(contract)
+    if present != approved:
+        text = "".join(line for line in contract.splitlines(keepends=True) if line.rstrip("\r\n") not in present)
+        _write_entry(folder_root, "contract.md", "100644", (text + ("\n" if text and not text.endswith("\n") else "")
+                     + "".join(line + "\n" for line in approved)).encode())
     current = folder_text(identity, "manifest")
     lines = current.splitlines()
     matches = [_MANIFEST.fullmatch(line.strip()) for line in lines]
@@ -888,7 +908,7 @@ def restore_floor(identity: RepoIdentity, author_folder: str | None) -> None:
         _write_entry(folder_root, "manifest", "100644", updated.encode())
 
 
-def verdict(kind: str, original: JsonObject, tree: JsonObject, *, enforce: str | None = None,
+def verdict(kind: str, original: JsonObject | None, tree: JsonObject, *, enforce: str | None = None,
             candidate_only: bool = False) -> JsonObject:
     """The one rule. A `change` probe fails on the original and passes on the tree; a `kept` probe passes on both;
     a `floor[STATE] Nx` probe passes on both, prints its WORKFLOW_COST on both, and counts on the tree, times N, at
@@ -896,29 +916,33 @@ def verdict(kind: str, original: JsonObject, tree: JsonObject, *, enforce: str |
     timed out or was killed for memory decides nothing. A new entry runs the candidate only; a contract minimum
     exception replaces N with its measured achievable bound.
     `version` names the side a verdict other than pass comes from: the original's makes a probe unfit for approval."""
+    if candidate_only:
+        original = None
     for version, arm in (("original", original), ("candidate", tree)):
+        if arm is None:
+            continue
         if arm["outcome"] == "incomplete":
             return {"verdict": "incomplete", "version": version, "why": "did not finish: " + str(arm.get("error") or "it ran past its limit")}
         if arm.get("protocolError"):
             return {"verdict": "fail", "version": version, "why": "prints an " + arm["protocolError"]}
-    if not candidate_only and (original["outcome"] == "passed") == (kind == "change"):
+    if original is not None and (original["outcome"] == "passed") == (kind == "change"):
         return {"verdict": "fail", "version": "original", "why": "passes on the original: a change probe fails there" if kind == "change"
                 else f"fails on the original: a {kind.partition('[')[0]} probe passes on both versions"}
     floor = is_floor(kind)
-    if floor and not candidate_only and "cost" not in original:
+    if floor and original is not None and "cost" not in original:
         return {"verdict": "fail", "version": "original", "why": "prints no WORKFLOW_COST on the original: a floor counts both versions"}
     if tree["outcome"] != "passed":
         return {"verdict": "fail", "version": "candidate", "why": "fails on the candidate"}
-    if ("result" in original) != ("result" in tree):
+    if original is not None and ("result" in original) != ("result" in tree):
         return {"verdict": "fail", "version": "candidate", "why": "WORKFLOW_RESULT is printed on one version only, the "
                 + ("original" if "result" in original else "candidate") + ": print what both versions keep before asserting what changes"}
-    if "result" in original and (found := _difference(original["result"], tree["result"])):
+    if original is not None and "result" in original and (found := _difference(original["result"], tree["result"])):
         return {"verdict": "fail", "version": "candidate", "why": "WORKFLOW_RESULT differs at " + found}
     if floor:
         multiple = (enforce or kind[kind.index(" ") + 1:-1]).removesuffix("x")
         if "cost" not in tree:
             return {"verdict": "fail", "version": "candidate", "why": "prints no WORKFLOW_COST on the candidate"}
-        if candidate_only:
+        if original is None:
             return {"verdict": "pass"}
         if str(original.get("costUnit") or "") != str(tree.get("costUnit") or ""):
             return {"verdict": "fail", "version": "candidate", "why": "WORKFLOW_COST units differ: "
@@ -936,13 +960,15 @@ def _format_count(value: float, unit: str = "") -> str:
 
 def _cost(rows: list[JsonObject]) -> JsonObject:
     """Each probe's work count on both versions, reported in manifest order: a floor under its state and the multiple it must meet."""
-    measured = [row for row in rows if len(arms := row.get("arms", ())) == 2 and all("cost" in arm for arm in arms)]
+    measured = [row for row in rows if (arms := row.get("arms")) and all("cost" in arm for arm in arms)]
     if not measured:
         return {}
     def format_row(row: JsonObject) -> str:
         arms, floor = row["arms"], is_floor(row["kind"] or "")
         pair = tuple(arm["cost"] for arm in arms)
         units = tuple(str(arm.get("costUnit") or "") for arm in arms)
+        if len(arms) == 1:
+            return f"{row['kind']}: new entry, now {_format_count(pair[0], units[0])}"
         summary = f"original {_format_count(pair[0], units[0])}, now {_format_count(pair[1], units[1])}" + (f" ({pair[0] / pair[1]:.3g}x)" if pair[1] else "")
         return f"{row['kind'] if floor else row['command']}: {summary}" if floor or len(measured) > 1 else summary
     return {"line": "; ".join(map(format_row, measured))}
@@ -973,7 +999,12 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
     scope, versions = _EXECUTION.get(), tuple(dict.fromkeys((original, tree)))
     folder, errors, probes, manifest = read_folder(identity, versions)
     contract = folder_text(identity, "contract.md")
-    exceptions = dict(_MINIMUM_EXCEPTION.findall(contract))
+    declarations = _floor_declarations(contract)
+    new_entry = any(_NEW_ENTRY.fullmatch(line) for line in declarations)
+    if new_entry and any(kind.startswith("n/a[") for kind, _ in _manifest(identity)[2]):
+        errors.append("a new entry needs a measured floor for every state, including stored size")
+    exceptions = {(state, Decimal(minimum)): achievable for line in declarations if (match := _MINIMUM_EXCEPTION.fullmatch(line))
+                  for state, achievable, minimum, maximum in [match.groups()] if Decimal(achievable) <= Decimal(maximum) < Decimal(minimum)}
     rows = [{"kind": kind, "command": command} for kind, command in manifest]
     listed = {line for _, line in manifest}
     for command in extra:
@@ -1000,12 +1031,13 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
         except (ValueError, Unstartable) as exc:
             row.update(verdict="fail", version="original", why=str(exc))
             continue
-        row["keys"] = [hashlib.sha256(json.dumps([version, words, MAX_CASE_SECONDS, rests]).encode()).hexdigest() for version in (original, tree)]
-        runs.append((row, words, environment))
+        sides = (tree,) if new_entry and is_floor(row["kind"] or "") else (original, tree)
+        row["keys"] = [hashlib.sha256(json.dumps([version, words, MAX_CASE_SECONDS, rests]).encode()).hexdigest() for version in sides]
+        runs.append((row, words, environment, sides))
     # a floor's runs, whichever line asks for them, by the key that shares a run: they come last, each with no run beside it
-    serial = {key for row, _, _ in runs if is_floor(row["kind"] or "") for key in row["keys"]}
-    for row, words, environment in sorted(runs, key=lambda run: not serial.isdisjoint(run[0]["keys"])):
-        for key, version in zip(row["keys"], (original, tree)):
+    serial = {key for row, _, _, _ in runs if is_floor(row["kind"] or "") for key in row["keys"]}
+    for row, words, environment, sides in sorted(runs, key=lambda run: not serial.isdisjoint(run[0]["keys"])):
+        for key, version in zip(row["keys"], sides):
             if key in pending or _reusable(identity, known.get(key), version, original, folder, probes, words):
                 continue
             state = _prepared_tree(identity, scope, laid[version], version, probes)
@@ -1038,8 +1070,8 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
         floor = is_floor(row["kind"] or "")
         state_name = _state(row["kind"]) if floor else None
         row.update(arms=arms, **({"verdict": "fail", "version": "original", "why": NAMES_NONE} if row["kind"] == "change" and not named
-                                 else verdict(row["kind"], *arms, enforce=exceptions.get(state_name),
-                                              candidate_only=floor and "New entry:" in contract)))
+                                 else verdict(row["kind"], arms[0] if len(arms) == 2 else None, arms[-1],
+                                              enforce=exceptions.get((state_name, Decimal(row["kind"].split()[1][:-1]))) if floor else None)))
     cost = _cost(rows)
     return {**document, "cost": cost, "approvable": all(row["verdict"] == "pass" or row["version"] == "candidate" for row in rows),
             "green": all(row["verdict"] == "pass" for row in rows)}
