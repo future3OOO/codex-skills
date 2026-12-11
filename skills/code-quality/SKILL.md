@@ -31,7 +31,7 @@ work may use `n/a[STATE]: MEASURED REASON`. Missing states/multiples refuse.
 No original entry: `New entry: WHOLE ENTRY` in `contract.md`; retain all floors,
 measure the candidate per state plus stored size.
 
-Stop only when flat/sublinear unused/unchanged and no measured avoidable term remains; otherwise set
+Stop at flat/sublinear or linear validation when no measured avoidable term remains; otherwise set
 `M = original / (candidate - measured avoidable term)` (zero denominator: `M = original + 1`) and repair. Minima remain.
 The advisor owns design over draft limits/schema. Only authors edit
 floors. An unmeasured dispute warns and raises N tenfold (`100x → 1000x`);
@@ -39,12 +39,12 @@ ordinary unmeasured preflight stays at the minimum. Cost findings stay open as
 their state's failing floor, not fractions, passing probes or questions.
 
 Rank behavior, operational cost, then simplicity.
-Help/comments/annotations lower bytes, not work.
+Unprocessed help/comments/annotations save bytes, not work.
 
 ## Principles
 
-1. **Minimal whole-system cost.** Reach the floor, leave no avoidable work;
-   remove obsolete code; avoid one-off wrappers and speculative options.
+1. **Minimal whole-system cost.** Reach the floor; remove obsolete code;
+   no one-off wrappers or speculative options.
 2. **No duplicate behavior.** Reuse the owner; implement behavior once;
    consolidate only genuinely shared logic.
 3. **Direct flow.** Explicit I/O, transitions and control; no avoidable hops,
