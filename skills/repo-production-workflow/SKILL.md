@@ -52,13 +52,15 @@ is edited in place, and each review's diff covers the folder like code.
   project's own test runner. A probe's path is its own: no existing file's.
 - `manifest`: one line per probe. `change: COMMAND` fails on the original and passes
   on the candidate; it names a probe file or its directory. `kept: COMMAND` passes on
-  both and may run tracked tests. `floor: COMMAND` must pass on the candidate
-  (original may pass or fail) and belongs to its author.
+  both and may run tracked tests. `floor[STATE]: COMMAND` must pass on the candidate
+  (original may pass or fail) and belongs to its author. Each of the four states
+  (`first`, `repeat`, `edit`, `stored`, which `code-quality` defines) takes exactly one
+  line: its floor, or `n/a[STATE]: MEASURED REASON`, which is never run.
 
 A probe prints `WORKFLOW_RESULT=<JSON>` for what both versions keep, before asserting
 what changes: the two values must be equal. A floor probe prints one
 `WORKFLOW_COST=<count>` (with an optional unit word); nothing is timed. An approved
-`floor:` is mandatory implementation work for the lead, never a report line, never waived
+floor is mandatory implementation work for the lead, never a report line, never waived
 on functional-only requests, and never repaired by the preflight advisor. A
 run that times out (30 s; 300 s for one that writes a real model session log) or is
 killed for memory decides nothing.
@@ -87,7 +89,7 @@ AGENTS.md's GitNexus checks on what the packet's rows leave unanswered.
 
 Write `.workflow-probes/contract.md` with `production-preflight`, then call `[]`.
 The preflight advisor investigates the same operation with full access, writes the
-probes (including `floor:` probes) and replies with its design and settled readings.
+probes (including each state's floor) and replies with its design and settled readings.
 The workflow judges the folder on the original and approves a manifest of probes in
 order there, whatever the reply says. The lead builds to the approved folder and its floor.
 

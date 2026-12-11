@@ -14,8 +14,8 @@ from typing import Sequence
 
 from ._workflow_db import EvidenceWrite, LedgerError, LedgerMutation, WorkflowError, evidence_write, mutation as _ledger_mutation, read_active, read_evidence
 from .case_runner import (
-    FOLDER, _MANIFEST, _indexed, _tree_entries, folder_text, folder_tree, judge, manifest_lines, new_folder, remove_execution_tree, restore_floor,
-    scratch_path as scratch_path, standing_lines, store_folder,
+    FOLDER, _MANIFEST, _indexed, _state, _tree_entries, folder_text, folder_tree, is_floor, judge, manifest_lines, new_folder, remove_execution_tree,
+    restore_floor, scratch_path as scratch_path, standing_lines, store_folder,
 )
 from .repo_identity import RepoIdentity
 from .workflow_documents import validate_advisor_projection, validate_design_declaration
@@ -635,27 +635,38 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
             repair = path.read_bytes().rstrip(b"\n") + b"\n"
         else:
             errors.append(f"the repair is no diff file outside the checkout: {document['repair']}")
+    tagged = {}  # a look's floor, by the state whose line it replaces in place
+    for item in document["findings"]:  # a probe given as its manifest line is its command
+        if found := _MANIFEST.fullmatch(item.get("probe", "").strip()):
+            kind, cmd = found[1], found[2].strip()
+            if kind.startswith("n/a"):
+                errors.append(f"finding probe cannot be {kind}: an n/a line is never executed")
+            elif is_floor(kind):
+                state_name = _state(kind)
+                if state_name in tagged:
+                    errors.append(f"findings declare {state_name} more than once: a state takes one line")
+                tagged[state_name] = f"{kind}: {cmd}"
+            item["probe"] = cmd
     if errors:
         raise ValueError("; ".join(errors))
-    extra_kinds = {}
-    for item in document["findings"]:  # a probe given as its manifest line is its command
-        if found := _MANIFEST.fullmatch(item.get("probe", "")):
-            item["probe"] = found[2].strip()
-            if found[1] == "floor":
-                extra_kinds[item["probe"]] = "floor"
     probes = [item["probe"] for item in document["findings"] if "probe" in item]
     gone = {entry["probe"] for entry in mine if entry["id"] in withdrawn and "probe" in entry}
     manifest, saved = Path(identity.root) / FOLDER / "manifest", folder_text(identity, "manifest")
-    kept = [line for line in saved.splitlines() if not ((found := _MANIFEST.fullmatch(line.strip())) and found[2].strip() in gone)]
-    lines = [f"floor: {found[2].strip()}" if (found := _MANIFEST.fullmatch(line.strip())) and found[1] != "floor" and found[2].strip() in extra_kinds else line for line in kept]
+    kept = saved.splitlines()
+    lines = [tagged.get(_state(found[1]), line) if found else line for line in kept
+             if not ((found := _MANIFEST.fullmatch(line.strip())) and found[2].strip() in gone and _state(found[1]) not in tagged)]
     try:
-        if gone or lines != kept:  # a withdrawn or floor-upgraded probe updates the manifest; a rejected call puts it back
+        if lines != kept:  # a withdrawn probe or a state's new floor updates the manifest; a rejected call puts it back
             manifest.write_text("".join(line + "\n" for line in lines))
-        extra = [(extra_kinds.get(cmd), cmd) for cmd in dict.fromkeys(probes)]
+        extra = list(dict.fromkeys(probes))
         reviewed = after = _judge(identity, state, candidate, extra=extra)
-        rows = {row["command"]: row for row in reviewed["rows"]}
+        rows = {}
+        for row in reviewed["rows"]:  # a command that runs for several states is judged by one that does not pass
+            if rows.setdefault(row["command"], row)["verdict"] == "pass":
+                rows[row["command"]] = row
+        probe_set = set(probes)
         check_rows = reviewed["rows"] if word == "commit-ready" or repair is not None else [
-            rows[cmd] for cmd in dict.fromkeys(probes) if cmd in rows]
+            row for row in reviewed["rows"] if row["command"] in probe_set]
         errors += [*reviewed["errors"], *(f"{row['command']}: {row['why']}" for row in check_rows
                                           if row["verdict"] == "incomplete" or row["verdict"] == "fail" and row["version"] == "original")]
         failing = [row for row in reviewed["rows"] if row["verdict"] != "pass"]
@@ -743,7 +754,7 @@ def _sentence(identity: RepoIdentity, state: JsonObject) -> str:
             return (f"{questions[0]['id']} asks: {questions[0]['decision']} Edit the code and {again}, or answer it with args "
                     '["dispute", "YOUR ANSWER"].')
         candidate, gate = active_candidate_tree(identity), state.get("gate") or {}
-        failing_floor = not judged.get("green") and any(row.get("probe", "").startswith("floor:") for row in judged.get("failing", ()))
+        failing_floor = not judged.get("green") and any(is_floor(row.get("probe", "")) for row in judged.get("failing", ()))
         if failing_floor and (judged.get("tree") == candidate
                               or (disputes := state.get("disputes")) and disputes[-1].get("stands") and disputes[-1].get("tree") == candidate):
             return f"The floor is unchanged — the pass is not blocked; the code must change to meet it, then {again}."

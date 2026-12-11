@@ -76,4 +76,5 @@ If transport is genuinely unavailable, record the preflight result as
 review. No nonce, skip file, stamp, attestation, or audited exception authorizes
 completion.
 
-A finding closes when its probe passes; cost findings are failing `floor:` probes.
+A finding closes when its probe passes; a cost finding is a failing `floor[STATE]:` probe,
+which takes its state's manifest line.

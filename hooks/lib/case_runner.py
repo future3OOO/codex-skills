@@ -34,12 +34,28 @@ FOLDER = ".workflow-probes"
 CONTROL = (".gitignore", "contract.md", "manifest")  # the folder's own files, never laid over a version
 OUTPUT_KEPT = 4000  # characters of a run's output a judgment keeps; a failing run's whole output is its log
 NAMES_NONE = f"names no file in {FOLDER}/: a change probe runs the same probe code on both versions"
-_MANIFEST = re.compile(r"(change|kept|floor):\s*(\S.*)")
+STATES = {  # the caller states a floor counts a change's cost in, each as a refused manifest is told it
+    "first": "the first call in a fresh process, with any refresh or validation the caller runs on each call",
+    "repeat": "later calls in one process on distinct inputs, wherever the public interface allows them",
+    "edit": "the first call after one stored input changes, which takes effect while unchanged inputs are reused, "
+            "and the call after it with nothing changed",
+    "stored": "the exact logical bytes (st_size) of the store the change writes",
+}
+_MANIFEST = re.compile(rf"(change|kept|(?:floor|n/a)\[(?:{'|'.join(STATES)})\]):\s*(\S.*)")
 _COST_VALUE = re.compile(rb"([^\s]+)(?:\s+([A-Za-z][A-Za-z0-9_/-]*))?")
 
 
 class Unstartable(WorkflowError):
     """A probe command the runner cannot start by its words alone."""
+
+
+def is_floor(kind: str) -> bool:
+    return kind.startswith("floor")
+
+
+def _state(kind: str) -> str | None:
+    """The state a `floor[STATE]` or `n/a[STATE]` kind declares."""
+    return kind[kind.index("[") + 1:kind.index("]")] if "[" in kind else None
 
 
 def scratch_path(identity: RepoIdentity, state: JsonObject | None = None) -> str | None:
@@ -507,7 +523,7 @@ def _protocol(raw: bytes, stderr: bytes) -> JsonObject:
             if field == "result":
                 fields[field] = json.loads(text)
             elif sum(stream.count(b"\n" + name) + stream.startswith(name) for stream in (raw, stderr)) > 1:
-                fields["protocolError"] = "invalid WORKFLOW_COST: more than one in a run, where each measured cost takes its own `floor:` command"
+                fields["protocolError"] = "invalid WORKFLOW_COST: more than one in a run, where each measured cost takes its own `floor[STATE]:` command"
             else:
                 matched = _COST_VALUE.fullmatch(text)
                 if not matched:
@@ -660,10 +676,11 @@ def folder_text(identity: RepoIdentity, name: str) -> str:
         return ""
 
 
-def manifest_lines(identity: RepoIdentity, folder: str | None = None) -> tuple[list[tuple[str, str]], list[str]]:
-    """The manifest's probes in order, each its kind and command, and the lines that are neither: of the folder as it
-    stands, or of a stored `folder`."""
-    probes, others = [], []
+def _manifest(identity: RepoIdentity, folder: str | None = None) -> tuple[list[tuple[str, str]], list[str], list[tuple[str, str]]]:
+    """The manifest of the folder as it stands, or of a stored `folder`: its probes in order, each its kind and
+    command; the lines that are no manifest line; and the lines that declare a state, each its kind and text: a floor,
+    which is a probe too, or an `n/a` with its measured reason, which is never run."""
+    probes, others, declared = [], [], []
     if folder is None:
         text = folder_text(identity, "manifest")
     else:
@@ -671,10 +688,19 @@ def manifest_lines(identity: RepoIdentity, folder: str | None = None) -> tuple[l
         text = _reader(identity)(entry[1]).decode("utf-8", "replace") if entry else ""
     for line in map(str.strip, text.splitlines()):
         if found := _MANIFEST.fullmatch(line):
-            probes.append((found[1], found[2].strip()))
+            entry = (found[1], found[2].strip())
+            if "[" in found[1]:
+                declared.append(entry)
+            if not found[1].startswith("n/a"):
+                probes.append(entry)
         elif line:
             others.append(line)
-    return probes, others
+    return probes, others, declared
+
+
+def manifest_lines(identity: RepoIdentity, folder: str | None = None) -> tuple[list[tuple[str, str]], list[str]]:
+    """The manifest's probes in order, each its kind and command, and the lines that are no manifest line."""
+    return _manifest(identity, folder)[:2]
 
 
 def read_folder(identity: RepoIdentity, versions: tuple[str, ...]):
@@ -691,8 +717,14 @@ def read_folder(identity: RepoIdentity, versions: tuple[str, ...]):
             probes[name] = (mode, oid)
     if folder_text(identity, ".gitignore").strip() != "*":
         errors.append(f"{FOLDER}/.gitignore must hold only `*`, which keeps the folder out of Git")
-    manifest, others = manifest_lines(identity)
-    errors += [f"manifest line is no probe (change: COMMAND, kept: COMMAND or floor: COMMAND): {line}" for line in others]
+    manifest, others, declared = _manifest(identity)
+    errors += ["manifest line is no probe (change: COMMAND, kept: COMMAND, floor[STATE]: COMMAND or n/a[STATE]: MEASURED REASON; "
+               f"STATE is {', '.join(STATES)}): {line}" for line in others]
+    stated = [_state(kind) for kind, _ in declared]
+    errors += [f"manifest declares {state} more than once: a state takes one line" for state in STATES if stated.count(state) > 1]
+    if missing := [state for state in STATES if state not in stated]:
+        errors.append(f"manifest declares no cost for {', '.join(missing)}: each state takes one `floor[STATE]` or `n/a[STATE]` line. "
+                      + "; ".join(f"{state}: {text}" for state, text in STATES.items()))
     paths = sorted({str(path) for name in probes for path in (PurePosixPath(name), *PurePosixPath(name).parents)} - {"."})
     for position, version in enumerate(versions if paths else ()):
         owner = "a candidate file with other content" if position else "a file of the original"
@@ -757,15 +789,21 @@ def standing_lines(identity: RepoIdentity, before: str | None, folder: str | Non
 
 @comparison_scope()
 def restore_floor(identity: RepoIdentity, author_folder: str | None) -> None:
-    """Put back every `floor:` line and each probe file its command names from `author_folder` into `.workflow-probes/`."""
+    """Put back from `author_folder` into `.workflow-probes/` each state's line, a floor or an `n/a`, and each probe
+    file a floor's command names. A line returns in place where the manifest declares its state, or runs its floor's
+    command as another kind while the state is gone; else at the end."""
     folder_root = Path(identity.root) / FOLDER
     if not author_folder or author_folder == folder_tree(identity) or not folder_root.is_dir() or folder_root.is_symlink():
         return
-    floors = [command for kind, command in manifest_lines(identity, author_folder)[0] if kind == "floor"]
-    if not floors:
+    declared = _manifest(identity, author_folder)[2]
+    if not declared:
         return
-    author_probes, read = _folder_probes(identity, author_folder), _reader(identity)
-    for command in floors:
+    author_probes, read, author, runs = _folder_probes(identity, author_folder), _reader(identity), {}, {}
+    for kind, command in declared:
+        author[_state(kind)] = f"{kind}: {command}"
+        if not is_floor(kind):
+            continue
+        runs.setdefault(command, []).append(_state(kind))
         try:
             words, _ = probe_command(identity, command)
         except ValueError:
@@ -775,14 +813,19 @@ def restore_floor(identity: RepoIdentity, author_folder: str | None) -> None:
             data = read(oid)
             if not target.is_file() or target.is_symlink() or target.read_bytes() != data or bool(target.stat().st_mode & 0o111) != (mode == "100755"):
                 _write_entry(folder_root, name, mode, data)
-    current, floor_set, kept_lines, seen = folder_text(identity, "manifest"), set(floors), [], set()
-    for line in current.splitlines():
-        if (found := _MANIFEST.fullmatch(line.strip())) and (cmd := found[2].strip()) in floor_set:
-            if cmd not in seen:
-                kept_lines.append(f"floor: {cmd}"); seen.add(cmd)
-        else:
+    current = folder_text(identity, "manifest")
+    lines = current.splitlines()
+    matches = [_MANIFEST.fullmatch(line.strip()) for line in lines]
+    states = [found and _state(found[1]) for found in matches]
+    stated, kept_lines, seen = set(states), [], set()
+    for line, found, state in zip(lines, matches, states):
+        if found and state is None and (floors := runs.get(found[2].strip())):  # a floor's command, run as another kind
+            state = next((state for state in floors if state not in stated | seen), "")
+        if state is None:
             kept_lines.append(line)
-    updated = "".join(line + "\n" for line in [*kept_lines, *(f"floor: {cmd}" for cmd in floors if cmd not in seen)])
+        elif state and state not in seen:
+            kept_lines.append(author.get(state, line)); seen.add(state)
+    updated = "".join(line + "\n" for line in [*kept_lines, *(line for state, line in author.items() if state not in seen)])
     if updated != current:
         _write_entry(folder_root, "manifest", "100644", updated.encode())
 
@@ -797,7 +840,7 @@ def verdict(kind: str, original: JsonObject, tree: JsonObject) -> JsonObject:
             return {"verdict": "incomplete", "version": version, "why": "did not finish: " + str(arm.get("error") or "it ran past its limit")}
         if arm.get("protocolError"):
             return {"verdict": "fail", "version": version, "why": "prints an " + arm["protocolError"]}
-    if kind != "floor" and (original["outcome"] == "passed") == (kind == "change"):
+    if not is_floor(kind) and (original["outcome"] == "passed") == (kind == "change"):
         return {"verdict": "fail", "version": "original", "why": "passes on the original: a change probe fails there" if kind == "change"
                 else "fails on the original: a kept probe passes on both versions"}
     if tree["outcome"] != "passed":
@@ -856,11 +899,10 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
     folder, errors, probes, manifest = read_folder(identity, versions)
     rows = [{"kind": kind, "command": command} for kind, command in manifest]
     listed = {line for _, line in manifest}
-    for item in extra:
-        kind, command = item if isinstance(item, tuple) else (None, item)
+    for command in extra:
         if command not in listed:
             listed.add(command)
-            rows.append({"kind": kind, "command": command})
+            rows.append({"kind": None, "command": command})
     document = {"original": original, "tree": tree, "folder": folder, "errors": errors, "rows": rows}
     # what a run rests on in its checkout: the version, and each probe file beside it
     laid = {version: hashlib.sha256(json.dumps([version, sorted(probes.items())]).encode()).hexdigest() for version in versions}

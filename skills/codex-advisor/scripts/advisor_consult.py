@@ -209,7 +209,7 @@ def estate_main(argv: list[str] | None = None) -> int:
 _FOLDER = (
     f"Probes in {FOLDER}/ at repo-relative paths, one `manifest` line each: "
     "`change: COMMAND` fails original, passes candidate; `kept: COMMAND` passes both; "
-    "`floor: COMMAND` passes on candidate (original may pass or fail). "
+    "`floor[STATE]: COMMAND` passes on candidate (original may pass or fail); each STATE (`first`, `repeat`, `edit`, `stored`) takes exactly one line, its floor or `n/a[STATE]: MEASURED REASON`. "
     "Print WORKFLOW_RESULT=<JSON> for kept outputs only (no counts/timings) before asserts; `change` names a probe file or directory. "
     "Each command runs from the root of a clean checkout of tracked files with the probes laid in (of untracked files only dependencies "
     "installed at the root remain; /tmp is private) and prints at most one `WORKFLOW_COST=<count>`. "
@@ -223,14 +223,14 @@ _PREFLIGHT = (
     "Bind kept outputs through the printed `WORKFLOW_RESULT=<JSON>` the engine compares, with no stored copy of original outputs. "
     "In a `change:` probe assert only what changes; keep every other check where the original runs it at approval. "
     "For every guard, branch or value the design deletes or stops reading, bind in a `kept:` probe each other outcome it decides in the original.\n"
-    "Stay brief: profile once, write compact functional and `floor:` probes, verify once. "
+    "Stay brief: profile once, write compact functional and `floor[STATE]:` probes, verify once. "
     "Original is a baseline, never the target. Measure the operation as its production callers run it: their entry, arguments and state, from a fresh process. "
     "Attribute the dominant work to its cause — removing a smaller or unrelated term never excuses leaving the dominant cost. "
     "Measure real-size inputs at two scales (both active content and unused state) "
     "in exact runtime/tooling or boundary counters (profiler calls/ops, allocations, store/content reads, footprint; no private helpers, never ban library calls), "
     "separating setup from hot distinct-input calls after warmup (no input-keyed cache). "
     "Eliminate every avoidable class (repeated store reads allowing a constant-cost freshness check, unused-data growth allowing modest margin, extra passes/rescans, per-item allocations): "
-    "set `floor:` ceilings on total work/scaling strictly below original waste at minimum needed work (unless none remains). "
+    "set `floor[STATE]:` ceilings on total work/scaling strictly below original waste at minimum needed work (unless none remains). "
     "Print `WORKFLOW_COST=<count>`. Reply briefly with design and baseline vs floor counts."
 )
 _DISPUTE = (
@@ -512,7 +512,7 @@ def main(argv: list[str] | None = None) -> int:
                         call = RECORD.format("commit-ready|fix-before-commit|context-mismatch")
                         call = f"the workflow tool's run with {call}" if provider == "codex" else f"`{SCRIPT_DIR.parents[1]}/repo-production-workflow/scripts/workflow.py` with {call}"
                         hdr = f"{_FINAL_BASE}\nRecording call, which returns its result: {call}\nFINDINGS.json: {FINDINGS_SHAPE}\n\n=== This consult: " + (
-                            "a return review\nJudge what changed since you last judged, open findings and any dispute. Enforce the `code-quality` rubric's dispute rule: keep each cost finding open as a failing `floor:` probe (replacing any question or diagnostic) unless a counter-measurement disproves it. Reuse current proof."
+                            "a return review\nJudge what changed since you last judged, open findings and any dispute. Enforce the `code-quality` rubric's dispute rule: keep each cost finding open as a failing `floor[STATE]:` probe (replacing any question or diagnostic) unless a counter-measurement disproves it. Reuse current proof."
                             if cp["return"] else "the first final review\nJudge the whole change.")
                     parts = [
                         f"=== {hdr}\n\n=== Advisor checkpoint binding\nworkflowId: {active_wid}\nphase: {phase}\nnextAction: {cp.get('nextAction')}\npassStartOid: {cp.get('passStartOid')}\nactiveCandidateTree: {cp.get('activeCandidateTree')}\n",
