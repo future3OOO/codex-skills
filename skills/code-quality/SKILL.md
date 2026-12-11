@@ -5,8 +5,7 @@ description: Apply the seven quality principles when choosing the first design f
 
 # Code Quality Rubric
 
-This skill owns the seven quality principles below; `production-code` adds
-execution procedure without redefining them.
+This skill defines the seven principles; `production-code` adds execution procedure.
 
 Judge code the change edits or its requested operation runs through. Cite the
 diff, contract and concrete proof. The Hard Production Invariants govern proof, risk and root-cause rules.
