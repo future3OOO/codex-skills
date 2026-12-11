@@ -401,8 +401,11 @@ def _recover_record(identity: RepoIdentity) -> None:
             (Path(identity.root) / FOLDER / "manifest").write_text(saved["manifest"])
             journal.unlink()
             return
-        except RuntimeError:
-            pass
+        except RuntimeError as exc:
+            (Path(identity.root) / FOLDER / "manifest").write_text(saved["manifest"])
+            if scope := _EXECUTION.get():
+                scope["candidates"].pop(identity.root, None)
+            raise WorkflowError("interrupted repair still needs reversal; recovery journal retained") from exc
     (Path(identity.root) / FOLDER / "manifest").write_text(saved["manifest"])
     if scope := _EXECUTION.get():
         scope["candidates"].pop(identity.root, None)

@@ -998,8 +998,7 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
     name it or name no probe file). A floor's runs come last, one at a time."""
     scope, versions = _EXECUTION.get(), tuple(dict.fromkeys((original, tree)))
     folder, errors, probes, manifest = read_folder(identity, versions)
-    contract = folder_text(identity, "contract.md")
-    declarations = _floor_declarations(contract)
+    declarations = bound_declarations(identity, _tree_entries(identity, folder)) if folder else []
     new_entry = any(_NEW_ENTRY.fullmatch(line) for line in declarations)
     if new_entry and any(kind.startswith("n/a[") for kind, _ in _manifest(identity)[2]):
         errors.append("a new entry needs a measured floor for every state, including stored size")
