@@ -332,6 +332,7 @@ class _ProviderSession:
     def ask(self, prompt_text: str, out_file: Path) -> str:
         if self.provider == "codex":
             p_args = ["exec", *(["resume", self.sid] if self.resumed else []), "--model", self.model, "-c", 'sandbox_mode="danger-full-access"',
+                      *(("-c", f'model_provider="{provider_name}"') if (provider_name := os.environ.get("CODEX_ADVISOR_MODEL_PROVIDER")) else ()),
                       *(("-c", f"model_reasoning_effort={self.effort}") if self.effort else ()), "-"]
         else:
             p_args = ["-p", "--resume" if self.resumed else "--session-id", self.sid, "--dangerously-skip-permissions",
