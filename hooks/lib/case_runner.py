@@ -301,7 +301,7 @@ def _finish_kept_trees():
     for state in _EXECUTION.get()["sources"].values():
         cache = state["cache"]
         primer = state.get("primer", state) if state["wait"] else state
-        if not cache or primer.get("result", {}).get("timedOut", False) or not primer.get("restored"):
+        if not cache or primer.get("result", {}).get("timedOut", False) or (state["wait"] and not primer.get("restored")):
             continue
         try:
             first = next((seconds for initial, seconds in state["times"] if initial), None)

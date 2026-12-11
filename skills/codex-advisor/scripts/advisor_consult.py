@@ -505,7 +505,8 @@ def main(argv: list[str] | None = None) -> int:
                     else:
                         call = RECORD.format("commit-ready|fix-before-commit|context-mismatch")
                         call = (f"the workflow tool's run with {call}" if provider == "codex" else
-                                f"`python3 {SCRIPT_DIR.parents[1]}/repo-production-workflow/scripts/workflow.py record --verdict <commit-ready|fix-before-commit|context-mismatch> --input FINDINGS.json`")
+                                f"`python3 {shlex.quote(str(SCRIPT_DIR.parents[1] / 'repo-production-workflow/scripts/workflow.py'))} "
+                                "record --verdict <commit-ready|fix-before-commit|context-mismatch> --input FINDINGS.json`")
                         hdr = f"{_FINAL_BASE}\nRecording call, which returns its result: {call}\nFINDINGS.json: {FINDINGS_SHAPE}\n\n=== This consult: " + (
                             "a return review\nJudge what changed since you last judged, open findings and any dispute. Enforce the `code-quality` rubric's dispute rule: keep each cost finding open as a failing `floor[STATE] Nx:` probe (replacing any question or diagnostic) unless a counter-measurement disproves it. Reuse current proof."
                             if cp["return"] else "the first final review\nJudge the whole change.")
@@ -548,6 +549,9 @@ def main(argv: list[str] | None = None) -> int:
                                 state = record_note(identity, "dispute", text=args.dispute, to="final", answer=answer.strip()[:2000])
                         break
                     except (WorkflowError, LedgerError, RepoIdentityError, ValueError, OSError) as exc:
+                        if read_workflow(identity).get("workflowId") != active_wid:
+                            record_note(identity, "returned", workflow_id=active_wid, returned=str(exc)[:4000])
+                            raise _ConsultError(str(exc), 2, final_answerless=final) from exc
                         if attempt:
                             if not final and args.dispute is None:  # its next consult opens with what was wrong
                                 record_note(identity, "returned", returned=str(exc)[:4000])

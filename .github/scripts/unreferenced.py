@@ -47,13 +47,22 @@ def unreferenced(repo: str) -> list[str]:
                     for node in ast.walk(tree) if isinstance(node, ast.Call))
              or any(isinstance(node, ast.Attribute) and node.attr == "__dict__" for node in ast.walk(tree))]
     dispatched = {f"visit_{name}" for name in dir(ast) if isinstance(getattr(ast, name), type)}
-    def implicit(node):
+    def implicit(node, field):
+        class_names = {item.name for item in node.body if getattr(item, "name", None)}
         for decorator in node.decorator_list:
             if "dataclass" not in ast.unparse(decorator):
                 continue
             options = {kw.arg: kw.value.value if isinstance(kw.value, ast.Constant) else False
-                       for kw in getattr(decorator, "keywords", ()) if kw.arg in {"eq", "hash"}}
-            return options.get("eq", True) or options.get("hash") is True
+                       for kw in getattr(decorator, "keywords", ())
+                       if kw.arg in {"eq", "hash", "repr", "frozen", "unsafe_hash"}}
+            own = {kw.arg: kw.value.value if isinstance(kw.value, ast.Constant) else True for kw in field.value.keywords} \
+                if isinstance(field.value, ast.Call) else {}
+            compared = options.get("eq", True) and "__eq__" not in class_names and own.get("compare", True)
+            hashed = "__hash__" not in class_names and (
+                options.get("unsafe_hash") is True or options.get("eq", True) and options.get("frozen") is True)
+            hashed = own.get("hash", hashed)
+            shown = options.get("repr", True) and "__repr__" not in class_names and own.get("repr", True)
+            return compared or hashed or shown
         return False
     found, fields, registered = [], [], set()
     for path, tree in trees.items():
@@ -62,10 +71,10 @@ def unreferenced(repo: str) -> list[str]:
         found += [(path, node.lineno, node.name) for node in ast.walk(tree) if id(node) not in exempt
                   and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
         found += [(path, name.lineno, name.id) for name in bound(tree)]
-        fields += [(path, field.lineno, f"{node.name}.{field.target.id}") for node in ast.walk(tree)
-                   if isinstance(node, ast.ClassDef) and any("dataclass" in ast.unparse(d) for d in node.decorator_list)
-                   and not implicit(node) and not any(node.name in names for names in whole)
+        fields += [(path, field.lineno, f"{node.name}.{field.target.id}") for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
                    for field in node.body if isinstance(field, ast.AnnAssign) and isinstance(field.target, ast.Name)
+                   if any("dataclass" in ast.unparse(d) for d in node.decorator_list)
+                   and not implicit(node, field) and not any(node.name in names for names in whole)
                    and field.target.id not in reads]
     defined = collections.Counter(name for _, _, name in found)
     return [f"{path}:{line} {name}" for path, line, name in sorted(fields + [

@@ -20,7 +20,7 @@ from .case_runner import (
 from .repo_identity import RepoIdentity
 from .workflow_documents import validate_advisor_projection, validate_design_declaration
 from .state_store import (
-    _EXECUTION, _candidate_matches, _flock, _git, active_candidate_tree, analysis_unchanged, changed_paths,
+    _EXECUTION, _candidate_matches, _flock, _git, active_candidate_tree, analysis_unchanged, atomic_write_bytes, changed_paths,
     comparison_scope, drifted_since, is_reviewable_path, repo_state_dir, utc_timestamp,
 )
 
@@ -378,9 +378,35 @@ def _judge(identity: RepoIdentity, state: JsonObject, tree: str, previous=None, 
                  cache=repo_state_dir(identity) / "execution-trees" / state["workflowId"], **options)
 
 
+def _recover_record(identity: RepoIdentity) -> None:
+    """Restore an interrupted final recording before another step reads the manifest or checkout."""
+    journal = repo_state_dir(identity) / "record-final.json"
+    if not journal.is_file():
+        return
+    saved = json.loads(journal.read_text())
+    state = read_workflow(identity)
+    if (state or {}).get("workflowId") == saved.get("workflowId") and \
+            ((state or {}).get("final") or {}).get("recorded", 0) > saved.get("recorded", 0):
+        journal.unlink()
+        return
+    current = active_candidate_tree(identity)
+    repair = saved.get("repair")
+    if repair and current != saved["tree"]:
+        try:
+            _git(identity, "apply", "--reverse", "--check", "-", stdin=repair.encode())
+            _git(identity, "apply", "--reverse", "-", stdin=repair.encode())
+            current = active_candidate_tree(identity)
+        except RuntimeError:
+            pass
+    if current == saved["tree"]:
+        (Path(identity.root) / FOLDER / "manifest").write_text(saved["manifest"])
+    journal.unlink()
+
+
 def advance(identity: RepoIdentity) -> JsonObject:
     """The lead's run: judge the folder on the candidate and hold the result. A judgment already green on this code
     and folder stands; any other is made again, taking each run it can from the last."""
+    _recover_record(identity)
     state = bound_state(identity)
     restore_floor(identity, state.get("floorFolder"))
     candidate, judged = active_candidate_tree(identity), state.get("judged") or {}
@@ -483,12 +509,12 @@ def record_approval(identity: RepoIdentity, answer: str, *, design: JsonObject |
     return _live(identity, state)
 
 
-def record_note(identity: RepoIdentity, kind: str, **fields: object) -> JsonObject:
+def record_note(identity: RepoIdentity, kind: str, *, workflow_id: str | None = None, **fields: object) -> JsonObject:
     """A consult's outcome that approves and judges nothing: a preflight advisor that was `unavailable`, with the
     measured reason, or whose folder was `returned` to it twice, with what was wrong; or a `dispute` the final
     advisor answered."""
     extra = {"tree": active_candidate_tree(identity), "folder": folder_tree(identity)} if kind == "dispute" else {}
-    with _change(identity, "advisor-" + kind) as (state, _):
+    with _change(identity, "advisor-" + kind, workflow_id=workflow_id) as (state, _):
         if kind == "dispute":
             if fields.get("to") == "final":
                 extra["recorded"] = (state.get("final") or {}).get("recorded", 0)
@@ -626,6 +652,7 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
     with a failing probe, or asks its decision question. A rejected call records nothing."""
     if word not in VERDICTS:
         raise ValueError("--verdict is commit-ready, fix-before-commit or context-mismatch")
+    _recover_record(identity)
     state = bound_state(identity)
     candidate, handed = active_candidate_tree(identity), state.get("handed")
     if not handed or handed.get("tree") != candidate:
@@ -635,6 +662,11 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
         with _change(identity, "record-final", tree=candidate) as (state, _):
             state["final"] = {**state["final"], "verdict": word, "recorded": recorded}
         return {"state": _live(identity, state), "recorded": word}
+    manifest, saved = Path(identity.root) / FOLDER / "manifest", folder_text(identity, "manifest")
+    journal = repo_state_dir(identity) / "record-final.json"
+    journal_doc = {"workflowId": state["workflowId"], "recorded": state.get("final", {}).get("recorded", 0),
+                   "tree": candidate, "manifest": saved}
+    atomic_write_bytes(journal, json.dumps(journal_doc).encode())
     mine = [entry for entry in state.get("findings", ()) if entry["status"] == "live"]
     withdrawn = {item["withdraws"]: item["claim"] for item in document["findings"] if "withdraws" in item}
     errors = [f"withdraws {name}: no open finding of yours has that id" for name in sorted(withdrawn.keys() - {entry["id"] for entry in mine})]
@@ -643,6 +675,8 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
         path = Path(document["repair"]).resolve()
         if path.is_file() and not path.is_relative_to(identity.root):
             repair = path.read_bytes().rstrip(b"\n") + b"\n"
+            journal_doc["repair"] = repair.decode("utf-8", "replace")
+            atomic_write_bytes(journal, json.dumps(journal_doc).encode())
         else:
             errors.append(f"the repair is no diff file outside the checkout: {document['repair']}")
     tagged = {}  # a look's floor, by the state whose line it replaces in place
@@ -661,7 +695,6 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
         raise ValueError("; ".join(errors))
     probes = [item["probe"] for item in document["findings"] if "probe" in item]
     gone = {entry["probe"] for entry in mine if entry["id"] in withdrawn and "probe" in entry}
-    manifest, saved = Path(identity.root) / FOLDER / "manifest", folder_text(identity, "manifest")
     kept = saved.splitlines()
     lines = [tagged.get(_state(found[1]), line) if found else line for line in kept
              if not ((found := _MANIFEST.fullmatch(line.strip())) and found[2].strip() in gone and _state(found[1]) not in tagged)]
@@ -749,6 +782,8 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
     finally:
         if saved is not None and manifest.is_file() and folder_text(identity, "manifest") != saved:
             manifest.write_text(saved)
+        if journal.is_file() and saved is not None:
+            journal.unlink()
     return {"state": _live(identity, state), "recorded": word, **({"repair": applied} if applied else {}),
             "coverage": [command for command in dict.fromkeys(probes) if rows[command]["verdict"] == "pass"]}
 
