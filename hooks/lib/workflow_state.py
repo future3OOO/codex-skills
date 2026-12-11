@@ -759,7 +759,8 @@ def _sentence(identity: RepoIdentity, state: JsonObject) -> str:
         failing_floor = not judged.get("green") and any(is_floor(row.get("probe", "")) for row in judged.get("failing", ()))
         if failing_floor and (judged.get("tree") == candidate
                               or (disputes := state.get("disputes")) and disputes[-1].get("stands") and disputes[-1].get("tree") == candidate):
-            return f"The floor is unchanged — the pass is not blocked; the code must change to meet it, then {again}."
+            return (f"The floor is binding — the pass is not blocked: change the code to meet it, then {again}; "
+                    "stopping with a failing floor fails the pass; an unmeasured dispute raises the standing multiple tenfold.")
         if judged.get("tree") == candidate and judged.get("folder") == folder_tree(identity):
             if not judged.get("green"):
                 return f"Edit the code or the probes in {FOLDER}/, then {again}."

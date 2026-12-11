@@ -14,7 +14,8 @@ path, functional-only requests included: the lowest whole-system cost at fixed
 required behavior across runtime, resources, complexity, maintenance, change and
 attention. Quantify deciding terms,
 labelling estimates and system limits; an estimate stays a prediction
-until a probe measures it. Retain shared logic kept behavior needs.
+until a probe measures it, while a binding `floor[STATE] Nx` is the requirement.
+Retain shared logic kept behavior needs.
 Apply the Hard Production Invariants' real-Seam proof, imaginary-risk and
 root-cause rules. Keep preservation expectations fixed. Give findings, not
 orders, within the consult's proseWords.

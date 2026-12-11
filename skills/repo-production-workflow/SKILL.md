@@ -28,7 +28,8 @@ to wait on or poll.
 - `[]` runs the next step. After `--`, pass only user instructions given after
   `begin`, each line verbatim after `> `.
 - `["dispute", "<text>"]` asks the last judge: the preflight advisor until final
-  review starts, then the look that asked. It is never required.
+  review starts, then the look that asked. It is never required. An unmeasured floor dispute is
+  refused with a warning and raises the standing multiple tenfold.
 - `["abandon"]` asks the user, through the host, to confirm; the pass ends only when
   they accept.
 
@@ -62,7 +63,8 @@ A probe prints `WORKFLOW_RESULT=<JSON>` for what both versions keep, before asse
 what changes: the two values must be equal. A floor probe prints one
 `WORKFLOW_COST=<count>` (with an optional unit word); nothing is timed. An approved
 floor is mandatory implementation work for the lead, never a report line, never waived
-on functional-only requests, and never repaired by the preflight advisor. A
+on functional-only requests, and never repaired by the preflight advisor. Ending
+with a failing floor is a failed pass. A
 run that times out (30 s; 300 s for one that writes a real model session log) or is
 killed for memory decides nothing.
 
