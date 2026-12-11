@@ -807,9 +807,6 @@ def _record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> 
                                   **({"repair": pair} if repaired else {"clean": pair} if word == "commit-ready" and repair is None else {})}
                 state.pop("settled", None)
         except (LedgerError, WorkflowError, OSError):
-            if applied == "applied to the checkout":
-                _git(identity, "apply", "--reverse", "-", stdin=repair)
-                _EXECUTION.get()["candidates"].pop(identity.root, None)
             raise
         saved = None
     finally:

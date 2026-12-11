@@ -31,7 +31,7 @@ work may use `n/a[STATE]: MEASURED REASON`. Missing states/multiples refuse.
 No original entry: `New entry: WHOLE ENTRY` in `contract.md`; retain all floors,
 measure the candidate per state plus stored size.
 
-Stop at flat/sublinear unused/unchanged with unavoidable work/output dominant; otherwise set
+Stop only when flat/sublinear unused/unchanged and no measured avoidable term remains; otherwise set
 `M = original / (candidate - measured avoidable term)` (zero denominator: `M = original + 1`) and repair. Minima remain.
 The advisor owns design over draft limits/schema. Only authors edit
 floors. An unmeasured dispute warns and raises N tenfold (`100x → 1000x`);
@@ -39,7 +39,7 @@ ordinary unmeasured preflight stays at the minimum. Cost findings stay open as
 their state's failing floor, not fractions, passing probes or questions.
 
 Rank behavior, operational cost, then simplicity.
-Deleting help, comments or annotations lowers bytes, not work.
+Help/comments/annotations lower bytes, not work.
 
 ## Principles
 
