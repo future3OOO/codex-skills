@@ -1,6 +1,6 @@
 ---
 name: code-quality
-description: Apply the seven quality principles when choosing the first design for production work and when reviewing or challenging a change. Production Code owns implementation and verification.
+description: Choose, review and challenge production designs using seven quality principles. Production Code owns implementation and verification.
 ---
 
 # Code Quality Rubric
@@ -10,7 +10,7 @@ This skill defines the seven principles; `production-code` adds execution proced
 Judge code the change edits or its requested operation runs through. Cite the
 diff, contract and concrete proof. The Hard Production Invariants govern proof, risk and root-cause rules.
 
-At preflight count work, never gate on time. The original is a baseline, not a target. Measure the production entry, arguments and state from a fresh process. Trace the dominant cost; removing lesser costs cannot excuse it. On every task the preflight advisor measures the whole operation once at two real-size scales using exact runtime/tooling or boundary counters (profiler calls/ops, allocations, store/content reads, storage footprint; never private helper names or banning specific library calls so any fast design passes), scaling active content and unused state where they exist and recording a measured dimension as not applicable when they do not. Separate one-time setup from hot distinct-input calls after warmup (no input-keyed cache). Identify every avoidable work class — repeated store/content reads on unchanged state (allow a constant-cost freshness check), work growing with unused data (require sublinear growth with modest margin), extra full-input passes or rescans, and per-item/intermediate allocations — and unless nothing avoidable remains, set `floor:` ceilings on total work and scaling strictly below the original's waste at the minimum work/allocations the output needs (printing `WORKFLOW_COST=<count>`).
+At preflight count work, not time; the original is a baseline, not a target. Trace dominant cost; lesser savings cannot excuse it. On every task the preflight advisor measures the whole production entry with real arguments and state, fresh, once at two real-size scales. Vary active content and unused state where present; measure and record absent dimensions as n/a. Count calls/ops, allocations, reads or footprint with exact tooling or boundary counters, never private helper names or library bans. Separate setup from warm distinct inputs; no input-keyed cache. Identify repeated unchanged reads (constant freshness checks allowed), unused-data growth (require sublinear with modest margin), extra passes/rescans and per-item/intermediate allocations. Unless none remain, set `floor:` ceilings for total work and scaling below baseline waste, at output-required work/allocations; print `WORKFLOW_COST=<count>`.
 
 Cite the production caller at `file:line` in `contract.md`; if no caller exists, cite the public entry and documented defaults. Diff arguments, state, every edit branch and caller refresh/rebuild. `first`: fresh process including validation; `repeat`: warm process, distinct inputs when possible; `edit`: prove the edit applies and unchanged inputs are reused; unchanged follow-up; `stored`: owned `st_size`, excluding filesystem blocks, version-control data and another tool's store.
 

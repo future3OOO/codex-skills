@@ -60,7 +60,7 @@ def unreferenced(repo: str) -> list[str]:
             compared = options.get("eq", True) and "__eq__" not in class_names and own.get("compare", True)
             hashed = "__hash__" not in class_names and (
                 options.get("unsafe_hash") is True or options.get("eq", True) and options.get("frozen") is True)
-            hashed = own.get("hash", hashed)
+            hashed = hashed and (own.get("compare", True) if own.get("hash") is None else own["hash"])
             shown = options.get("repr", True) and "__repr__" not in class_names and own.get("repr", True)
             return compared or hashed or shown
         return False
