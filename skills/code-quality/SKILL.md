@@ -1,82 +1,71 @@
 ---
 name: code-quality
-description: Choose, review and challenge production designs using seven quality principles. Production Code owns implementation and verification.
+description: Quality principles; Production Code executes.
 ---
 
 # Code Quality Rubric
 
-This skill defines the seven principles; `production-code` adds execution procedure.
+Judge changed and requested paths. Cite diff, contract and proof.
+Hard Production Invariants govern proof, risk and root cause.
 
-Judge code the change edits or its requested operation runs through. Cite the
-diff, contract and concrete proof. The Hard Production Invariants govern proof, risk and root-cause rules.
+## Cost floor
 
-Preflight (every task): count work, not time. Baseline ≠ target; minor savings cannot offset dominant waste. Measure the whole entry fresh at two real sizes with real arguments/state. Vary active/unused data; measure and mark absent axes n/a. Count ops, allocations, reads or footprint via tools/boundary counters, not helper names/library bans. Separate setup from warm distinct inputs; no input-keyed cache. Check unchanged reads (constant freshness checks OK), unused-data growth (sublinear, modest margin), rescans and per-item/intermediate allocations. For waste, cap total/scaling `floor:` below baseline at output-required work/allocations; print `WORKFLOW_COST=<count>`. No original entry: declare `New entry: WHOLE ENTRY` in `contract.md`; retain every floor and measure the whole candidate per state, plus stored size.
 
-Cite the production caller at `file:line` in `contract.md`; if no caller exists, cite the public entry and documented defaults. Diff arguments, state, every edit branch and caller refresh/rebuild. `first`: fresh process including validation; `repeat`: warm process, distinct inputs when possible; `edit`: prove the edit applies and unchanged inputs are reused; unchanged follow-up; `stored`: owned `st_size`, excluding filesystem blocks, version-control data and another tool's store.
+Performance is established at preflight as exact work counts, never gated on a timer. The original is a baseline, never the target. Measure the operation as its production callers run it: their entry, arguments and state, from a fresh process. Attribute the dominant work to its cause — removing a smaller or unrelated term never excuses leaving the dominant cost. On every task, the preflight advisor measures the whole operation once on real-size inputs at two scales (scaling both active input content and any unused state) using exact runtime/tooling or boundary counters (profiler calls/ops, allocations, store/content reads, storage footprint; never private helper names or banning specific library calls so any fast design passes), separating one-time setup from hot distinct-input calls after warmup (no input-keyed cache). Identify every avoidable work class — repeated store/content reads on unchanged state (allow a constant-cost freshness check), work growing with unused data (require sublinear growth with modest margin), extra full-input passes or rescans, and per-item/intermediate allocations — and unless nothing avoidable remains, set `floor:` ceilings on total work and scaling strictly below the original's waste at the minimum work/allocations the output needs (printing `WORKFLOW_COST=<count>`).
 
-One `floor[STATE] Nx: COMMAND` per state: scale inside, exit 0, print one `WORKFLOW_COST=<count>` on both versions. Candidate × N ≤ original; no ceiling in code. N is the original's count over the whole-call unavoidable result work: include required validation and input processing, not output construction alone. Measure it alone in the same unit; record both in `contract.md`. Runtime: at least `10x`, `100x` on a performance request, even when the measured ratio is lower. Use minima without a measurement; `stored` starts at `1x`. If measured unavoidable work rules out the minimum, the manifest line stays `floor[STATE] MINx`; record `Minimum exception: STATE ACHIEVABLE x (MIN Nx, MAX ratio)` in `contract.md`, which changes only enforcement to `ACHIEVABLE`. Floors bind, never pending or unproven. A measured possible state with no avoidable work may take `n/a[STATE]: MEASURED REASON`; missing states/multiples refuse.
+Cite the production caller at `file:line` in `contract.md`; with no caller, the public entry and documented defaults. Diff arguments/state, every edit branch and caller refresh/rebuild; absent axes take `n/a`.
+`first`: first fresh-process call including validation; `repeat`: warm distinct inputs when possible; `edit`: edit applies, unchanged inputs are reused, then unchanged follow-up; `stored`: owned regular-file `st_size`, not filesystem blocks, version-control data or another tool's store.
 
-Stop at flat/sublinear unused/unchanged cost dominated by unavoidable work or output; else tighten, M = original / (candidate − measured avoidable term), and repair. Minima stand. The advisor owns design over draft limits, including schema. Only authors edit their floors. An unmeasured dispute warns and raises N tenfold (100x → 1000x); ordinary unmeasured preflight stays at the minimum. Each cost finding stays open as its state's failing floor, not a fraction, passing probe or question.
+One `floor[STATE] Nx: COMMAND` per state (scale inside): exit zero, print one
+`WORKFLOW_COST=<count>` per version; candidate × N ≤ original. Here `floor:`
+is tagged, without probe ceilings.
+`N is the original's count over the whole-call unavoidable result work`: include
+required validation and input processing, not output construction alone.
+Measure N alone in the same unit; record both counts in `contract.md`.
+Defaults without a measurement: at least `10x`, `100x` on a performance request,
+even when the measured ratio is lower; `stored`: `1x`. If unavoidable work rules
+out the minimum, the manifest line stays `floor[STATE] MINx`; record
+`Minimum exception: STATE ACHIEVABLE x (MIN Nx, MAX ratio)` and enforce `ACHIEVABLE`.
+Floors bind, never pending or unproven. A measured possible state without avoidable
+work may use `n/a[STATE]: MEASURED REASON`. Missing states/multiples refuse.
+No original entry: `New entry: WHOLE ENTRY` in `contract.md`; retain all floors,
+measure the candidate per state plus stored size.
 
-Rank outcomes: correct required behavior, then the caller's operational cost (work, queries, scans, latency, payload, retries), then structural simplicity, judged in review. Deleting help text, comments or annotations lowers a count, not a cost.
+Stop at flat/sublinear unused/unchanged cost dominated by unavoidable work/output; otherwise tighten
+`M = original / (candidate - measured avoidable term)` and repair. Minima remain.
+The advisor owns design over draft limits, including schema. Only authors edit
+floors. An unmeasured dispute warns and raises N tenfold (`100x → 1000x`);
+ordinary unmeasured preflight stays at the minimum. Cost findings stay open as
+their state's failing floor, not fractions, passing probes or questions.
 
-## Seven principles
+Rank behavior, operational cost, then simplicity.
+Deleting help, comments or annotations lowers bytes, not work.
 
-### 1. Minimal whole-system cost
+## Principles
 
-- Does the design reach the caller's floor, leaving no avoidable work class?
-- Did it remove code it made obsolete?
-- Did it avoid one-off wrappers, pass-through modules, and speculative options?
+1. **Minimal whole-system cost.** Reach the floor, leave no avoidable work;
+   remove obsolete code; avoid one-off wrappers and speculative options.
+2. **No duplicate behavior.** Reuse the owner; implement behavior once;
+   consolidate only genuinely shared logic.
+3. **Direct flow.** Explicit I/O, transitions and control; no avoidable hops,
+   transforms or retries. Validate untrusted input once at its boundary.
+4. **No fake green.** Obey the real-Seam mock ban; never suppress, swallow,
+   disable or bypass a demonstrated failure.
+5. **Cleanup.** Remove temporary state, obsolete branches and new dead code.
+   Close resources on every exit; name transferred receivers. Prove rollback and
+   atomicity. No placeholders or broad catches.
+6. **Consequence coverage.** Trace callers, callees, consumers and persisted
+   contracts. Cross coupled states, allow corrected transition order, reach
+   grammar boundaries, and include coupled updates.
+7. **Simple implementation.** Direct code, scarce comments, high-signal proof.
+   Use semantic owners, not reconstructed names, syntax or regexes.
 
-### 2. No duplicated behavior
+## Languages and output
 
-- Does equivalent behavior already have an owner to reuse or extend?
-- Is each behavior implemented once?
-- Is apparent consolidation genuinely shared rather than merely similar?
+Python: retain useful boundary types; report broad exception swallowing and
+unjustified type ignores. TypeScript/JavaScript: narrow untrusted values; reject
+unsafe `any`, casts and suppressions; fail closed on state.
 
-### 3. Direct data and control flow
-
-- Are I/O, state transitions, and control flow explicit and traceable?
-- Did the change add avoidable hops, transforms, retries, or orchestration?
-- Are inputs validated once at their trust boundary?
-
-### 4. No fake-green escape
-
-- Does every claimed proof satisfy the canonical mock ban?
-- Did the change suppress, swallow, disable, or bypass a real failure?
-
-### 5. Cleanup discipline
-
-- Are temporary artifacts, leaked state, obsolete branches and change-created
-  dead code removed, deterministically where the change creates external state?
-- Do retained resources (iterator, generator, handle, subscription, lock) close on every exit, and transferred resources name and bind the receiving owner, with rollback and atomicity proved?
-- Are no placeholders, broad catch/pass paths, or blanket suppressions left?
-
-### 6. Consequence coverage
-
-- Were callers, callees, adjacent consumers, no-change surfaces, and persisted
-  contracts traced where the change affects them?
-- For stateful edits, does proof cross the combined behavior surface and assert specified observable transition behavior, allowing an incorrect original order to be repaired; does it reach the spec's grammar boundaries beyond existing fixtures?
-- Are required coupled updates included in the same change?
-
-### 7. Simple implementation
-
-- Is the code readable and direct rather than ceremonial?
-- Are comments limited to non-obvious contracts and decisions?
-- Does proof use a high-signal workflow check plus sharp invariant checks?
-- Does the code use the authority that owns a semantic rule instead of reconstructing it from names, syntax, or regexes?
-
-## Language checks
-
-For Python, retain useful public-boundary types and report broad exception
-swallowing or unjustified type ignores.
-
-For TypeScript/JavaScript, narrow untrusted values, reject unsafe `any`, broad
-casts and suppressions, and make exhaustive state handling fail closed.
-
-## Review output
-
-For each finding report the principle and severity, location, violated contract
-or demonstrated consequence, smallest correction, and proof required. If there
-are no findings, name any evidence surface that was unavailable. Syntax-only
-checks do not prove consequence coverage.
+Findings: principle, severity, location, contract/consequence,
+smallest correction, proof. If clean, name unavailable evidence; syntax alone
+cannot prove consequence coverage.

@@ -800,9 +800,11 @@ def _record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> 
             raise
         saved = None
     finally:
-        if saved is not None and manifest.is_file() and folder_text(identity, "manifest") != saved:
-            manifest.write_text(saved)
-        journal.unlink(missing_ok=True)
+        if saved is not None:
+            _EXECUTION.get()["candidates"].pop(identity.root, None)
+            _recover_record(identity)
+        else:
+            journal.unlink(missing_ok=True)
     return {"state": _live(identity, state), "recorded": word, **({"repair": applied} if applied else {}),
             "coverage": [command for command in dict.fromkeys(probes) if rows[command]["verdict"] == "pass"]}
 
