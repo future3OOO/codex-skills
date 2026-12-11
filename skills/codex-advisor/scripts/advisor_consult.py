@@ -33,7 +33,6 @@ from hooks.lib.workflow_state import (  # noqa: E402
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 MAX_PROMPT_CHARS = 1048576
-_IDS_RE = re.compile(r'\b(?:[0-9a-f]{40}|[0-9a-f]{64})\b|evidence-[0-9a-f]{32}|"runIndex": ?\d+')
 
 
 def _require_json(path: Path) -> dict:
