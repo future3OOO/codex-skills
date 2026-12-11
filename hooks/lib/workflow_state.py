@@ -392,9 +392,16 @@ def _recover_record(identity: RepoIdentity) -> None:
         return
     current = active_candidate_tree(identity)
     repair = saved.get("repair")
-    if repair and current != saved["tree"]:
+    stage = saved.get("stage")
+    if repair and current != saved["tree"] and stage in {"applying", "applied"}:
         try:
             _git(identity, "apply", "--reverse", "--check", "-", stdin=repair.encode())
+        except RuntimeError:
+            (Path(identity.root) / FOLDER / "manifest").write_text(saved["manifest"])
+            if scope := _EXECUTION.get():
+                scope["candidates"].pop(identity.root, None)
+            raise WorkflowError("interrupted repair still needs reversal; recovery journal retained")
+        try:
             _git(identity, "apply", "--reverse", "-", stdin=repair.encode())
             if scope := _EXECUTION.get():
                 scope["candidates"].pop(identity.root, None)
@@ -686,7 +693,7 @@ def _record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> 
     manifest, saved = Path(identity.root) / FOLDER / "manifest", folder_text(identity, "manifest")
     journal = repo_state_dir(identity) / "record-final.json"
     journal_doc = {"workflowId": state["workflowId"], "recorded": state.get("final", {}).get("recorded", 0),
-                   "tree": candidate, "manifest": saved}
+                   "tree": candidate, "manifest": saved, "stage": "reviewed"}
     mine = [entry for entry in state.get("findings", ()) if entry["status"] == "live"]
     withdrawn = {item["withdraws"]: item["claim"] for item in document["findings"] if "withdraws" in item}
     errors = [f"withdraws {name}: no open finding of yours has that id" for name in sorted(withdrawn.keys() - {entry["id"] for entry in mine})]
@@ -761,7 +768,13 @@ def _record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> 
             try:
                 if not _candidate_matches(identity, candidate):
                     raise RuntimeError("the checkout no longer is the reviewed tree")
-                _git(identity, "apply", "-", stdin=repair)
+                atomic_write_bytes(journal, json.dumps({**journal_doc, "stage": "applying"}).encode())
+                try:
+                    _git(identity, "apply", "-", stdin=repair)
+                except RuntimeError:
+                    atomic_write_bytes(journal, json.dumps(journal_doc).encode())
+                    raise
+                atomic_write_bytes(journal, json.dumps({**journal_doc, "stage": "applied"}).encode())
                 _EXECUTION.get()["candidates"].pop(identity.root, None)
                 applied = "applied to the checkout"
             except RuntimeError as exc:
