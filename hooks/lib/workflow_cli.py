@@ -38,7 +38,7 @@ def _report_projection(report: dict[str, object]) -> bytes:
         while len(json.dumps(text, ensure_ascii=False).encode()) > 97:
             text = text[1:]
         return "…" + text
-    rows = [{"check": check["name"], "count": len(check["sample"]), "at": list(map(clip, check["sample"][:5]))}
+    rows = [{"check": check["name"], "count": len(check.get("sample") or []), "at": list(map(clip, (check.get("sample") or [])[:5]))}
             for check in report["checks"] if check["passed"] is False]
     return b"".join((json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode() for row in rows)
 
@@ -151,7 +151,7 @@ def _gate(identity: RepoIdentity, state: JsonObject) -> tuple[JsonObject, JsonOb
     run = {"exitCode": 0 if gate["ok"] else 2, "timedOut": False, "at": utc_timestamp(), "valid": gate["ok"] and binding_error is None,
            "baseCommit": base, "gate": gate, "bindingError": binding_error,
            "command": shlex.join([sys.executable, str(ROOT / "skills/production-code/scripts/code_quality_gate.py"), "check", "--repo", identity.root, "--base-ref", base or base_ref])}
-    state, recorded = ws.commit_gate(identity, run, tree=tree, report=report)
+    state, recorded = ws.commit_gate(identity, run, tree=tree, report=report, workflow_id=state["workflowId"])
     if recorded["valid"] is True:  # a passing gate's report stays in the ledger
         return state, {}
     shown = (_gate_text(report) + "\n").encode("utf-8")

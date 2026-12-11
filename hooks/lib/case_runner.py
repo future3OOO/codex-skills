@@ -165,7 +165,7 @@ def _stamp(path: Path | str):
         info = os.lstat(path)
     except (FileNotFoundError, NotADirectoryError):
         return None
-    return (info.st_mode, info.st_ino, info.st_size, info.st_mtime_ns)
+    return (info.st_mode, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
 def _advance_timestamp(path: Path, previous: int) -> None:
@@ -301,7 +301,7 @@ def _finish_kept_trees():
     for state in _EXECUTION.get()["sources"].values():
         cache = state["cache"]
         primer = state.get("primer", state) if state["wait"] else state
-        if not cache or primer.get("result", {}).get("timedOut", False):
+        if not cache or primer.get("result", {}).get("timedOut", False) or not primer.get("restored"):
             continue
         try:
             first = next((seconds for initial, seconds in state["times"] if initial), None)
@@ -412,6 +412,7 @@ def _after(previous, identity, state, command, timeout, environment, cancel, mem
             finally:
                 if before:
                     _restore_case(private, before)
+                    private["restored"] = True
     finally:
         if token is not None:
             _EXECUTION.reset(token)
@@ -914,6 +915,9 @@ def verdict(kind: str, original: JsonObject, tree: JsonObject) -> JsonObject:
         multiple = kind[kind.index(" ") + 1:-1]
         if "cost" not in tree:
             return {"verdict": "fail", "version": "candidate", "why": "prints no WORKFLOW_COST on the candidate"}
+        if str(original.get("costUnit") or "") != str(tree.get("costUnit") or ""):
+            return {"verdict": "fail", "version": "candidate", "why": "WORKFLOW_COST units differ: "
+                    f"original {original.get('costUnit') or 'unitless'}, candidate {tree.get('costUnit') or 'unitless'}"}
         if Decimal(str(tree["cost"])) * Decimal(multiple) > Decimal(str(original["cost"])):
             return {"verdict": "fail", "version": "candidate", "why": f"WORKFLOW_COST {_format_count(float(tree['cost']))} times {multiple} "
                     f"is above the original's {_format_count(float(original['cost']))}"}
@@ -949,8 +953,7 @@ def _reusable(identity: RepoIdentity, held: JsonObject | None, version: str, ori
     prev_probes = _folder_probes(identity, prev_folder)
     if any(probes.get(name) != value for name, value in prev_probes.items()):
         return False
-    added = {name: value for name, value in probes.items() if name not in prev_probes}
-    return not added or bool(_named_probes(identity, words, prev_probes)) and not _named_probes(identity, words, added)
+    return not {name for name in probes if name not in prev_probes}
 
 
 @comparison_scope()

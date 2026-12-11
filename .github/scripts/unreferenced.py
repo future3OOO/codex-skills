@@ -47,6 +47,13 @@ def unreferenced(repo: str) -> list[str]:
                     for node in ast.walk(tree) if isinstance(node, ast.Call))
              or any(isinstance(node, ast.Attribute) and node.attr == "__dict__" for node in ast.walk(tree))]
     dispatched = {f"visit_{name}" for name in dir(ast) if isinstance(getattr(ast, name), type)}
+    def implicit(node):
+        for decorator in node.decorator_list:
+            if "dataclass" not in ast.unparse(decorator):
+                continue
+            options = {kw.arg: ast.literal_eval(kw.value) for kw in decorator.keywords if kw.arg in {"eq", "hash"}}
+            return options.get("eq", True) or options.get("hash") is True
+        return False
     found, fields, registered = [], [], set()
     for path, tree in trees.items():
         exempt = {id(item) for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.bases
@@ -56,7 +63,7 @@ def unreferenced(repo: str) -> list[str]:
         found += [(path, name.lineno, name.id) for name in bound(tree)]
         fields += [(path, field.lineno, f"{node.name}.{field.target.id}") for node in ast.walk(tree)
                    if isinstance(node, ast.ClassDef) and any("dataclass" in ast.unparse(d) for d in node.decorator_list)
-                   and not any(node.name in names for names in whole)
+                   and not implicit(node) and not any(node.name in names for names in whole)
                    for field in node.body if isinstance(field, ast.AnnAssign) and isinstance(field.target, ast.Name)
                    and field.target.id not in reads]
     defined = collections.Counter(name for _, _, name in found)

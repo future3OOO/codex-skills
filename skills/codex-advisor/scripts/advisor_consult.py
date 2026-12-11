@@ -323,7 +323,6 @@ class _ProviderSession:
         if creating:
             if provider == "claude":
                 self.sid = str(uuid.uuid4())
-                atomic_write_bytes(sid_file, (self.sid + "\n").encode("utf-8"))
             else:
                 self.sid = "pending-codex-session"
         else:
@@ -348,6 +347,8 @@ class _ProviderSession:
             self.log(f"codex_advisor_provider_stderr bytes={len(proc.stderr)} shown=tail\n" + proc.stderr[-2000:].decode("utf-8", "replace"))
         if proc.returncode:
             raise _ConsultError(f"{self.provider} advisor returned status {proc.returncode}", proc.returncode, final_answerless=self.phase == "final-review")
+        if self.provider == "claude" and not self.resumed:
+            atomic_write_bytes(self.sid_file, (self.sid + "\n").encode("utf-8"))
         if self.provider == "codex" and (matches := re.findall(rb"^session id: (.+)$", proc.stderr, flags=re.MULTILINE)) and (cap := matches[-1].decode("utf-8", "replace").strip()):
             atomic_write_bytes(self.sid_file, (cap + "\n").encode("utf-8"))
             self.sid = cap
@@ -371,7 +372,7 @@ def _channels_text(cp: dict, log) -> str:
 
 def _held_sections(text: str, held_path: Path, mode: str, log) -> tuple[str, dict[str, str]]:
     held = json.loads(held_path.read_text("utf-8")) if mode == "resume" and held_path.is_file() else {}
-    parts = [(p.partition("\n")[0], hashlib.sha256(_IDS_RE.sub("", p.strip()).encode("utf-8", "surrogateescape")).hexdigest(), p)
+    parts = [(p.partition("\n")[0], hashlib.sha256(p.strip().encode("utf-8", "surrogateescape")).hexdigest(), p)
              for p in filter(None, re.split(r"(?m)^(?=(?:===|---) )", text))]
     changed = [p for name, d, p in parts if held.get(name) != d]
     if len(changed) < len(parts):
@@ -504,7 +505,8 @@ def main(argv: list[str] | None = None) -> int:
                         hdr = _PREFLIGHT if args.dispute is None else _DISPUTE
                     else:
                         call = RECORD.format("commit-ready|fix-before-commit|context-mismatch")
-                        call = f"the workflow tool's run with {call}" if provider == "codex" else f"`{SCRIPT_DIR.parents[1]}/repo-production-workflow/scripts/workflow.py` with {call}"
+                        call = (f"the workflow tool's run with {call}" if provider == "codex" else
+                                f"`python3 {SCRIPT_DIR.parents[1]}/repo-production-workflow/scripts/workflow.py record --verdict <commit-ready|fix-before-commit|context-mismatch> --input FINDINGS.json`")
                         hdr = f"{_FINAL_BASE}\nRecording call, which returns its result: {call}\nFINDINGS.json: {FINDINGS_SHAPE}\n\n=== This consult: " + (
                             "a return review\nJudge what changed since you last judged, open findings and any dispute. Enforce the `code-quality` rubric's dispute rule: keep each cost finding open as a failing `floor[STATE] Nx:` probe (replacing any question or diagnostic) unless a counter-measurement disproves it. Reuse current proof."
                             if cp["return"] else "the first final review\nJudge the whole change.")
@@ -538,8 +540,10 @@ def main(argv: list[str] | None = None) -> int:
                     try:
                         with comparison_scope():
                             if not final:
-                                state = record_approval(identity, answer, design=decl, dispute=args.dispute)
-                            elif (state := read_workflow(identity))["final"].get("recorded", 0) == cp["recorded"]:
+                                state = record_approval(identity, answer, design=decl, dispute=args.dispute, workflow_id=active_wid)
+                            elif (state := read_workflow(identity)).get("workflowId") != cp["workflowId"] or state["final"].get("look") != cp["look"]:
+                                raise _ConsultError("the active workflow changed while this advisor was judging; its answer belongs to no active pass")
+                            elif state["final"].get("recorded", 0) == cp["recorded"]:
                                 raise ValueError("you ended without recording a verdict: record it with the recording call, then reply")
                             elif args.dispute is not None:
                                 state = record_note(identity, "dispute", text=args.dispute, to="final", answer=answer.strip()[:2000])

@@ -404,6 +404,8 @@ def _retention_inventory_connection(
 ) -> tuple[WorkflowRetentionItem, ...] | None:
     if _metadata(connection, "authority") != AUTHORITY:
         return None
+    if _metadata(connection, "format") != LEDGER_FORMAT:
+        return None
     if _metadata(connection, "repo_key") != expected_repo_key:
         raise LedgerError("database repository identity does not match its state slot")
     activation = connection.execute(

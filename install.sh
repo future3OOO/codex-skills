@@ -76,7 +76,7 @@ PY
 # not ours to manage). The tool is offered to every lead as a direct tool (not through tool
 # search or a code cell, which hands back at 30 s), with a timeout above the longest consult.
 python3 - "$DEST" <<'PY'
-import json, sys, tomllib
+import json, re, sys, tomllib
 from pathlib import Path
 
 config = Path(sys.argv[1]) / "config.toml"
@@ -93,10 +93,17 @@ args = [ {tool} ]
 tool_timeout_sec = 3600
 omit_tools_from = [ "code_mode", "deferred" ]
 """):
+    server = re.search(r"^\[mcp_servers\.([^]]+)\]$", table, re.MULTILINE).group(1)
+    try:
+        parsed = tomllib.loads(config.read_text())
+    except tomllib.TOMLDecodeError:
+        raise SystemExit(f"config.toml does not parse; cannot register mcp_servers.{server}")
+    if server in parsed.get("mcp_servers", {}):
+        continue
     try:
         tomllib.loads(config.read_text() + table)
     except tomllib.TOMLDecodeError:
-        continue
+        raise SystemExit(f"cannot append mcp_servers.{server} to config.toml: inline-table conflict")
     with config.open("a") as live:
         live.write(table)
 PY

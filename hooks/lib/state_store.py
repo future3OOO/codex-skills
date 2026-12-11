@@ -253,7 +253,7 @@ def analysis_unchanged(identity: RepoIdentity, before: str, after: str) -> bool:
 def is_reviewable_path(path: str) -> bool:
     normalized = path.replace("\\", "/")
     p = Path(normalized)
-    return not (p.suffix.lower() in DOC_SUFFIXES or bool(set(p.parts) & SCRATCH_PARTS) or normalized.startswith("docs/"))
+    return not (p.suffix.lower() in DOC_SUFFIXES or bool(set(p.parts) & SCRATCH_PARTS))
 
 
 def changed_paths(identity: RepoIdentity, recorded: str, current: str) -> list[str]:

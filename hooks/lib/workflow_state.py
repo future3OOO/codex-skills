@@ -135,12 +135,13 @@ def begin(identity: RepoIdentity, slug: str, intent: str = "") -> JsonObject:
     state = {"schemaVersion": 1, "repo": identity.as_dict(), "slug": normalized, "workflowId": uuid.uuid4().hex,
              "passStartOid": head, "intent": intent, "phase": "active", "repoContextForge": "pending",
              "createdAt": now, "updatedAt": now}
-    with _ledger_mutation(identity, expected_candidate_tree=active_candidate_tree(identity)) as transaction:
-        previous = instance_id(transaction.state or {})
-        transaction.append(state, "begin", activate=True)
-    if previous:
-        _discard_execution_tree(identity, previous)
-    new_folder(identity, previous)  # the folder belongs to one pass: an earlier one is stored with the pass that wrote it
+    with _flock(repo_state_dir(identity) / "checkout.lock"):
+        with _ledger_mutation(identity, expected_candidate_tree=active_candidate_tree(identity)) as transaction:
+            previous = instance_id(transaction.state or {})
+            transaction.append(state, "begin", activate=True)
+        if previous:
+            _discard_execution_tree(identity, previous)
+        new_folder(identity, previous)  # the folder belongs to one pass: an earlier one is stored with the pass that wrote it
     _EXECUTION.get()["candidates"].pop(identity.root, None)
     return _live(identity, state)
 
@@ -281,10 +282,10 @@ def bound_state(identity: RepoIdentity, slug: str | None = None, workflow_id: st
 
 
 @contextlib.contextmanager
-def _change(identity: RepoIdentity, kind: str, *, tree: str | None = None):
+def _change(identity: RepoIdentity, kind: str, *, tree: str | None = None, workflow_id: str | None = None):
     """One committed change to the active pass and the evidence it adds; with `tree`, only while the checkout still is that tree."""
     with _ledger_mutation(identity, expected_candidate_tree=tree) as transaction:
-        state, writes = _bound_instance_state(transaction.state, None, None), []
+        state, writes = _bound_instance_state(transaction.state, None, workflow_id), []
         yield state, writes
         _commit(transaction, state, kind, evidence=writes)
 
@@ -300,13 +301,15 @@ def abandon(identity: RepoIdentity, answer: str | None, workflow_id: str | None 
     reads complete, and a new pass can begin after it."""
     missing = {None: "only the workflow tool asks the user", "unavailable": "this host cannot ask the user",
                "decline": "the user declined (a host whose approval policy is never declines for them)", "cancel": "the user did not answer"}
-    with _ledger_mutation(identity) as transaction:
-        state = _bound_instance_state(transaction.state, None, workflow_id)
-        if answer != "accept":
-            raise WorkflowError(f"abandon needs the user's agreement: {missing.get(answer, 'the user did not answer')}; the pass is unchanged")
-        state.update(phase="abandoned", abandoned={"agreement": "the user accepted, asked by the host", "at": utc_timestamp()})
-        state = _commit(transaction, state, "abandon")
-    store_folder(identity, state["workflowId"])
+    lock = repo_state_dir(identity) / "checkout.lock"
+    with _flock(lock):
+        with _ledger_mutation(identity) as transaction:
+            state = _bound_instance_state(transaction.state, None, workflow_id)
+            if answer != "accept":
+                raise WorkflowError(f"abandon needs the user's agreement: {missing.get(answer, 'the user did not answer')}; the pass is unchanged")
+            state.update(phase="abandoned", abandoned={"agreement": "the user accepted, asked by the host", "at": utc_timestamp()})
+            state = _commit(transaction, state, "abandon")
+        store_folder(identity, state["workflowId"])
     return state
 
 
@@ -384,17 +387,19 @@ def advance(identity: RepoIdentity) -> JsonObject:
     if not state.get("approval") or judged.get("green") and judged.get("tree") == candidate and judged.get("folder") == folder_tree(identity):
         return state
     document = _judge(identity, state, candidate)
-    with _change(identity, "judge", tree=candidate) as (state, writes):
+    workflow_id = state["workflowId"]
+    with _change(identity, "judge", tree=candidate, workflow_id=workflow_id) as (state, writes):
         writes.append(_hold(state, document))
     return _live(identity, state)
 
 
-def commit_gate(identity: RepoIdentity, run: JsonObject, *, tree: str, report: JsonObject | None = None) -> tuple[JsonObject, JsonObject]:
+def commit_gate(identity: RepoIdentity, run: JsonObject, *, tree: str, report: JsonObject | None = None,
+                workflow_id: str | None = None) -> tuple[JsonObject, JsonObject]:
     """Hold one finished quality-gate run for the candidate tree it started on. A valid run whose reviewable tree
     differs at commit is kept invalid, naming the drift: its result describes another tree."""
     run = dict(run)
     with _ledger_mutation(identity) as transaction:
-        state = _bound_instance_state(transaction.state, None, None)
+        state = _bound_instance_state(transaction.state, None, workflow_id)
         kept = [evidence_write(state["workflowId"], "quality-gate-report", {"report": [report]})] if report is not None else []
         if kept:
             run["reportEvidenceId"] = kept[0].evidence_id
@@ -413,7 +418,9 @@ def _runnable_unchanged(identity: RepoIdentity, approved_folder: str | None, cur
         return True
     approved = _tree_entries(identity, approved_folder)
     current = _tree_entries(identity, current_folder)
-    return "manifest" in approved and all(current.get(name) == value for name, value in approved.items() if name != "contract.md")
+    approved = {name: value for name, value in approved.items() if name != "contract.md"}
+    current = {name: value for name, value in current.items() if name != "contract.md"}
+    return "manifest" in approved and current == approved
 
 
 def design_path(identity: RepoIdentity, workflow_id: str) -> Path:
@@ -447,12 +454,13 @@ def _disputed(state: JsonObject, **ruling: object) -> None:
     state.setdefault("disputes", []).append({**ruling, "at": utc_timestamp(), "lines": len(state.get("userLines", ()))})
 
 
-def record_approval(identity: RepoIdentity, answer: str, *, design: JsonObject | None = None, dispute: str | None = None) -> JsonObject:
+def record_approval(identity: RepoIdentity, answer: str, *, design: JsonObject | None = None, dispute: str | None = None,
+                    workflow_id: str | None = None) -> JsonObject:
     """The preflight advisor's answer: the folder it leaves decides, never its words. On a dispute, when `manifest`
     and every approved non-contract file are unchanged, the ruling stands and keeps the last judgment. Otherwise the
     folder is judged on the original: one whose manifest lists a probe, each in order there, is approved and
     replaces the approved floor. Either way the governing design the consult carried is bound."""
-    state = bound_state(identity)
+    state = bound_state(identity, workflow_id=workflow_id)
     folder = folder_tree(identity) if dispute is not None else None
     stands = dispute is not None and _runnable_unchanged(identity, state.get("floorFolder") or (state.get("approval") or {}).get("folder"), folder)
     if not stands:
@@ -461,7 +469,7 @@ def record_approval(identity: RepoIdentity, answer: str, *, design: JsonObject |
             raise ValueError("the folder is not in order on the original: " + "; ".join(judgment_lines(document, approval=True) or ["its manifest lists no probe"]))
         folder = document["folder"]
     candidate = active_candidate_tree(identity) if dispute is not None else None
-    with _change(identity, "advisor-dispute" if stands else "approval") as (state, writes):
+    with _change(identity, "advisor-dispute" if stands else "approval", workflow_id=workflow_id) as (state, writes):
         if not stands:
             writes.append(_hold(state, document))
             state["approval"] = {"folder": folder, "evidence": writes[0].evidence_id, "findings": answer.strip()[:6000]}
@@ -707,27 +715,36 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
                 applied = f"not applied: {exc}"
         tree = active_candidate_tree(identity)
         repaired = applied == "applied to the checkout"
+        if repaired and tree != after["tree"]:
+            applied = "applied to the checkout, but it changed during capture; review the current tree"
+            repaired = False
         left = {**(after if repaired else reviewed), "folder": folder_tree(identity)}  # what this call leaves was judged above
         pair = {"tree": tree, "folder": left["folder"]}
-        with _change(identity, "record-final", tree=tree) as (state, writes):
-            findings = state.setdefault("findings", [])
-            for entry in findings:  # a later record replaces the advisor's earlier questions
-                if entry["status"] == "live" and ("decision" in entry or entry["id"] in withdrawn):
-                    entry.update({"status": "withdrawn", "withdrawnReason": withdrawn[entry["id"]]} if entry["id"] in withdrawn else {"status": "replaced"})
-            number = len(findings)
-            for item in document["findings"]:
-                if "withdraws" not in item:
-                    number += 1
-                    found = "decision" in item or "probe" in item and rows[item["probe"]]["verdict"] != "pass"
-                    findings.append({"id": f"F{number}", **item, "status": "live" if found else "note"})
-            writes += [_hold(state, left), evidence_write(state["workflowId"], "findings-final", {
-                "verdict": word, "findings": document["findings"], "reviewed": handed, "left": pair,
-                **({"repair": repair.decode("utf-8", "replace"), "applied": applied} if repair is not None else {})})]
-            repair_err = {"repairError": applied} if applied and not repaired else {}
-            state["floorFolder"] = left["folder"]
-            state["final"] = {"look": state["final"].get("look", 1), "recorded": recorded, "verdict": word, "judged": pair, **repair_err,
-                              **({"repair": pair} if repaired else {"clean": pair} if word == "commit-ready" and repair is None else {})}
-            state.pop("settled", None)
+        try:
+            with _change(identity, "record-final", tree=tree) as (state, writes):
+                findings = state.setdefault("findings", [])
+                for entry in findings:  # a later record replaces the advisor's earlier questions
+                    if entry["status"] == "live" and ("decision" in entry or entry["id"] in withdrawn):
+                        entry.update({"status": "withdrawn", "withdrawnReason": withdrawn[entry["id"]]} if entry["id"] in withdrawn else {"status": "replaced"})
+                number = len(findings)
+                for item in document["findings"]:
+                    if "withdraws" not in item:
+                        number += 1
+                        found = "decision" in item or "probe" in item and rows[item["probe"]]["verdict"] != "pass"
+                        findings.append({"id": f"F{number}", **item, "status": "live" if found else "note"})
+                writes += [_hold(state, left), evidence_write(state["workflowId"], "findings-final", {
+                    "verdict": word, "findings": document["findings"], "reviewed": handed, "left": pair,
+                    **({"repair": repair.decode("utf-8", "replace"), "applied": applied} if repair is not None else {})})]
+                repair_err = {"repairError": applied} if applied and not repaired else {}
+                state["floorFolder"] = left["folder"]
+                state["final"] = {"look": state["final"].get("look", 1), "recorded": recorded, "verdict": word, "judged": pair, **repair_err,
+                                  **({"repair": pair} if repaired else {"clean": pair} if word == "commit-ready" and repair is None else {})}
+                state.pop("settled", None)
+        except (LedgerError, WorkflowError, OSError):
+            if applied == "applied to the checkout":
+                _git(identity, "apply", "--reverse", "-", stdin=repair)
+                _EXECUTION.get()["candidates"].pop(identity.root, None)
+            raise
         saved = None
     finally:
         if saved is not None and manifest.is_file() and folder_text(identity, "manifest") != saved:

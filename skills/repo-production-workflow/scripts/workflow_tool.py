@@ -63,6 +63,11 @@ def lead(args: list[str]) -> int:
         except SystemExit:  # --help: its text is the reply
             print(begun.getvalue(), end="")
             raise
+        repo = next((args[index + 1] for index, arg in enumerate(args[:-1]) if arg in {"--repo", "--cwd"}), None)
+        if repo is None:
+            repo = next((arg.partition("=")[2] for arg in args if arg.startswith(("--repo=", "--cwd="))), None)
+        if repo:
+            os.chdir(repo)
         return code or main(["next"])
     return main(args, evidence_file=True)
 

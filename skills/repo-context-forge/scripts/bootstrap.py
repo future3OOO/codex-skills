@@ -527,6 +527,12 @@ def main(argv: list[str]) -> int:
             return code
         snapshot = None if capture_failure else _snapshot_binding(Path(identity.root), packet, tree_before)
         try:
+            payload = json.loads(packet.read_text(encoding="utf-8"))
+            _record_pass_base(identity, slug, captured_workflow_id, payload)
+            gitnexus = payload.get("gitnexus") or {}
+            if not start and gitnexus.get("index_fresh") and gitnexus.get("repo") and gitnexus.get("indexed_candidate_tree"):
+                record_pass_start_index(identity, slug, captured_workflow_id,
+                                        str(gitnexus["repo"]), str(gitnexus["indexed_candidate_tree"]))
             commit_evidence_phase(
                 identity,
                 slug,
@@ -541,12 +547,6 @@ def main(argv: list[str]) -> int:
                     snapshot=snapshot,
                 ),
             )
-            payload = json.loads(packet.read_text(encoding="utf-8"))
-            _record_pass_base(identity, slug, captured_workflow_id, payload)
-            gitnexus = payload.get("gitnexus") or {}
-            if not start and gitnexus.get("index_fresh") and gitnexus.get("repo") and gitnexus.get("indexed_candidate_tree"):
-                record_pass_start_index(identity, slug, captured_workflow_id,
-                                        str(gitnexus["repo"]), str(gitnexus["indexed_candidate_tree"]))
         except (WorkflowError, RepoIdentityError, ValueError) as exc:
             sys.stderr.write(
                 f"<blocker>cannot record Repo Context Forge graph evidence: {exc}; "
