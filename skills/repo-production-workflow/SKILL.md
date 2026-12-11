@@ -52,8 +52,9 @@ is edited in place, and each review's diff covers the folder like code.
   project's own test runner. A probe's path is its own: no existing file's.
 - `manifest`: one line per probe. `change: COMMAND` fails on the original and passes
   on the candidate; it names a probe file or its directory. `kept: COMMAND` passes on
-  both and may run tracked tests. `floor[STATE]: COMMAND` must pass on the candidate
-  (original may pass or fail) and belongs to its author. Each of the four states
+  both and may run tracked tests. `floor[STATE] Nx: COMMAND` passes on both, and its
+  count on the candidate times N is at most its count on the original; it belongs to
+  its author. Each of the four states
   (`first`, `repeat`, `edit`, `stored`, which `code-quality` defines) takes exactly one
   line: its floor, or `n/a[STATE]: MEASURED REASON`, which is never run.
 

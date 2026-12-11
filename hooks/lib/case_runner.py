@@ -1,8 +1,9 @@
 """Run the probes of `.workflow-probes/` on Git source trees and judge them: the one pass-or-fail decision."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack
+from decimal import Decimal
 from functools import lru_cache, partial
 import hashlib
 import json
@@ -41,7 +42,7 @@ STATES = {  # the caller states a floor counts a change's cost in, each as a ref
             "and the call after it with nothing changed",
     "stored": "the exact logical bytes (st_size) of the store the change writes",
 }
-_MANIFEST = re.compile(rf"(change|kept|(?:floor|n/a)\[(?:{'|'.join(STATES)})\]):\s*(\S.*)")
+_MANIFEST = re.compile(rf"(change|kept|floor\[(?:{'|'.join(STATES)})\] [1-9]\d*(?:\.\d+)?x|n/a\[(?:{'|'.join(STATES)})\]):\s*(\S.*)")
 _COST_VALUE = re.compile(rb"([^\s]+)(?:\s+([A-Za-z][A-Za-z0-9_/-]*))?")
 
 
@@ -446,6 +447,8 @@ def charged(pids,*sources):
             except (FileNotFoundError,ProcessLookupError): pass
             break
     return total*1024
+def calls(path):
+    with open(path) as handle: return sum(int(line.split()[1]) for line in handle if line.startswith("sysc"))
 def logging(pids):
     for child in pids:
         try: descriptors=os.listdir(f"/proc/{child}/fd")
@@ -476,7 +479,8 @@ while True:
     cpu+=usage.ru_utime+usage.ru_stime
     if child==pid: status=os.waitstatus_to_exitcode(result)
 signal.setitimer(signal.ITIMER_REAL,0)
-os.write(ctrl,json.dumps([cpu,over]).encode()+b"\\n")
+# the reaped tree's read and write calls: this process's with its children's, less its own, of which two read the first file
+os.write(ctrl,json.dumps([cpu,over,2+calls("/proc/self/io")-calls("/proc/thread-self/io")]).encode()+b"\\n")
 os.close(ctrl)
 if status<0:
     if status!=-signal.SIGKILL: signal.signal(-status,signal.SIG_DFL)
@@ -523,7 +527,7 @@ def _protocol(raw: bytes, stderr: bytes) -> JsonObject:
             if field == "result":
                 fields[field] = json.loads(text)
             elif sum(stream.count(b"\n" + name) + stream.startswith(name) for stream in (raw, stderr)) > 1:
-                fields["protocolError"] = "invalid WORKFLOW_COST: more than one in a run, where each measured cost takes its own `floor[STATE]:` command"
+                fields["protocolError"] = "invalid WORKFLOW_COST: more than one in a run, where each measured cost takes its own `floor[STATE] Nx:` command"
             else:
                 matched = _COST_VALUE.fullmatch(text)
                 if not matched:
@@ -603,13 +607,13 @@ def _execute_case(identity: RepoIdentity, root: Path, command: list[str], timeou
             drain()
             os.close(ctrl_r)
         lines = [line for line in buf.splitlines() if line and line != b"S"]
-        cpu = json.loads(lines[-1]) if lines else [None, 0]
-        outcome = "incomplete" if timed_out or cpu[1] else "passed" if code == 0 else "failed"
+        cpu, over, calls = json.loads(lines[-1]) if lines else (None, 0, None)
+        outcome = "incomplete" if timed_out or over else "passed" if code == 0 else "failed"
         output = join_streams(raw, err)
         arm = {"outcome": outcome, "exitCode": code, "timedOut": timed_out, "seconds": round(time.perf_counter() - started, 3),
-               "cpuSeconds": cpu[0], "output": _tail(output)[-OUTPUT_KEPT:], **_protocol(raw, err)}
-        if cpu[1]:
-            arm["error"] = f"memory: the run held {cpu[1] >> 20} MB over its {memory >> 20} MB share"
+               "cpuSeconds": cpu, "ioCalls": calls, "output": _tail(output)[-OUTPUT_KEPT:], **_protocol(raw, err)}
+        if over:
+            arm["error"] = f"memory: the run held {over >> 20} MB over its {memory >> 20} MB share"
         if saw_session:
             arm["session"] = True
         if output and (cache_root := (_EXECUTION.get() or {}).get("cache_root")) is not None:  # a compact package names it
@@ -718,12 +722,12 @@ def read_folder(identity: RepoIdentity, versions: tuple[str, ...]):
     if folder_text(identity, ".gitignore").strip() != "*":
         errors.append(f"{FOLDER}/.gitignore must hold only `*`, which keeps the folder out of Git")
     manifest, others, declared = _manifest(identity)
-    errors += ["manifest line is no probe (change: COMMAND, kept: COMMAND, floor[STATE]: COMMAND or n/a[STATE]: MEASURED REASON; "
-               f"STATE is {', '.join(STATES)}): {line}" for line in others]
+    errors += ["manifest line is no probe (change: COMMAND, kept: COMMAND, floor[STATE] Nx: COMMAND or n/a[STATE]: MEASURED REASON; "
+               f"STATE is {', '.join(STATES)}; N is a decimal of at least 1): {line}" for line in others]
     stated = [_state(kind) for kind, _ in declared]
     errors += [f"manifest declares {state} more than once: a state takes one line" for state in STATES if stated.count(state) > 1]
     if missing := [state for state in STATES if state not in stated]:
-        errors.append(f"manifest declares no cost for {', '.join(missing)}: each state takes one `floor[STATE]` or `n/a[STATE]` line. "
+        errors.append(f"manifest declares no cost for {', '.join(missing)}: each state takes one `floor[STATE] Nx` or `n/a[STATE]` line. "
                       + "; ".join(f"{state}: {text}" for state, text in STATES.items()))
     paths = sorted({str(path) for name in probes for path in (PurePosixPath(name), *PurePosixPath(name).parents)} - {"."})
     for position, version in enumerate(versions if paths else ()):
@@ -832,17 +836,21 @@ def restore_floor(identity: RepoIdentity, author_folder: str | None) -> None:
 
 def verdict(kind: str, original: JsonObject, tree: JsonObject) -> JsonObject:
     """The one rule. A `change` probe fails on the original and passes on the tree; a `kept` probe passes on both;
-    a `floor` probe passes on the tree (original decides nothing); a printed WORKFLOW_RESULT is the same on both;
-    a run that timed out or was killed for memory decides nothing.
+    a `floor[STATE] Nx` probe passes on both, prints its WORKFLOW_COST on both, and counts on the tree, times N, at
+    most what it counts on the original, compared exactly; a printed WORKFLOW_RESULT is the same on both; a run that
+    timed out or was killed for memory decides nothing.
     `version` names the side a verdict other than pass comes from: the original's makes a probe unfit for approval."""
     for version, arm in (("original", original), ("candidate", tree)):
         if arm["outcome"] == "incomplete":
             return {"verdict": "incomplete", "version": version, "why": "did not finish: " + str(arm.get("error") or "it ran past its limit")}
         if arm.get("protocolError"):
             return {"verdict": "fail", "version": version, "why": "prints an " + arm["protocolError"]}
-    if not is_floor(kind) and (original["outcome"] == "passed") == (kind == "change"):
+    if (original["outcome"] == "passed") == (kind == "change"):
         return {"verdict": "fail", "version": "original", "why": "passes on the original: a change probe fails there" if kind == "change"
-                else "fails on the original: a kept probe passes on both versions"}
+                else f"fails on the original: a {kind.partition('[')[0]} probe passes on both versions"}
+    floor = is_floor(kind)
+    if floor and "cost" not in original:
+        return {"verdict": "fail", "version": "original", "why": "prints no WORKFLOW_COST on the original: a floor counts both versions"}
     if tree["outcome"] != "passed":
         return {"verdict": "fail", "version": "candidate", "why": "fails on the candidate"}
     if ("result" in original) != ("result" in tree):
@@ -850,6 +858,13 @@ def verdict(kind: str, original: JsonObject, tree: JsonObject) -> JsonObject:
                 + ("original" if "result" in original else "candidate") + ": print what both versions keep before asserting what changes"}
     if "result" in original and (found := _difference(original["result"], tree["result"])):
         return {"verdict": "fail", "version": "candidate", "why": "WORKFLOW_RESULT differs at " + found}
+    if floor:
+        multiple = kind[kind.index(" ") + 1:-1]
+        if "cost" not in tree:
+            return {"verdict": "fail", "version": "candidate", "why": "prints no WORKFLOW_COST on the candidate"}
+        if Decimal(str(tree["cost"])) * Decimal(multiple) > Decimal(str(original["cost"])):
+            return {"verdict": "fail", "version": "candidate", "why": f"WORKFLOW_COST {_format_count(float(tree['cost']))} times {multiple} "
+                    f"is above the original's {_format_count(float(original['cost']))}"}
     return {"verdict": "pass"}
 
 
@@ -859,16 +874,16 @@ def _format_count(value: float, unit: str = "") -> str:
 
 
 def _cost(rows: list[JsonObject]) -> JsonObject:
-    """Each probe's work count on both versions, reported in manifest order."""
+    """Each probe's work count on both versions, reported in manifest order: a floor under its state and the multiple it must meet."""
     measured = [row for row in rows if len(arms := row.get("arms", ())) == 2 and all("cost" in arm for arm in arms)]
     if not measured:
         return {}
     def format_row(row: JsonObject) -> str:
-        arms = row["arms"]
+        arms, floor = row["arms"], is_floor(row["kind"] or "")
         pair = tuple(arm["cost"] for arm in arms)
         units = tuple(str(arm.get("costUnit") or "") for arm in arms)
         summary = f"original {_format_count(pair[0], units[0])}, now {_format_count(pair[1], units[1])}" + (f" ({pair[0] / pair[1]:.3g}x)" if pair[1] else "")
-        return f"{row['command']}: {summary}" if len(measured) > 1 else summary
+        return f"{row['kind'] if floor else row['command']}: {summary}" if floor or len(measured) > 1 else summary
     return {"line": "; ".join(map(format_row, measured))}
 
 
@@ -894,7 +909,7 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
     runs as written on the original and on `tree`, each with the folder's probe files beside it at their
     repo-relative paths and in the folder itself, and gets its `verdict`. A run is taken from `previous` while its
     version, command, dependencies and every prior probe file are unchanged (an added file reruns only commands that
-    name it or name no probe file)."""
+    name it or name no probe file). A floor's runs come last, one at a time."""
     scope, versions = _EXECUTION.get(), tuple(dict.fromkeys((original, tree)))
     folder, errors, probes, manifest = read_folder(identity, versions)
     rows = [{"kind": kind, "command": command} for kind, command in manifest]
@@ -912,7 +927,7 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
         scope["resources"].enter_context(_flock(secure_dir(cache).with_suffix(".lock")))
         scope.update(cache_root=cache, finish=_finish_kept_trees, kept=dict(zip(laid.values(), (cache / "original", cache / "candidate"))))
     known = {arm["key"]: arm for row in previous for arm in row.get("arms", ())}
-    pending, alone = {}, {}
+    pending, alone, runs = {}, {}, []
     for row in rows:
         try:
             words, environment = probe_command(identity, row["command"])
@@ -924,6 +939,10 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
             row.update(verdict="fail", version="original", why=str(exc))
             continue
         row["keys"] = [hashlib.sha256(json.dumps([version, words, MAX_CASE_SECONDS, rests]).encode()).hexdigest() for version in (original, tree)]
+        runs.append((row, words, environment))
+    # a floor's runs, whichever line asks for them, by the key that shares a run: they come last, each with no run beside it
+    serial = {key for row, _, _ in runs if is_floor(row["kind"] or "") for key in row["keys"]}
+    for row, words, environment in sorted(runs, key=lambda run: not serial.isdisjoint(run[0]["keys"])):
         for key, version in zip(row["keys"], (original, tree)):
             if key in pending or _reusable(identity, known.get(key), version, original, folder, probes, words):
                 continue
@@ -936,12 +955,15 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
             _require_overlay(_executable(identity, "bwrap", environment))
             alone[key] = partial(_after, scope["first"].get(laid[version]) if state["wait"] else None, identity, state, words,
                                  MAX_CASE_SECONDS, environment, scope["cancel"], first=laid[version] not in scope["first"], scope=scope)
+            if key in serial:
+                wait(pending.values())
             pending[key] = scope["pool"].submit(alone[key], scope["memory"], tuple(scope["objects"].items()))
             if state["wait"]:
                 scope["first"].setdefault(laid[version], pending[key])
+    wait(pending.values())
     for key, execute in alone.items():  # a run that did not finish beside others, or for memory, runs once more alone
         result = pending[key].result()
-        if result["outcome"] == "incomplete" and not result.get("session") and (len(alone) > 1 or not result["timedOut"]):
+        if result["outcome"] == "incomplete" and not result.get("session") and (len(alone) > 1 and key not in serial or not result["timedOut"]):
             pending[key] = scope["pool"].submit(execute, _memory_available(), tuple(scope["objects"].items()))
             pending[key].result()
     for row in rows:

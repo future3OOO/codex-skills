@@ -495,8 +495,8 @@ CHANNELS = (
     ("intent", "original request, then the user's instructions after begin: the completeness oracle this pass answers to"),
     ("advisor-projection", "advisor projection (schemaVersion 1)"),
     ("contract", f"{FOLDER}/contract.md as it stands"),
-    ("probes", "each probe's verdict and its run on both versions, with cost, CPU seconds and last output line (one that passes and stands "
-               "as you last judged it: cost and output path only); then the cost line"),
+    ("probes", "each probe's verdict and its run on both versions, with cost, ioCalls (the read and write calls of its whole process tree), "
+               "CPU seconds and last output line (one that passes and stands as you last judged it: cost and output path only); then the cost line"),
     ("findings", "finding ledger: every recorded claim with its probe or question, its status (a withdrawal with its reason), and whether it is open"),
     ("diff", "the pass's diff of the code (passStartOid^{tree} -> candidate; a deleted file is its header and line count), then of "
              f"{FOLDER}/ since approval"),
@@ -570,7 +570,7 @@ def package(identity: RepoIdentity, role: str, directory: str, *, dispute: str |
             if not whole:
                 return {key: arm[key] for key in ("cost", "log") if arm.get(key) is not None}
             failed = arm["outcome"] != "passed"
-            return {key: arm[key] for key in ("outcome", "exitCode", "cost", "cpuSeconds", "seconds", "result", "error", *(("log",) if failed else ()))
+            return {key: arm[key] for key in ("outcome", "exitCode", "cost", "ioCalls", "cpuSeconds", "seconds", "result", "error", *(("log",) if failed else ()))
                     if arm.get(key) is not None} | ({"output": arm["output"][-800:]} if failed else _last_line(arm))
         probes = [{"probe": f"{row['kind']}: {row['command']}", **{key: row[key] for key in ("verdict", "version", "why") if key in row},
                    **{side: run(arm, row["verdict"] != "pass" or (row["kind"], row["command"]) not in standing)
