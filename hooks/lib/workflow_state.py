@@ -395,11 +395,17 @@ def _recover_record(identity: RepoIdentity) -> None:
         try:
             _git(identity, "apply", "--reverse", "--check", "-", stdin=repair.encode())
             _git(identity, "apply", "--reverse", "-", stdin=repair.encode())
-            current = active_candidate_tree(identity)
+            if scope := _EXECUTION.get():
+                scope["candidates"].pop(identity.root, None)
+            (Path(identity.root) / FOLDER / "manifest").write_text(saved["manifest"])
+            journal.unlink()
+            return
         except RuntimeError:
             pass
     if current == saved["tree"]:
         (Path(identity.root) / FOLDER / "manifest").write_text(saved["manifest"])
+        if scope := _EXECUTION.get():
+            scope["candidates"].pop(identity.root, None)
     journal.unlink()
 
 
