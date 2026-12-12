@@ -25,7 +25,7 @@ The project is the source of truth; the estate is an install artifact.
   GitNexus hook stays live-managed).
 - `scripts/` — `estate_xform.py` + `sync-from-upstream.sh` /
   `sync-to-upstream.sh`.
-- `docs/` — historical design docs.
+- `docs/ideas/` — design proposals.
 - Tests exist in the repo for CI; `install.sh` excludes them from the estate.
 
 ## Developing this estate
