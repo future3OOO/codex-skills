@@ -72,9 +72,9 @@ Show counts and a one-line summary per issue. Let the maintainer pick.
 
 2. **Recommend.** Give the category/state recommendation and decisive evidence. If the maintainer already authorized the issue update, apply it; otherwise wait for direction. Do not ask again for existing authorization.
 
-3. **Reproduce (bugs only).** Before any grilling, attempt reproduction: read the reporter's steps, trace the relevant code, run tests or commands. Report what happened — successful repro with code path, failed repro, or insufficient detail (a strong `needs-info` signal). A confirmed repro makes a much stronger agent brief.
+3. **Reproduce (bugs only).** Before asking questions, follow the reporter's steps, trace the relevant code, and run tests or commands. Report whether the bug reproduced and where, whether the attempt failed, or whether more information is needed.
 
-4. **Grill (if needed).** If the issue needs fleshing out, run a `/grill-with-docs` session.
+4. **Clarify (if needed).** Ask only about decisions or missing facts the issue and repository leave unresolved.
 
 5. **Apply the outcome:**
    - `ready-for-agent` — reconcile the authoritative brief ([AGENT-BRIEF.md](AGENT-BRIEF.md)); do not append a competing version.
@@ -86,7 +86,7 @@ Show counts and a one-line summary per issue. Let the maintainer pick.
 
 ## Quick state override
 
-If the maintainer says "move #42 to ready-for-agent", trust them and apply the role directly. Confirm what you're about to do (role changes, comment, close), then act. Skip grilling; create or reconcile the brief from the existing request and evidence. Ask only for missing information that cannot be discovered.
+If the maintainer says "move #42 to ready-for-agent", trust them and apply the role directly. Confirm what you're about to do (role changes, comment, close), then act. Create or reconcile the brief from the existing request and evidence. Ask only for missing information that cannot be discovered.
 
 ## Needs-info template
 
@@ -104,7 +104,7 @@ If the maintainer says "move #42 to ready-for-agent", trust them and apply the r
 - question 2
 ```
 
-Capture everything resolved during grilling under "established so far" so the work isn't lost. Questions must be specific and actionable, not "please provide more info".
+Record resolved questions under "established so far" and ask specific, actionable follow-ups.
 
 ## Resuming a previous session
 
