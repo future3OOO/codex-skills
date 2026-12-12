@@ -6,19 +6,9 @@ import os
 import sys
 from pathlib import Path
 
-from .git_scope import git_ok, git_text
+from hooks.lib.repo_identity import RepoIdentityError, resolve_repo_identity
+
 from .runner import check, format_text
-
-
-def read_optional_input(value: str) -> tuple[str, str | None]:
-    if not value:
-        return "", None
-    if value == "-":
-        return sys.stdin.read(), None
-    try:
-        return Path(value).read_text(encoding="utf-8", errors="replace"), None
-    except OSError as exc:
-        return "", f"could not read optional input {value}: {exc}"
 
 
 def main(argv: list[str]) -> int:
@@ -28,9 +18,6 @@ def main(argv: list[str]) -> int:
     check_parser.add_argument("--repo", default=os.getcwd())
     check_parser.add_argument("--base-ref", default="")
     check_parser.add_argument("--json", action="store_true")
-    check_parser.add_argument("--fail-on-warnings", action="store_true")
-    check_parser.add_argument("--repo-context-packet", default="")
-    check_parser.add_argument("--gitnexus-context-json", default="")
     check_parser.add_argument(
         "--staged-only",
         action="store_true",
@@ -39,25 +26,15 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     repo = Path(args.repo).resolve()
-    if not git_ok(repo, ["rev-parse", "--show-toplevel"]):
+    try:
+        identity = resolve_repo_identity(repo)  # once: a worktree capture reuses it
+    except RepoIdentityError:
         print(f"ERROR: not a git repository: {repo}", file=sys.stderr)
         return 1
-    root = Path(git_text(repo, ["rev-parse", "--show-toplevel"]).strip()).resolve()
-    repo_context_packet, repo_context_error = read_optional_input(args.repo_context_packet)
-    gitnexus_context_json, gitnexus_context_error = read_optional_input(args.gitnexus_context_json)
+    root = Path(identity.root)
     if args.staged_only and not args.base_ref:
         parser.error("--staged-only requires --base-ref")
-    result = check(
-        root,
-        args.base_ref or None,
-        args.fail_on_warnings,
-        repo_context_packet,
-        gitnexus_context_json,
-        args.staged_only,
-    )
-    optional_errors = [error for error in (repo_context_error, gitnexus_context_error) if error]
-    if optional_errors:
-        result["warnings"] = [*result.get("warnings", []), *optional_errors]
+    result = check(root, args.base_ref or None, args.staged_only, identity)
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:

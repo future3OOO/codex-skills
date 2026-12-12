@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import fcntl
 import filecmp
+import hashlib
 import json
 import os
 import pwd
@@ -21,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from hooks.lib.repo_identity import RepoIdentity, RepoIdentityError, resolve_repo_identity  # noqa: E402
-from hooks.lib.state_store import _active_candidate_tree  # noqa: E402
+from hooks.lib.state_store import _active_candidate_tree, atomic_write_bytes  # noqa: E402
 from hooks.lib.workflow_documents import graph_evidence_document  # noqa: E402
 from hooks.lib.workflow_state import (  # noqa: E402
     NO_INSTANCE_ID,
@@ -30,7 +31,7 @@ from hooks.lib.workflow_state import (  # noqa: E402
     instance_id,
     read_workflow,
     record_base_oid,
-    record_pass_start_snapshot,
+    record_pass_start_index,
     safe_slug,
 )
 
@@ -46,6 +47,7 @@ _MEMINFO = Path("/proc/meminfo")
 INTAKE_MEM_RESERVE_MB = 6000
 INTAKE_PRODUCER_PEAK_MB = 1700
 INTAKE_POLL_SECONDS = 0.25
+FIXED_STEPS = re.compile(rb"^(?:critical_area_steps|required_behavior):\n(?:- .*\n)*", re.M)
 
 
 def _real_home() -> Path:
@@ -89,8 +91,7 @@ def _acquire_intake_slot() -> int:
     Slot files are never unlinked: removing one would hand later waiters a
     fresh inode and break exclusion, the same convention as the intake lock.
     Each pass counts every held slot, including reservations above a newly
-    shrunken limit. Updated adapters serialize count-and-claim; older adapters
-    must be upgraded before mixed-version admissions share that guarantee.
+    shrunken limit, and serializes count-and-claim.
     """
     slots = _real_home() / ".cache" / "repo-context-forge" / "intake-slots"
     slots.mkdir(parents=True, exist_ok=True)
@@ -158,7 +159,7 @@ def _remove_option(argv: list[str], name: str) -> tuple[list[str], str | None]:
     return output, value
 
 
-def _record_pass_base(identity: RepoIdentity, slug: str, workflow_id: str, packet: Path) -> None:
+def _record_pass_base(identity: RepoIdentity, slug: str, workflow_id: str, payload: dict) -> None:
     """Record the packet's already-resolved base as the pass's immutable OID.
 
     The producer owns base resolution, and its no-base sentinel is the head
@@ -169,7 +170,6 @@ def _record_pass_base(identity: RepoIdentity, slug: str, workflow_id: str, packe
     The first recorded OID survives reruns; a rerun that resolves a different
     commit is reported, never silently absorbed.
     """
-    payload = json.loads(packet.read_text(encoding="utf-8"))
     target = payload.get("target_state")
     git_facts = payload.get("git")
     base_ref = target.get("base_ref") if isinstance(target, dict) else None
@@ -182,57 +182,6 @@ def _record_pass_base(identity: RepoIdentity, slug: str, workflow_id: str, packe
         sys.stderr.write(
             f"note: pass base already recorded as {recorded}; this bootstrap resolved "
             f"{merge_base}; keeping the immutable recorded base\n"
-        )
-
-
-def _pass_start_snapshot(packet: Path) -> tuple[dict[str, str] | None, str]:
-    """The identity of the index this intake analysed, or None when it is not complete.
-
-    The advisory reaches this pass's index through the GitNexus selector and
-    diffs the current candidate against the tree that index was built from. That
-    tree is the index's own `indexedTree`, written by the producer that built it:
-    the packet's `indexed_candidate_tree` is the analysed checkout's HEAD tree,
-    which is a different object and not the baseline `detect-changes` reports
-    using. Anything short of the whole identity records nothing, because a
-    consumer cannot tell a missing field from an absent baseline.
-    """
-    payload = json.loads(packet.read_text(encoding="utf-8"))
-    gitnexus = payload.get("gitnexus")
-    target = payload.get("target_state")
-    gitnexus = gitnexus if isinstance(gitnexus, dict) else {}
-    target = target if isinstance(target, dict) else {}
-    index_path = str(gitnexus.get("index_path") or "")
-    if not index_path:
-        return None, "the packet names no index directory for this analysis"
-    try:
-        meta = json.loads((Path(index_path) / "meta.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        return None, f"the index metadata at {index_path} could not be read: {exc}"
-    snapshot = {
-        "indexRepo": str(gitnexus.get("repo") or ""),
-        "indexPath": index_path,
-        "analysisRepo": str(target.get("analysis_repo") or gitnexus.get("expected_repo_path") or ""),
-        "sourceCommit": str(meta.get("lastCommit") or ""),
-        "indexedTree": str(meta.get("indexedTree") or ""),
-        "recordedAt": str(meta.get("indexedAt") or ""),
-    }
-    missing = sorted(name for name, value in snapshot.items() if not value.strip())
-    if missing:
-        return None, f"the index at {index_path} records no {', '.join(missing)}"
-    return snapshot, ""
-
-
-def _record_pass_start(identity: RepoIdentity, slug: str, workflow_id: str, packet: Path) -> None:
-    """Record the pass-start index identity, first run wins, differing reruns reported."""
-    snapshot, gap = _pass_start_snapshot(packet)
-    if snapshot is None:
-        record_pass_start_snapshot(identity, slug, workflow_id, gap=gap)
-        return
-    recorded = record_pass_start_snapshot(identity, slug, workflow_id, snapshot).get("passStartSnapshot")
-    if recorded != snapshot:
-        sys.stderr.write(
-            f"note: pass-start snapshot already recorded as {recorded}; this intake resolved "
-            f"{snapshot}; keeping the immutable recorded snapshot\n"
         )
 
 
@@ -265,9 +214,23 @@ def _run_producer(args: list[str]) -> int:
             )
         finally:
             os.close(slot)
-    sys.stdout.buffer.write(result.stdout)
+    _emit_packet(result.returncode, result.stdout)
     sys.stderr.buffer.write(result.stderr)
     return result.returncode
+
+
+def _emit_packet(code: int, output: bytes) -> None:
+    """Print the banner, its coverage plan once and without the fixed steps every packet repeats, and the path of the whole
+    packet, GitNexus analysis included, saved under its content hash in the account's own cache, which a HOME override
+    cannot move; print anything else as it came."""
+    marker = b"\nEND_REPO_CONTEXT_FORGE_REQUIRED_INTAKE\n"
+    end = output.find(marker) + len(marker)
+    if code or end < len(marker):
+        sys.stdout.buffer.write(output)
+        return
+    saved = _real_home() / ".cache" / "repo-context-forge" / "packets" / f"{hashlib.sha256(output).hexdigest()[:16]}.txt"
+    atomic_write_bytes(saved, output)
+    sys.stdout.buffer.write(FIXED_STEPS.sub(b"", output[:end]) + b"full_packet: " + os.fsencode(saved) + b"\n")
 
 
 def _git(root: Path, *args: str, env: dict[str, str] | None = None) -> tuple[str, str]:
@@ -412,46 +375,30 @@ def _overlay_mismatch(root: Path, analysis_repo: Path, head_sha: str, tree: str)
     return ""
 
 
-def _snapshot_binding(
-    root: Path,
-    packet_path: Path,
-    tree_before: str,
-) -> tuple[dict[str, str] | None, str]:
-    """The measured claim "this analysis covered snapshot tree T", or its gap.
+def _snapshot_binding(root: Path, packet_path: Path, tree_before: str) -> dict[str, str] | None:
+    """The measured claim "this analysis covered snapshot tree T", or None.
 
     The binding is asserted only from measurements taken here: the source tree
     held still across the producer run, the packet's base ref resolves, and the
-    analysis worktree demonstrably materialized the snapshot. Anything less
-    records the named gap instead — the gate then reports the honest absence.
+    analysis worktree demonstrably materialized the snapshot. The advisor
+    projection must then name that tree; anything less leaves it unchecked.
     """
     tree_after, failure = _worktree_snapshot(root)
-    if failure:
-        return None, f"snapshot capture failed after the producer run: {failure}"
-    if tree_after != tree_before:
-        return None, (
-            "the worktree changed during the producer run "
-            f"({tree_before[:12]} then {tree_after[:12]})"
-        )
+    if failure or tree_after != tree_before:
+        return None
     try:
         packet = json.loads(packet_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        return None, f"the machine packet could not be read: {exc}"
+    except (OSError, ValueError):
+        return None
     target = packet.get("target_state") if isinstance(packet, dict) else None
     target = target if isinstance(target, dict) else {}
-    head_sha = str(target.get("head_sha") or "")
-    analysis_repo = str(target.get("analysis_repo") or "")
-    base_ref = str(target.get("base_ref") or "")
-    if not head_sha or not analysis_repo:
-        return None, "the packet names no analyzed head or analysis worktree"
-    if not base_ref:
-        return None, "the packet names no base ref to declare the evidence against"
+    head_sha, analysis_repo, base_ref = (str(target.get(key) or "") for key in ("head_sha", "analysis_repo", "base_ref"))
+    if not (head_sha and analysis_repo and base_ref):
+        return None
     base_sha, failure = _git(root, "rev-parse", "--verify", f"{base_ref}^{{commit}}")
-    if failure:
-        return None, f"the packet base ref does not resolve to a commit: {base_ref}"
-    mismatch = _overlay_mismatch(root, Path(analysis_repo), head_sha, tree_before)
-    if mismatch:
-        return None, mismatch
-    return {"base": base_sha.strip(), "candidate": tree_before}, ""
+    if failure or _overlay_mismatch(root, Path(analysis_repo), head_sha, tree_before):
+        return None
+    return {"base": base_sha.strip(), "candidate": tree_before}
 
 
 def main(argv: list[str]) -> int:
@@ -466,7 +413,7 @@ def main(argv: list[str]) -> int:
         )
     revalidate = "--revalidate" in argv
     if revalidate:
-        # Fast post-intake revalidation (issue #182): the typed gate needs a
+        # Fast post-intake revalidation (issue #182): an advisor checkpoint needs a
         # candidate-bound graph projection, not another SoulForge map build.
         # These wrapper-owned refusals run before the producer-existence
         # check, so they hold in every environment — CI without the producer
@@ -555,16 +502,17 @@ def main(argv: list[str]) -> int:
         state = read_workflow(identity)
         if state is None or state.get("slug") != slug:
             raise WorkflowError("Repo Context Forge slug does not match the active workflow")
+        if _extract_option(args, "--intent") is None:
+            args += ["--intent", str(state.get("intent", ""))]
         captured_workflow_id = instance_id(state)
         if captured_workflow_id is None:
             raise WorkflowError(NO_INSTANCE_ID)
+        if start := state.get("passStartIndex"):
+            # A later intake of this pass: leave its first index as it is and compare with it.
+            args += ["--pass-start-index", *map(str, start)]
     except (WorkflowError, RepoIdentityError, ValueError) as exc:
         sys.stderr.write(f"<blocker>cannot bind Repo Context Forge to the active workflow: {exc}</blocker>\n")
         return 2
-    if state.get("passStartSnapshot"):
-        # The pass already indexed a checkout and recorded it as its baseline;
-        # the producer's candidate slot keeps this intake off that one.
-        args.append("--candidate-slot")
     # The machine packet is asked of the same packet-generation pass that renders the
     # prompt, into a private directory this process owns: one graph execution, and
     # nothing written to the user's checkout or the state root.
@@ -577,10 +525,7 @@ def main(argv: list[str]) -> int:
         code = _run_producer([*args, "--packet-json-out", str(packet)])
         if code != 0:
             return code
-        if capture_failure:
-            snapshot, snapshot_gap = None, f"snapshot capture failed: {capture_failure}"
-        else:
-            snapshot, snapshot_gap = _snapshot_binding(Path(identity.root), packet, tree_before)
+        snapshot = None if capture_failure else _snapshot_binding(Path(identity.root), packet, tree_before)
         try:
             commit_evidence_phase(
                 identity,
@@ -594,15 +539,14 @@ def main(argv: list[str]) -> int:
                     source_root=str(identity.root),
                     canonical_source_repo=canonical_repo_identity(Path(identity.root)),
                     snapshot=snapshot,
-                    snapshot_gap=snapshot_gap or None,
                 ),
             )
-            _record_pass_base(identity, slug, captured_workflow_id, packet)
-            if not revalidate:
-                # Revalidation analyses the dirty candidate, a different graph
-                # the typed gate consumes; the advisory's baseline stays the
-                # index this pass started against.
-                _record_pass_start(identity, slug, captured_workflow_id, packet)
+            payload = json.loads(packet.read_text(encoding="utf-8"))
+            _record_pass_base(identity, slug, captured_workflow_id, payload)
+            gitnexus = payload.get("gitnexus") or {}
+            if not start and gitnexus.get("index_fresh") and gitnexus.get("repo") and gitnexus.get("indexed_candidate_tree"):
+                record_pass_start_index(identity, slug, captured_workflow_id,
+                                        str(gitnexus["repo"]), str(gitnexus["indexed_candidate_tree"]))
         except (WorkflowError, RepoIdentityError, ValueError) as exc:
             sys.stderr.write(
                 f"<blocker>cannot record Repo Context Forge graph evidence: {exc}; "

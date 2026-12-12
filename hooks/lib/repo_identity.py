@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 """Canonical repository identity, owned in exactly one file.
 
-The byte contract is exact: resolve the Git top-level, canonicalise it through
-``realpath -e``, then feed the canonical root to the POSIX checksum utility
-without a trailing newline. All state writers and readers import this module;
-none may derive a repository key locally.
+The byte contract is exact: resolve the Git top-level, canonicalise it as
+``realpath -e`` does, then take the POSIX ``cksum`` of the canonical root
+without a trailing newline, both in this process. All state writers and
+readers import this module; none may derive a repository key locally.
 """
 from __future__ import annotations
 
-import argparse
-import json
 import os
 import subprocess
 from dataclasses import dataclass
@@ -39,15 +37,16 @@ class RepoIdentity:
     def as_dict(self) -> dict[str, str]:
         return {"root": str(self.root), "key": self.key}
 
-    def common_git_directory(self) -> str:
-        """The shared Git repository, distinct from this worktree's state key."""
-        result = subprocess.run(
-            ["git", "-C", str(self.root), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            text=True, capture_output=True, check=False,
-        )
-        if result.returncode:
-            raise RepoIdentityError(result.stderr.strip())
-        return result.stdout.strip()
+
+def _cksum(data: bytes) -> int:
+    """POSIX `cksum`: the CRC of polynomial 0x04C11DB7, most significant bit first, over the bytes and then their length
+    in the fewest octets that hold it, least significant first, complemented."""
+    crc = 0
+    for byte in data + len(data).to_bytes((len(data).bit_length() + 7) // 8, "little"):
+        crc ^= byte << 24
+        for _ in range(8):
+            crc = (crc << 1 ^ 0x04C11DB7 if crc & 0x80000000 else crc << 1) & 0xFFFFFFFF
+    return crc ^ 0xFFFFFFFF
 
 
 def _probe(path: str | os.PathLike[str]) -> str:
@@ -76,24 +75,9 @@ def resolve_repo_identity(path: str | os.PathLike[str]) -> RepoIdentity:
     if not top:
         raise RepoIdentityError(f"git returned an empty top-level for {probe!r}")
     try:
-        root = subprocess.run(
-            ["realpath", "-e", top],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=True,
-        ).stdout.rstrip("\r\n")
-        if not root:
-            raise RepoIdentityError(f"realpath returned an empty root for {top!r}")
-        checksum_output = subprocess.run(
-            ["cksum"],
-            input=root.encode("utf-8"),
-            capture_output=True,
-            timeout=10,
-            check=True,
-        ).stdout.decode("ascii", errors="strict")
-        key = checksum_output.split()[0]
-    except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired, UnicodeError, IndexError) as exc:
+        root = os.path.realpath(top, strict=True)
+        key = str(_cksum(root.encode("utf-8")))
+    except (OSError, UnicodeError) as exc:
         raise RepoIdentityError(f"cannot derive canonical repository identity for {top!r}: {exc}") from exc
     return RepoIdentity(CanonicalRoot(root), key)
 
@@ -104,27 +88,3 @@ def try_resolve_repo_identity(path: str | os.PathLike[str]) -> RepoIdentity | No
         return resolve_repo_identity(path)
     except RepoIdentityError:
         return None
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--path", "--cwd", dest="path", default=os.getcwd())
-    parser.add_argument("--field", choices=("root", "key"))
-    parser.add_argument("--json", action="store_true")
-    args = parser.parse_args(argv)
-    try:
-        identity = resolve_repo_identity(args.path)
-    except RepoIdentityError as exc:
-        print(f"error: {exc}", file=os.sys.stderr)
-        return 2
-    if args.json:
-        print(json.dumps(identity.as_dict(), sort_keys=True))
-    elif args.field:
-        print(getattr(identity, args.field))
-    else:
-        print(f"{identity.key}\t{identity.root}")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

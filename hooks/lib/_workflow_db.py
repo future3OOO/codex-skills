@@ -3,11 +3,11 @@ This is not a selectable backend or public persistence Interface.  It is the
 workflow Module's local-runtime implementation: one on-disk database per
 repository slot. Events are receipts; each workflow's current state lives on its
 row, and the active workflow is the one the latest activating event names.
-Evidence stores Behavior Map items and run rows once each, content-addressed.
+Evidence stores a judged probe's row and a gate report once each, content-addressed.
 """
 from __future__ import annotations
 import contextlib
-import contextvars
+from functools import partial
 import hashlib
 import json
 import os
@@ -17,46 +17,38 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, NoReturn, Sequence
 from .repo_identity import RepoIdentity
-from .state_store import _active_candidate_tree, codex_home, repo_state_dir, utc_timestamp
+from .state_store import _candidate_matches, repo_state_dir, state_root, utc_timestamp
 DATABASE_NAME = "workflow.sqlite3"
 DATABASE_FILES = frozenset({DATABASE_NAME, *(f"{DATABASE_NAME}{suffix}" for suffix in ("-journal", "-wal", "-shm"))})
 AUTHORITY = "sqlite-event-ledger-v1"
 STATE_SCHEMA_VERSION = 1
-# Format 3 keeps state on workflow rows and evidence lists as zlib-compressed parts
-# (a format-2 ledger's text parts still read). The tables a pre-#96 estate reads first
-# are views over a function no SQLite build defines, and a trigger refuses the format
-# a format-2 estate stamps first, so either fails naming the format and writes nothing.
-# Bumping this: the migration must drop and recreate format_guard.
-LEDGER_FORMAT = "3"
-FORMAT_REFUSAL = f"workflow ledger format v{LEDGER_FORMAT} needs the upgraded workflow estate"
+# Format 4 holds passes whose unit of proof is the probe: a judged folder, never a requirement map. A ledger
+# of another format belongs to the workflow tree that wrote it and is refused.
+LEDGER_FORMAT = "4"
 POLICY_VERSION = 1
 BUSY_TIMEOUT_MS = 2500
-# Lists stored as content-addressed parts: the same item, run or gate report is
+# Lists stored as content-addressed parts: the same probe row or gate report is
 # written once however many evidence documents carry it.
-PART_PATHS = (("behaviorMap",), ("runs",), ("document", "behaviorMap"), ("preflightDraft", "behaviorMap"), ("report",))
-# `record --check`: every recorder runs its whole transaction, then rolls back.
-CHECK_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar("check_only", default=False)
+PART_PATHS = (("rows",), ("report",))
 JsonObject = dict[str, object]
 class LedgerError(RuntimeError):
     """The authoritative workflow ledger could not be read or changed."""
+class WorkflowError(LedgerError):
+    """Base error for invalid workflow operations."""
 class LedgerBusy(LedgerError):
     """A bounded SQLite wait expired."""
 @dataclass(frozen=True)
-class EvidenceWrite:
-    evidence_id: str
+class _LedgerWrite:
+    logical_id: str
     workflow_id: str
     kind: str
     schema_version: int
     recorded_at: str
-    document: JsonObject
-@dataclass(frozen=True)
-class ManifestWrite:
-    manifest_id: str
-    workflow_id: str
-    kind: str
-    schema_version: int
-    recorded_at: str
-    document: dict[str, str]
+    document: object
+    @property
+    def evidence_id(self) -> str:
+        return self.logical_id
+EvidenceWrite = _LedgerWrite
 @dataclass(frozen=True)
 class WorkflowRetentionItem:
     workflow_id: str
@@ -71,52 +63,16 @@ class RetentionApplyResult:
 def _canonical(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 def _logical_id(prefix: str, workflow_id: str, kind: str, document: object) -> str:
-    payload = "\0".join((workflow_id, kind, _canonical(document))).encode("utf-8")
-    return f"{prefix}-{hashlib.sha256(payload).hexdigest()[:32]}"
-def evidence_write(
-    workflow_id: str,
-    kind: str,
-    document: JsonObject,
-    *,
-    schema_version: int = 1,
-    recorded_at: str | None = None,
-) -> EvidenceWrite:
-    return EvidenceWrite(
-        _logical_id("evidence", workflow_id, kind, document),
-        workflow_id,
-        kind,
-        schema_version,
-        recorded_at or utc_timestamp(),
-        document,
-    )
-def manifest_write(
-    workflow_id: str,
-    kind: str,
-    document: dict[str, str],
-    *,
-    schema_version: int = 1,
-    recorded_at: str | None = None,
-) -> ManifestWrite:
-    return ManifestWrite(
-        _logical_id("manifest", workflow_id, kind, document),
-        workflow_id,
-        kind,
-        schema_version,
-        recorded_at or utc_timestamp(),
-        document,
-    )
-def database_path(identity: RepoIdentity) -> Path:
-    override = os.environ.get("CODEX_WORKFLOW_STATE_ROOT")
-    root = Path(override).expanduser() if override else codex_home() / "state"
-    return root / identity.key / DATABASE_NAME
+    return f"{prefix}-{hashlib.sha256('\0'.join((workflow_id, kind, _canonical(document))).encode('utf-8')).hexdigest()[:32]}"
+def _ledger_write(prefix: str, workflow_id: str, kind: str, document: object, *, schema_version: int = 1, recorded_at: str | None = None) -> _LedgerWrite:
+    return _LedgerWrite(_logical_id(prefix, workflow_id, kind, document), workflow_id, kind, schema_version, recorded_at or utc_timestamp(), document)
+evidence_write = partial(_ledger_write, "evidence")
 def _store_exists(identity: RepoIdentity) -> bool:
-    return database_path(identity).exists()
+    return (state_root(create=False) / identity.key / DATABASE_NAME).exists()
 def _private_sidecars(path: Path) -> None:
     for suffix in ("", "-journal", "-wal", "-shm"):
-        candidate = Path(f"{path}{suffix}")
         try:
-            if candidate.exists():
-                candidate.chmod(0o600)
+            Path(f"{path}{suffix}").chmod(0o600)
         except OSError:
             pass
 def _raise_operational(exc: sqlite3.OperationalError) -> NoReturn:
@@ -194,12 +150,6 @@ def _schema(connection: sqlite3.Connection) -> None:
             workflow_id TEXT NOT NULL REFERENCES workflows(workflow_id) ON DELETE CASCADE,
             part_json TEXT NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS review_manifests (
-            manifest_id TEXT PRIMARY KEY,
-            workflow_id TEXT NOT NULL REFERENCES workflows(workflow_id) ON DELETE CASCADE,
-            kind TEXT NOT NULL, recorded_at TEXT NOT NULL,
-            schema_version INTEGER NOT NULL, manifest_json TEXT NOT NULL
-        );
         CREATE TABLE IF NOT EXISTS workflow_events (
             event_id INTEGER PRIMARY KEY AUTOINCREMENT,
             workflow_id TEXT NOT NULL REFERENCES workflows(workflow_id) ON DELETE CASCADE,
@@ -215,11 +165,6 @@ def _schema(connection: sqlite3.Connection) -> None:
             evidence_id TEXT NOT NULL REFERENCES evidence(evidence_id) ON DELETE RESTRICT,
             PRIMARY KEY(event_id, evidence_id)
         );
-        CREATE TABLE IF NOT EXISTS event_manifests (
-            event_id INTEGER NOT NULL REFERENCES workflow_events(event_id) ON DELETE CASCADE,
-            manifest_id TEXT NOT NULL REFERENCES review_manifests(manifest_id) ON DELETE RESTRICT,
-            PRIMARY KEY(event_id, manifest_id)
-        );
         CREATE INDEX IF NOT EXISTS workflow_events_by_workflow
             ON workflow_events(workflow_id, event_id);
         CREATE INDEX IF NOT EXISTS evidence_by_workflow
@@ -231,88 +176,26 @@ def _begin_write(connection: sqlite3.Connection) -> None:
         connection.execute("BEGIN IMMEDIATE")
     except sqlite3.OperationalError as exc:
         _raise_operational(exc)
-def _object(connection: sqlite3.Connection, name: str) -> str | None:
-    row = connection.execute("SELECT type FROM sqlite_master WHERE name = ?", (name,)).fetchone()
-    return None if row is None else str(row["type"])
 def _metadata(connection: sqlite3.Connection, key: str) -> str | None:
-    """Format 2 keeps metadata in ledger_metadata; an older ledger still has its
-    metadata table until its migration renames it."""
-    table = "metadata" if _object(connection, "metadata") == "table" else "ledger_metadata"
-    if _object(connection, table) is None:
+    if connection.execute("SELECT 1 FROM sqlite_master WHERE name = 'ledger_metadata'").fetchone() is None:
         return None
-    row = connection.execute(f"SELECT value FROM {table} WHERE key = ?", (key,)).fetchone()
+    row = connection.execute("SELECT value FROM ledger_metadata WHERE key = ?", (key,)).fetchone()
     return str(row["value"]) if row is not None else None
-def _validate_repository_identity(connection: sqlite3.Connection, identity: RepoIdentity) -> None:
-    expected = {"repo_key": identity.key, "repo_root": str(identity.root)}
-    for key, value in expected.items():
-        stored = _metadata(connection, key)
-        if stored != value:
-            raise LedgerError("workflow database repository identity does not match this checkout")
 def _validate_state_identity(identity: RepoIdentity, state: JsonObject) -> None:
     if state.get("repo") != identity.as_dict():
         raise LedgerError("canonical workflow state repository identity does not match this checkout")
-def _snapshot_era(connection: sqlite3.Connection) -> bool:
-    return any(row["name"] == "state_json" for row in connection.execute("PRAGMA table_info(workflow_events)"))
 def _ensure_authority(connection: sqlite3.Connection, identity: RepoIdentity) -> None:
-    """Stamp a new ledger, or bring an older one to this format; either commits whole
-    or leaves the ledger untouched. Each check reads one snapshot, and the locked one
-    repeats it: a racing opener may migrate the ledger between reads."""
-    connection.execute("BEGIN")
-    current = _metadata(connection, "format") == LEDGER_FORMAT
-    connection.rollback()
-    if not current:
+    """Stamp a new ledger with its format and repository identity, or check an existing one's; only stamping writes."""
+    if _metadata(connection, "format") is None:
         _begin_write(connection)
-        if current := _metadata(connection, "format") == LEDGER_FORMAT:
-            connection.rollback()
-    if current:
-        _validate_repository_identity(connection, identity)
-        return
-    try:
-        if _object(connection, "metadata") == "table":
-            connection.execute("INSERT INTO ledger_metadata SELECT key, value FROM metadata")
-        if _metadata(connection, "authority") == AUTHORITY:
-            _validate_repository_identity(connection, identity)
-        else:
-            connection.executemany(
-                "INSERT INTO ledger_metadata(key, value) VALUES (?, ?)",
-                (("repo_key", identity.key), ("repo_root", str(identity.root)), ("authority", AUTHORITY)),
-            )
-        if _snapshot_era(connection):
-            if not any(row["name"] == "state_json" for row in connection.execute("PRAGMA table_info(workflows)")):
-                connection.execute("ALTER TABLE workflows ADD COLUMN state_json TEXT")
-            connection.execute(
-                """UPDATE workflows SET state_json = (
-                       SELECT event.state_json FROM workflow_events AS event
-                       WHERE event.workflow_id = workflows.workflow_id
-                       ORDER BY event.event_id DESC LIMIT 1)"""
-            )
-            connection.execute("ALTER TABLE workflow_events DROP COLUMN state_json")
-        connection.execute("INSERT OR REPLACE INTO ledger_metadata(key, value) VALUES ('format', ?)", (LEDGER_FORMAT,))
-        connection.execute(
-            "CREATE TRIGGER IF NOT EXISTS format_guard BEFORE INSERT ON ledger_metadata "
-            f"WHEN NEW.key = 'format' AND NEW.value <> '{LEDGER_FORMAT}' BEGIN SELECT RAISE(ABORT, '{FORMAT_REFUSAL}'); END"
-        )
-        for name in ("metadata", "active_projection", "migration_records"):
-            connection.execute(f"DROP {_object(connection, name) or 'table'} IF EXISTS {name}")
-            connection.execute(f'CREATE VIEW {name} AS SELECT "{FORMAT_REFUSAL}"()')
+        if _metadata(connection, "format") is None:  # a racing opener may have stamped it
+            connection.executemany("INSERT INTO ledger_metadata(key, value) VALUES (?, ?)", (
+                ("repo_key", identity.key), ("repo_root", str(identity.root)), ("authority", AUTHORITY), ("format", LEDGER_FORMAT)))
         connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
-def _manifest_value(value: object) -> dict[str, str] | None:
-    if not isinstance(value, dict):
-        return None
-    if not all(isinstance(path, str) and isinstance(digest, str) for path, digest in value.items()):
-        return None
-    return value
-def _manifest_from(connection: sqlite3.Connection, manifest_id: str | None) -> dict[str, str] | None:
-    if not manifest_id:
-        return None
-    row = connection.execute(
-        "SELECT manifest_json FROM review_manifests WHERE manifest_id = ?",
-        (manifest_id,),
-    ).fetchone()
-    return _manifest_value(json.loads(str(row["manifest_json"]))) if row is not None else None
+    if (stamped := _metadata(connection, "format")) != LEDGER_FORMAT:
+        raise LedgerError(f"workflow ledger format v{stamped} belongs to the workflow that wrote it; this workflow reads v{LEDGER_FORMAT}")
+    if (_metadata(connection, "repo_key"), _metadata(connection, "repo_root")) != (identity.key, str(identity.root)):
+        raise LedgerError("workflow database repository identity does not match this checkout")
 def _insert_workflow(connection: sqlite3.Connection, identity: RepoIdentity, state: JsonObject) -> None:
     _validate_state_identity(identity, state)
     workflow_id = state.get("workflowId")
@@ -370,36 +253,18 @@ def _document(connection: sqlite3.Connection, text: str) -> JsonObject:
             ).fetchall()) if ids else {}
             if not set(ids) <= set(rows):
                 raise LedgerError("stored evidence references a missing part")
-            holder[key] = [json.loads(zlib.decompress(rows[i]) if isinstance(rows[i], bytes) else rows[i]) for i in ids]
+            holder[key] = [json.loads(zlib.decompress(rows[i])) for i in ids]
     return value
-def _insert_manifests(connection: sqlite3.Connection, writes: Sequence[ManifestWrite]) -> None:
-    for write in writes:
-        connection.execute(
-            """INSERT INTO review_manifests(
-                   manifest_id, workflow_id, kind, schema_version, recorded_at, manifest_json
-               ) VALUES (?, ?, ?, ?, ?, ?)
-               ON CONFLICT(manifest_id) DO NOTHING""",
-            (
-                write.manifest_id,
-                write.workflow_id,
-                write.kind,
-                write.schema_version,
-                write.recorded_at,
-                _canonical(write.document),
-            ),
-        )
 def _append_event(
     connection: sqlite3.Connection,
     state: JsonObject,
     kind: str,
-    *, evidence: Sequence[EvidenceWrite] = (),
-    manifests: Sequence[ManifestWrite] = (), activate: bool = False,
+    *, evidence: Sequence[EvidenceWrite] = (), activate: bool = False,
 ) -> None:
     workflow_id = state.get("workflowId")
     if not isinstance(workflow_id, str) or not workflow_id:
         raise LedgerError("event state has no workflowId")
     _insert_evidence(connection, evidence)
-    _insert_manifests(connection, manifests)
     cursor = connection.execute(
         """INSERT INTO workflow_events(
                workflow_id, kind, recorded_at, state_schema_version, policy_version, activates_workflow
@@ -411,10 +276,6 @@ def _append_event(
     connection.executemany(
         "INSERT INTO event_evidence(event_id, evidence_id) VALUES (?, ?)",
         ((event_id, write.evidence_id) for write in evidence),
-    )
-    connection.executemany(
-        "INSERT INTO event_manifests(event_id, manifest_id) VALUES (?, ?)",
-        ((event_id, write.manifest_id) for write in manifests),
     )
     connection.execute("UPDATE workflows SET state_json = ? WHERE workflow_id = ?", (_canonical(state), workflow_id))
 def _state(row: sqlite3.Row) -> JsonObject:
@@ -448,7 +309,6 @@ class LedgerMutation:
         kind: str,
         *,
         evidence: Sequence[EvidenceWrite] = (),
-        manifests: Sequence[ManifestWrite] = (),
         activate: bool = False,
     ) -> JsonObject:
         _insert_workflow(self.connection, self.identity, state)
@@ -456,12 +316,9 @@ class LedgerMutation:
             active = _active(self.connection)
             if active is None or active.get("workflowId") != state["workflowId"]:
                 raise LedgerError("workflow instance is no longer active")
-        _append_event(self.connection, state, kind, evidence=evidence, manifests=manifests, activate=activate)
+        _append_event(self.connection, state, kind, evidence=evidence, activate=activate)
         self.state = state
         return state
-    def write(self, evidence: Sequence[EvidenceWrite]) -> None:
-        """Make evidence readable inside this transaction before its event."""
-        _insert_evidence(self.connection, evidence)
     def evidence(self, evidence_id: str | None) -> JsonObject | None:
         if not evidence_id:
             return None
@@ -472,8 +329,6 @@ class LedgerMutation:
             return None
         value = _document(self.connection, str(row["document_json"]))
         return value if isinstance(value, dict) else None
-    def manifest(self, manifest_id: str | None) -> dict[str, str] | None:
-        return _manifest_from(self.connection, manifest_id)
 @contextlib.contextmanager
 def mutation(
     identity: RepoIdentity, *, expected_candidate_tree: str | None = None,
@@ -484,12 +339,9 @@ def mutation(
             transaction = LedgerMutation(connection, identity)
             yield transaction
             if (expected_candidate_tree is not None
-                    and _active_candidate_tree(identity) != expected_candidate_tree):
+                    and not _candidate_matches(identity, expected_candidate_tree)):
                 raise LedgerError("active candidate changed during workflow mutation")
-            if CHECK_ONLY.get():
-                connection.rollback()
-            else:
-                connection.commit()
+            connection.commit()
         except Exception:
             connection.rollback()
             raise
@@ -519,11 +371,8 @@ def read_evidence(identity: RepoIdentity, evidence_id: str) -> JsonObject | None
                     "document": _document(connection, str(row["document_json"])),
                 }
     return None
-def read_manifest(identity: RepoIdentity, manifest_id: str) -> dict[str, str] | None:
-    if _store_exists(identity):
-        with _connection(identity) as connection:
-            return _manifest_from(connection, manifest_id)
-    return None
+
+
 def history(identity: RepoIdentity, workflow_id: str | None = None) -> JsonObject:
     if not _store_exists(identity):
         return {"events": []}
@@ -548,8 +397,6 @@ def history(identity: RepoIdentity, workflow_id: str | None = None) -> JsonObjec
                 "activatesWorkflow": bool(row["activates_workflow"]),
                 "evidenceIds": [str(item[0]) for item in connection.execute(
                     "SELECT evidence_id FROM event_evidence WHERE event_id = ? ORDER BY evidence_id", (event_id,))],
-                "manifestIds": [str(item[0]) for item in connection.execute(
-                    "SELECT manifest_id FROM event_manifests WHERE event_id = ? ORDER BY manifest_id", (event_id,))],
             })
         return {"events": events}
 def _retention_inventory_connection(
@@ -564,12 +411,8 @@ def _retention_inventory_connection(
         "ORDER BY event_id DESC LIMIT 1"
     ).fetchone()
     active = str(activation["workflow_id"]) if activation else None
-    # A snapshot-era ledger is read where it keeps state, never migrated by a report.
-    state = ("(SELECT latest.state_json FROM workflow_events AS latest WHERE latest.workflow_id = "
-             "workflow.workflow_id ORDER BY latest.event_id DESC LIMIT 1)" if _snapshot_era(connection)
-             else "workflow.state_json")
     rows = connection.execute(
-        f"""SELECT workflow.workflow_id, workflow.repo_key, workflow.slug, {state} AS state_json,
+        """SELECT workflow.workflow_id, workflow.repo_key, workflow.slug, workflow.state_json,
                   MAX(event.event_id) AS latest_event
            FROM workflows AS workflow JOIN workflow_events AS event USING (workflow_id)
            GROUP BY workflow.workflow_id
@@ -585,8 +428,7 @@ def _retention_inventory_connection(
         _state(row)
         items.append(WorkflowRetentionItem(
             workflow_id, str(row["slug"]), int(row["latest_event"]), workflow_id == active))
-    known = {item.workflow_id for item in items}
-    if (items and active is None) or (active is not None and active not in known):
+    if items and active not in {item.workflow_id for item in items}:
         raise LedgerError("authoritative active workflow history is missing")
     return tuple(items)
 def retention_inventory(
@@ -603,30 +445,22 @@ def apply_retention(
 ) -> RetentionApplyResult:
     try:
         with _path_connection(database, read_only=False) as connection:
-            try:
-                _begin_write(connection)
-            except LedgerBusy as exc:
-                return RetentionApplyResult("busy", error=str(exc))
+            _begin_write(connection)
             try:
                 current = _retention_inventory_connection(connection, expected_repo_key)
-                if current is None:
+                if current is None or tuple(expected) != current:
                     connection.rollback()
-                    return RetentionApplyResult("not-authoritative")
-                if tuple(expected) != current:
-                    connection.rollback()
-                    return RetentionApplyResult("changed", current=current)
-                known = {item.workflow_id for item in current}
-                active = {item.workflow_id for item in current if item.active}
-                if not remove_ids <= known or remove_ids & active:
+                    return RetentionApplyResult("not-authoritative" if current is None else "changed", current=current or ())
+                removable = {item.workflow_id for item in current if not item.active}
+                if not remove_ids <= removable:
                     raise LedgerError("retention selection is stale or includes the active workflow")
-                connection.executemany(
-                    "DELETE FROM workflows WHERE workflow_id = ?",
-                    ((workflow_id,) for workflow_id in sorted(remove_ids)),
-                )
+                connection.executemany("DELETE FROM workflows WHERE workflow_id = ?", ((wid,) for wid in sorted(remove_ids)))
                 connection.commit()
                 return RetentionApplyResult("applied", current=current)
             except (sqlite3.DatabaseError, LedgerError, ValueError) as exc:
                 connection.rollback()
                 return RetentionApplyResult("failed", error=str(exc))
+    except LedgerBusy as exc:
+        return RetentionApplyResult("busy", error=str(exc))
     except (OSError, sqlite3.DatabaseError) as exc:
         return RetentionApplyResult("failed", error=str(exc))

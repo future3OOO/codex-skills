@@ -12,15 +12,14 @@ The project is the source of truth; the estate is an install artifact.
 
 ## Layout
 
-- `docs/agents/global-rules.md` — global Codex rules, installed as
-  `~/.codex/AGENTS.md`. Not named `AGENTS.md`, so sessions in this repo load
-  the rules once.
+- `docs/agents/global-rules.md` and `docs/agents/proof-invariants.md` —
+  assembled into `~/.codex/AGENTS.md`. The proof fragment is also used by the
+  advisor.
 - `decisions.md` — tracked project decisions; not installed globally.
 - `skills/` — custom skills, one directory per skill. Codex-only extras that
   do not exist upstream: `codex-advisor` (the codex-side advisor name),
   `frontend-design`, `setup-pre-commit`, `.system/` is excluded.
-- `hooks/` — lifecycle hooks (workflow state lib, intake gate, quality gate,
-  discipline re-arm).
+- `hooks/` — the workflow state lib and the read-only compaction re-arm hook.
 - `hooks.json` — managed hook entries; install merges them into the live
   `~/.codex/hooks.json` without dropping entries it does not own (the
   GitNexus hook stays live-managed).
@@ -37,18 +36,25 @@ sessions, caches and workflow state. Use Bubblewrap (`bwrap`) to bind each copy 
 `~/.codex`, keep the global estate read-only, and retain normal tool access;
 `CODEX_HOME` alone misses home-relative entrypoints.
 
+Proof comparisons require bubblewrap (`bwrap`) 0.11 or later for overlays.
+Each child sees the recorded source at the repository's
+original path, including imports through editable installations. On Ubuntu hosts
+with AppArmor's unprivileged user-namespace restriction, the binary's own path
+needs a profile allowing user namespaces.
+An error such as `bwrap: setting up uid map: Permission denied` means that host
+prerequisite is missing; the comparison is incomplete, not a failing probe.
+
 Use a task-local refresh script to install worktree changes into N+1, preserving
 unrelated files and merging managed hooks. Exclude tests and `decisions.md`.
 Refresh during development; restart cached consumers within the private bindings
 and verify loaded skills, hooks, CLI and native state. Apply
-[Production Code's comparison rules](skills/production-code/SKILL.md#minimum-implementation-decision).
+[Production Code's comparison rules](skills/production-code/SKILL.md#lowest-cost-implementation-decision).
 Private testing does not authorize shared installation.
 
 ## Test history
 
-The port has independent Git history. Calibration tests replay original Claude
-commits and retain their exact captured bytes and digests. CI fetches the pinned
-history before either lane; prepare a fresh local checkout the same way:
+The port has independent Git history. Fetch the captured Claude corpus when
+reproducing historical calibration:
 
 ```bash
 git fetch --no-tags https://github.com/future3OOO/claude-skills.git 08074c7e727d26ce62b0a3f80899de76e34818ef:refs/calibration/claude-skills
@@ -64,11 +70,17 @@ For a full project installation:
 ./install.sh
 ```
 
-Backs up touched paths to `~/.codex-backups/<ts>/`, rsyncs `hooks/` and
-`skills/` (excluding tests), copies the global rules, merges `hooks.json` entries,
-and appends `[mcp_servers.gitnexus]` to `config.toml` when absent. Codex
+Backs up touched paths to `~/.codex-backups/<ts>/`, rsyncs `agents/` (the
+code reviewer role), `hooks/` and `skills/` (excluding tests), copies the
+global rules, merges `hooks.json` entries,
+and appends `[mcp_servers.gitnexus]` and `[mcp_servers.workflow]` (the
+workflow's blocking tool) to `config.toml` when absent. Codex
 requires hook trust: approve the hooks once via `/hooks` in an interactive
 session, or run automation with `--dangerously-bypass-hook-trust`.
+
+The quality gate's size counter needs lizard 1.26.1 with Pygments installed:
+`python3 -m pip install --user --break-system-packages --no-deps lizard==1.26.1 pygments==2.17.2`.
+Without either, the gate estimates every file's size and lists them as estimated.
 
 ### Scoped updates
 
@@ -89,18 +101,37 @@ rsync -acR --backup --backup-dir="$backup" -- "${paths[@]}" "$estate/" &&
 The global rules install under a different name, so never list them in `paths`:
 
 ```bash
-rsync -a --backup --backup-dir="$backup" -- docs/agents/global-rules.md "$estate/AGENTS.md" &&
-  cmp -- docs/agents/global-rules.md "$estate/AGENTS.md"
+mkdir -p "$backup" &&
+  { [[ ! -e "$estate/AGENTS.md" && ! -L "$estate/AGENTS.md" ]] || cp -- "$estate/AGENTS.md" "$backup/AGENTS.md"; } &&
+  cat docs/agents/global-rules.md docs/agents/proof-invariants.md > "$estate/AGENTS.md" &&
+  cmp -- <(cat docs/agents/global-rules.md docs/agents/proof-invariants.md) "$estate/AGENTS.md"
 ```
 
 Back up and remove only explicitly owned obsolete files. Record the source SHA,
 selected paths and backup location; run the relevant existing probe against the
 installed entrypoint. Leave other estate paths unchanged.
 
-Update `hooks/` and `skills/` together when a change migrates the workflow ledger:
-the first new-estate read migrates it, and an old post-edit hook
-(`code-quality-gate.py`) then exits 1 with a traceback, where the old CLI refuses
-by name.
+Update `hooks/` and `skills/` together. A change of the ledger format refuses a
+ledger an earlier estate wrote: no pass crosses such an install.
+`install.sh` retires the per-tool hooks earlier estates registered.
+
+### Advisor estate
+
+The advisor wrapper automatically launches a persistent home at
+`$CODEX_HOME/advisor/codex` or `$CODEX_HOME/advisor/claude` with full filesystem
+access. Its rules, `advisor-role.md` first, then the selected rule files, replace
+Codex's built-in prompt as `instructions.md` or form Claude's `CLAUDE.md`. Native authentication
+and session storage remain available; there is no terminal or history transfer.
+
+Edit `$CODEX_HOME/docs/agents/advisor-launch.json` to select rule files, installed
+skill names and configured MCP server names. Rule paths are relative to that
+JSON file, or absolute. Changes take effect on the next consultation; installation
+preserves the JSON. The defaults select `proof-invariants.md` and the
+`code-quality` rubric as rules, `codebase-design` and `gitnexus`. Other automatic skill sources and estate workflow hooks are
+excluded. Repository instructions and unrelated user hooks remain active.
+
+Claude uses its native settings, credentials and session paths separately,
+honoring `CLAUDE_CONFIG_DIR`. Installation writes only into the Codex estate.
 
 ### External tool updates
 
@@ -148,13 +179,10 @@ Diverged files (manual merge — sync will not overwrite):
   `spawn_agent`/`agent_type` subagent policy, RCF path)
 - `config.toml` / `hooks.json` — TOML config and live-managed hook entries
 - `README.md`, `install.sh`, `decisions.md`, `mcp_config.json`
-- `hooks/lib/hook_input.py` — codex payload dialect (`apply_patch` patch
-  headers, `Bash` write-target detection)
+- `hooks/lib/hook_input.py` — codex payload dialect (`cwd`, `working_directory`)
 - `skills/codex-advisor/` — codex's own advisor skill (upstream's
   `codex-advisor` is the same role under the other harness's name)
 - `skills/code-review/SKILL.md` — codex delegate frontmatter
-- `skills/production-code/scripts/test_code_quality_gate.py` — captured historical
-  calibration literals must retain their original spelling and pinned digests
 
 ## Session relocation
 
@@ -177,10 +205,13 @@ Codex fires the full Claude event set with the same payload contract
 `tool_use_id`, `source`) and the same output envelope
 (`hookSpecificOutput.additionalContext`). Differences that matter:
 
-- Edit surfaces: `apply_patch` carries the patch text in
-  `tool_input.command`; writes through shell arrive as `Bash` with the
-  command in `tool_input.command`. Gate matchers must cover both.
 - `SessionStart` matchers filter `source` directly: `startup|resume|compact|clear`.
+- No workflow hook observes edits: readiness is decided when the workflow reads
+  its state. A shell call is handed back to the model after at most 30 s; an MCP
+  tool call returns when the tool does, so workflow commands run through the
+  `workflow` server's one tool
+  (`skills/repo-production-workflow/scripts/workflow_tool.py`), which
+  `install.sh` registers as a direct tool.
 - Hooks require trust approval (`/hooks`, or `--dangerously-bypass-hook-trust`
   for automation).
 

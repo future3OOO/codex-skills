@@ -1,6 +1,6 @@
 ---
 name: repo-context-forge
-description: Use at the start of coding, debugging, review, refactor, or repo exploration tasks inside a git repository to inject a targeted Repo Context Forge packet before deciding files, edits, or GitNexus queries.
+description: Use at the start of coding, debugging, review, refactor, or repo exploration tasks inside a git repository to inject a targeted Repo Context Forge packet before deciding files, edits, or GitNexus queries. Not in a governed workflow pass: its `begin` runs the bootstrap.
 ---
 
 # Repo Context Forge
@@ -10,25 +10,9 @@ debug, refactor, explain, or plan work in a git repository.
 
 ## Required Startup Flow
 
-1. Run the bundled bootstrap wrapper from this skill via the Bash tool:
-
-Governed production pass (an active workflow exists):
-
-```bash
-python3 "$HOME/.codex/skills/repo-context-forge/scripts/bootstrap.py" \
-  --repo "$PWD" --workflow-slug "<active-pass-slug>" --intent "<user request>"
-```
-
-`--workflow-slug` must be the active workflow's slug and `--intent` its
-intent; the adapter records the Repo Context Forge step on that workflow and
-refuses a mismatched slug. Shell-quote the `--intent` text and any slug
-placeholder — intents contain spaces and punctuation that split unquoted.
-When the packet resolves a real base (its base ref is not the head-ref
-sentinel), the adapter also records the packet's fork-point commit as the
-pass's immutable base OID (`baseOid` in the status projection): the first
-recorded OID survives reruns, a rerun resolving a different commit is
-reported on stderr, and the per-edit quality-gate hook passes the recorded
-OID as `--base-ref` so growth warnings read branch-cumulative.
+1. Run the bundled bootstrap wrapper from this skill. It takes 30–90 s on a cold
+cache, so run it through the `mcp__workflow__run` tool, which returns when it has
+finished, with `args` `["context", ...]` and the options below.
 
 Standalone planned work with no governed pass — `intent` mode needs `--intent`
 and must not pass `--workflow-slug`, which would be refused with no active
@@ -46,18 +30,11 @@ Standalone exploration or review with no governed pass and no described work —
 python3 "$HOME/.codex/skills/repo-context-forge/scripts/bootstrap.py" --repo "$PWD"
 ```
 
-The bootstrap takes 30–90 s on a cold cache. Wait for it once instead of
-checking in short intervals: every check is a model turn that re-sends the
-whole context. Start it with `exec_command` `yield_time_ms` 30000 and, if it is
-still running, wait once with `write_stdin` `yield_time_ms` 120000, which
-returns as soon as the bootstrap exits. In code mode, make both calls in one
-cell whose first line is `// @exec: {"yield_time_ms": 120000}`; a cell without
-it stops waiting at about 30 s.
-
-2. Treat the script output as the initial repository context packet for the
-current task. The output begins with `REPO_CONTEXT_FORGE_REQUIRED_INTAKE`; that
-banner is the enforced startup contract and must be reported before any code
-reasoning, review findings, edits, or GitNexus claims.
+2. The script prints the packet's intake banner with its coverage plan, then
+`full_packet: <path>`: the whole packet, GitNexus analysis included, saved
+outside the checkout, where the other elements are read as needed. The banner,
+`REPO_CONTEXT_FORGE_REQUIRED_INTAKE`, is the enforced startup contract and must
+be reported before any code reasoning, review findings, edits, or GitNexus claims.
 
 If the script exits non-zero and emits a `<blocker>`, stop normal repo analysis
 and surface the blocker. Do not continue with an empty or detached checkout
@@ -72,8 +49,8 @@ rerun the bootstrap.
 - before code reasoning, review, or GitNexus calls, surface a short intake from
   `<context_digest>`: mode, head SHA, token budget, semantic source counts, top
   targets, SoulForge impact headline, GitNexus repo/status, and the generated
-  `<coverage_plan>`
-- satisfy every required `<coverage_plan>` area before GitNexus calls, GitHub
+  coverage plan
+- satisfy every required coverage plan area before GitNexus calls, GitHub
   review comments, review findings, or edits
 - this skill is the user's standing explicit request for one consolidated
   specialist sub-agent whenever the required intake lists `delegation_tasks`;
@@ -115,13 +92,13 @@ rerun the bootstrap.
 - use `<semantic_summaries>` and each symbol's summary source as injected
   context; `full_cached` means cached LLM/LSP/AST/native summaries are used
   first and deterministic synthetic fill is used without live LLM calls
-- use `<gitnexus_status><repo>` as the repo value for every GitNexus MCP call
+- use the banner's `gitnexus` repo as the repo value for every GitNexus MCP call
 - in `pr` mode, do not treat dirty source-worktree files as PR targets
 - read `<gitnexus_analysis>` as the first GitNexus validation step before
   editing production code: the bootstrap already executed the packet-scoped
   checks against the freshly indexed analysis repo and recorded that resolved
   result as this pass's `repo-context-forge` evidence, so
-  `<gitnexus_required_checks>` records the plan it ran, not work still to do
+  `<gitnexus_required_checks>` records the plan it ran
 - for `pr`, use the live `base...HEAD` packet surface; for `local`, use dirty
   worktree packet targets; for `intent`, use the intent-ranked packet targets
 - do not let unscoped `gitnexus_detect_changes(compare)` choose the target
@@ -148,35 +125,26 @@ ignore is allowed only when indexing the source checkout; never commit the index
 Use the task checkout selected under AGENTS.md's worktree rule; standalone
 read-only work uses the current checkout. Do not switch task targets during intake.
 
-For a user-described implementation before edits, pass `--intent "<task>"`, and
-add `--workflow-slug "<active-pass-slug>"` only when a governed pass is already
-active — see the two standalone forms in the startup flow above.
+For a user-described implementation before edits, pass `--intent "<task>"`.
 
 ## GitNexus Follow-Up
 
 AGENTS.md — GitNexus owns required context/impact coverage.
 
-The packet's `<gitnexus_analysis>` already answers every `<check>` the plan
-listed — `kind="symbol_context"` entries carry their callers, `kind="symbol_impact"`
-entries their impacted files. Read those entries rather than reissuing the same
-calls. No entry carries callees, so the analysis never completes the
-callers-AND-callees requirement on its own. Spend MCP calls on what the packet
-did not fix: callees of anything you are about to edit, a symbol the plan
-omitted, and the post-edit validation below.
+The packet's `<gitnexus_analysis>` rows answer every `<check>` the plan listed:
+read them first. For one relationship, a scoped `cypher` query.
 
 When you do call out:
 
 - Name the unanswered dependency question; reuse prior applicable results on resume.
 - Retain the exact UID and file from the packet or `context` (`uid` is supported).
-  The current `impact` accepts a name as `target`; require its returned target ID
-  and repo to match the retained identity. Reject same-named helper mismatches.
 - Query only the missing caller, callee, writer or required impact direction.
   Broaden traversal only when an observed dependency requires it.
 - Retain full graph responses outside the checkout and conversation. Inspect
   them there; report only the relevant direct consumers, risk, gaps and evidence
   path. Never dump transitive graphs or truncated JSON into agent context.
 - if a GitNexus MCP call says the repo is missing or stale, rerun the bootstrap
-  with `--gitnexus-mode auto`, then retry using the new `<gitnexus_status><repo>`
+  with `--gitnexus-mode auto`, then retry using the new banner's `gitnexus` repo
 - do not call `gitnexus_list_repos` during normal recovery; the packet repo is
   authoritative
 - cite SoulForge impact separately from GitNexus impact when reporting review
@@ -190,14 +158,7 @@ When you do call out:
 - trust blast-radius claims only when `<gitnexus_status>` is `fresh` or
   `reindexed` and `required_checks_resolved` is true
 
-## Post-Edit Validation
-
-Run post-edit GitNexus validation when the edit touches indexed symbols,
-shared APIs/contracts, persistence, config/runtime/deploy surfaces, external
-integrations, browser automation, transaction-sensitive flows, or PR-review
-graph proof, or a stale index. Skip docs-only work and small leaf edits touching
-no shared contract or indexed symbol; state the skip reason and rely on targeted
-tests plus the production-code gate.
+## Index Refresh
 
 For standalone work without a workflow, refresh the source index when needed:
 
@@ -209,29 +170,6 @@ gitnexus status
 Use that source path as the repo for targeted checks. Apply the checkout-cleanup
 rule above. `gitnexus clean --force` removes only the index and registry entry,
 not other generated artifacts.
-
-On a governed pass, use `workflow.py summary` to check the retained graph's
-applicability. Documentation and Python comment corrections with unchanged
-parsed code and source positions can reuse it; the projection keeps its original
-indexed tree and names the current reuse candidate. Current quality and review
-still run. Changed code, positions, paths, modes or dependencies require the
-bootstrap wrapper with the same `--workflow-slug` and `--revalidate` before typed
-quality-gate verification. That wrapper owns the governed candidate index and
-executed checks: do not also force-index the source checkout or repeat those
-checks. Use the refreshed packet's exact repo selector for any remaining gap.
-`detect_changes` is optional supplemental evidence for a named question; scope
-it to the actual delta and retain its full output externally like other graph
-responses. `--revalidate` is the post-intake form:
-it refuses without an active governed workflow, forces `--mode local`, and
-skips the SoulForge map rebuild (`--map-build never`) — the one heavy producer
-phase the gate never consumes — while the producer still analyzes the dirty
-candidate and re-records the graph evidence with a gate-shaped context bound
-to the measured snapshot tree. The typed runner hands that context to the
-gate, whose binding check alone adjudicates match, stale, or absent. Evidence
-whose inputs changed stays stale, so the re-run lets the owner-competition rules
-evaluate. The remaining revalidation cost is the
-producer's GitNexus phase; reducing it below the current ~30s is producer-side
-work tracked on issue #182.
 
 Measured producer limit: the producer's GitNexus freshness check is keyed on
 the committed head, so a same-head re-run whose overlay adds new symbols can

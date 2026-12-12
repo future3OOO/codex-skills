@@ -10,346 +10,133 @@ runtime, deploy, generated source, or production behavior. `AGENTS.md` owns the 
 invariants and GitNexus doctrine; [INVARIANT-OWNERSHIP.md](INVARIANT-OWNERSHIP.md)
 maps the remaining owners.
 
-## Baseline and candidate execution
+Workflow governance and project verification have different responsibilities.
+Repo Production Workflow establishes context, coordinates work, runs source
+comparisons and delivers evidence. It does not prescribe bootstrap as the project's
+test Interface. Apply the same rule when editing the workflow itself.
 
-For behavior changes, before baseline measurements or production edits, establish
-unchanged N and candidate N+1 execution with isolated mutable state. Reuse project
-environments and build/install/refresh commands to run worktree changes in N+1;
-reload cached consumers. Setup is ready when both loaded implementations are
-verified and the same real production operation can run against each. Keep candidate
-bindings current and report unavailable comparisons under
-[Production Code's verification rules](../production-code/SKILL.md#minimum-implementation-decision).
+## The lead's four calls
 
-## One stable workflow
+Follow AGENTS.md's Production Repo Workflow section for isolation. Every call goes
+through the workflow tool, runs to its end and returns the result: there is nothing
+to wait on or poll.
 
-Follow AGENTS.md's Production Repo Workflow section for isolation and pass reuse.
-After creating or selecting the task worktree, move this session's root into
-it before `begin` — the session checkout is the pass's `--repo`, and only a
-rooted session gives delegates, hooks, and advisors the same checkout:
+- `["begin", "--slug", "<task>"]` starts a pass and runs the context bootstrap. In a
+  fresh session it records the opening message verbatim; add `--intent-file` with the
+  verbatim body of a document it names. Deep in a session, or outside Codex, pass the
+  task's exact requirements, in the user's words, with `--intent-file`.
+- `[]` runs the next step. After `--`, pass only user instructions given after
+  `begin`, each line verbatim after `> `.
+- `["dispute", "<text>"]` asks the last judge: the preflight advisor until final
+  review starts, then the look that asked. It is never required.
+- `["abandon"]` asks the user, through the host, to confirm; the pass ends only when
+  they accept.
 
-```bash
-python3 "$HOME/.codex/skills/repo-production-workflow/scripts/codex-relocate" "<task-worktree>"
-```
+Each reply holds what to act on: `next` (the next step, in one sentence), the probes
+that do not pass with their version and last output line, the `cost` line, and open
+`findings`. Reuse the slug and pass for related corrections, including after review
+and after delivery. The repository-scoped SQLite event ledger keeps the pass across
+restarts. Workflow state is continuity only — never an attestation, approval, or Git
+boundary.
 
-The `<task-worktree>` must be an absolute, whitespace-free path. Run relocation
-as the turn's last action. Native `codex`/`codexs` sessions resume the same thread
-through their owned launcher; without it, follow the printed `resume -C` command.
-An explicit app-server request remains pending until a subsequent turn confirms
-the target cwd and hook repository. Continue only in that confirmed checkout.
-For a new task, choose one short slug; `begin` creates and activates its state
-for that worktree before bootstrap:
+## Proof is one folder
 
-```bash
-printf '%s' "$request_text" | python3 "$HOME/.codex/skills/repo-production-workflow/scripts/workflow.py" begin \
-  --repo "$PWD" --slug "<task>" --intent -
-# or, when the caller already has the request in a file:
-#   ... begin --repo "$PWD" --slug "<task>" --intent-file "<path>"
-```
+`.workflow-probes/` in the checkout is the pass's whole proof. It ignores itself and
+never enters Git. Every role writes there, and nothing in it is locked: a wrong probe
+is edited in place, and each review's diff covers the folder like code.
 
-Pass the request text, not a summary: build `$request_text` in a file from the
-message, append the verbatim body of any issue or spec it names, and feed that
-file — shell quoting mangles a long request passed inline. The recorded intent
-is the contract the rest of the pass is answerable to, so it is stored exactly as
-given (valid UTF-8; U+0000 refused) and read back at the plan-commit gate and in
-every advisor consult; a paraphrase written here is the paraphrase those steps
-will enforce. `--intent "<text>"` still takes a literal argument, and
-`--intent`/`--intent-file` are mutually exclusive.
+- `contract.md`: the required outcomes, what must stay, the constraints and sources.
+- Probe files, each at its repo-relative path. The workflow puts them into the
+  original and the candidate, at those paths and in the folder itself, and runs
+  each command from the checkout root: as you run it by hand, or under the
+  project's own test runner. A probe's path is its own: no existing file's.
+- `manifest`: one line per probe. `change: COMMAND` fails on the original and passes
+  on the candidate; it names a probe file or its directory. `kept: COMMAND` passes on
+  both and may run tracked tests. `floor: COMMAND` must pass on the candidate
+  (original may pass or fail) and belongs to its author.
 
-The repository-scoped SQLite event ledger remembers accepted transitions, logical evidence, phase, and next action across process restarts. Its disposable active projection is repaired from that history. It is agent-writable workflow continuity, not an attestation, approval, audit credential, or Git boundary.
-
-## Continuation
-
-Follow the operation result's `next.command`; `next.input` names any judgment or
-document still needed. Consult `next.help` for an unfamiliar input and retain
-the supported invocation and returned evidence IDs. On resume or after edits,
-use `workflow.py summary --repo <checkout>` for current recovery guidance;
-`status --fields <comma-separated-fields>` supplies missing facts. Resume the same pass.
-See [State Interface](WORKFLOW-MAP.md#state-interface) for receipt and status fields.
+A probe prints `WORKFLOW_RESULT=<JSON>` for what both versions keep, before asserting
+what changes: the two values must be equal. A floor probe prints one
+`WORKFLOW_COST=<count>` (with an optional unit word); nothing is timed. An approved
+`floor:` is mandatory implementation work for the lead, never a report line, never waived
+on functional-only requests, and never repaired by the preflight advisor. A
+run that times out (30 s; 300 s for one that writes a real model session log) or is
+killed for memory decides nothing.
 
 ## Mandatory order
 
 ### 1. Repo Context Forge
 
-Invoke `repo-context-forge`, then run its adapter with the same slug and intent:
+`begin` returns the context packet. Stop on packet blockers. The packet fixes the
+initial target and coverage surface.
 
-```bash
-python3 "$HOME/.codex/skills/repo-context-forge/scripts/bootstrap.py" \
-  --repo "$PWD" --workflow-slug "<task>" --intent "<user request>"
-```
-
-Stop on packet blockers. The packet fixes the initial target and coverage
-surface. When the packet resolves a real base, the adapter also records its
-fork-point commit as the pass's immutable base OID (`baseOid` in the status
-projection); the per-edit gate hook passes it as `--base-ref` so growth reads
-branch-cumulative throughout implementation.
-
-### 2. Task contract and diagnosis
+### 2. Task contract
 
 Derive verification from the user's intended production behavior using
-[Production Code's outcome verification](../production-code/SKILL.md#minimum-implementation-decision).
-The lead owns that investigation through implementation and repair; the independent
-reviewer challenges it. Use the packet to trace affected paths, state skipped and
-preserved surfaces, and establish review-budget fit. Apply `diagnose` to bugs,
-regressions and performance failures before choosing a correction.
+[Production Code's outcome verification](../production-code/SKILL.md#lowest-cost-implementation-decision).
+The lead owns correctness and performance for every task, through implementation
+and repair; the final advisor's looks challenge it. Use the packet to trace affected paths, state skipped and
+preserved surfaces, and establish review-budget fit.
 
 ### 3. Packet-scoped GitNexus
 
-Repo Context Forge executes the packet's required context/impact checks and its
-adapter records that resolved graph result as `repo-context-forge` evidence, in
-the same transaction as the step. There is no separate transition to record, and
-no separate graph step exists. Read the packet's graph
-result; run further MCP checks when they widen the surface the packet fixed.
+The bootstrap already ran and recorded the packet's graph checks. Before editing, run
+AGENTS.md's GitNexus checks on what the packet's rows leave unanswered.
 
-### 4. Draft and advisor review
+### 4. Contract and preflight
 
-Invoke `production-preflight` and draft its two-field artifact before consulting.
-Read TDD's Behavior Map requirements; invoke `codebase-design` when changing a
-Module, public Interface or Seam. The draft owns the contract and planned attacks.
+Write `.workflow-probes/contract.md` with `production-preflight`, then call `[]`.
+The preflight advisor investigates the same operation with full access, writes the
+probes (including `floor:` probes) and replies with its design and settled readings.
+The workflow judges the folder on the original and approves a manifest of probes in
+order there, whatever the reply says. The lead builds to the approved folder and its floor.
 
-Submit the exact draft through [Codex Advisor's preflight loop](../codex-advisor/SKILL.md#preflight-advice),
-with the governing-design declaration. Continue to recording only after `approved`.
+### 5. Implement and compare
 
-### 5. Record approved preflight once
+Invoke `production-code` for its standards. Reuse the existing Module and remove the
+machinery the change replaces. Follow TDD's
+[required probe loop](../tdd/SKILL.md#required-probe-loop): edit, then `[]`, which
+judges every probe on both versions and, once all pass, runs the
+typed quality gate. Run the project's own lint, type checks and build as well.
 
-Follow [Production Preflight's recording step](../production-preflight/SKILL.md#recording)
-and continue after recording succeeds. Initial draft consultation then closes;
-settle pending interpretations or revise obligations through the owning item's
-`tdd-map` reassessment. Pending interpretations block completion.
+### 6. Final Codex Advisor review
 
-### 6. Mapped TDD RED or not-required
+Once every probe and the gate pass, the same `[]` runs the final Codex Advisor in the
+lead checkout as two looks, each a fresh session given the whole change. A look probes,
+records its findings and verdict in one call, and repairs what it finds: its tested
+repair is applied to the checkout, the probes and the gate run again, and the second
+look judges the result. The call returns to the lead only for a failing probe or gate,
+a repair that could not be applied, a look's open question, which an edit or a
+`dispute` answers in that look's session, or a look that judged nothing
+(`context-mismatch`, or no verdict recorded), which `[]` resumes.
 
-For behavior changes invoke `tdd` and select one pending Behavior Map ID. The RED is an attack vector test through the item's recorded real Seam that fails with that item's declared `redFailure` - an assertion marker or the product's own exception or diagnostic. A missing API/import, setup, syntax, fixture, or collection failure is not RED for a later product behavior and does not unlock production edits.
+### 7. Completion
 
-The recorder's acceptance and refusal rules for runner-backed and non-runner attacks are owned by the tdd skill's [recorder.md](../tdd/recorder.md).
+Completion is a state, with no call left: every probe passes, the
+gate passes, no finding is open, and the code and folder are exactly those the final
+advisor's second look judged clean, those its applied repair left, or those on which the lead's
+fix closed its last finding. The reply that reaches it says so; open the final report
+with its `finalReportBeginsWith`. Any other edit of code or folder continues the same
+pass and returns to the second look.
 
-```bash
-python3 "$HOME/.codex/skills/repo-production-workflow/scripts/workflow.py" tdd \
-  --repo "$PWD" --slug "<task>" --phase red --behavior-id "BM_..." \
-  -- <targeted-command>
-```
+### 8. Delivery
 
-In this governed workflow the public TDD producers are required. They keep bounded evidence and advance state but are not proof by themselves. For genuinely non-behavioral work, `--not-required` is available only after every map item is already satisfied by an executed baseline or omitted by governing evidence:
-
-```bash
-python3 "$HOME/.codex/skills/repo-production-workflow/scripts/workflow.py" \
-  tdd --repo "$PWD" --slug "<task>" \
-  --not-required "<specific non-behavioral reason>"
-```
-
-The edit hook advises, never refuses; `WORKFLOW-MAP.md` owns its role. A RED taken after production changed is late: labelled in `summary` and the final review, never refused at `complete`; a passing RED after production changed cannot baseline a pending contract item, and a RED observing another item's recorded failure is refused as inherited. A refactor that changes behavior adds its item with `record tdd-map` and proves it. Current unresolved obligations block closure. Reference-only updates and successful or positively identified nonexecuting rechecks on an unchanged candidate preserve completed downstream checks; genuine regressions and ambiguous failures invalidate them. Cycle count remains a coarse granularity smell, never a coverage target.
-
-### 7. Production code
-
-Invoke `production-code` for its standards. Its bundled gate runs, with the
-recorded graph evidence, at typed verification in step 9; nothing is recorded here.
-
-### 8. Implementation
-
-Implement the smallest direct change and remove obsolete code created by the
-change. PostToolUse resets downstream readiness after every production edit;
-governance edits reset the downstream review steps without reopening production editing.
-
-After the smallest production edit, run GREEN on the same mapped surface:
-
-```bash
-python3 "$HOME/.codex/skills/repo-production-workflow/scripts/workflow.py" tdd \
-  --repo "$PWD" --slug "<task>" --phase green --behavior-id "BM_..." \
-  -- <same test surface>
-```
-
-Use Production Code's **Minimum Implementation Decision** for repair completion and TDD's [map-update and reassessment rules](../tdd/recorder.md). Batch affected preservation in the existing call:
-
-```bash
-python3 "$HOME/.codex/skills/repo-production-workflow/scripts/workflow.py" record tdd-map --input - <<'JSON'
-{"dispositions":[{"id":"BM_KEEP","revalidate":true,"evidence":"Changed shared decision"}]}
-JSON
-```
-
-Pending TDD obligations block reviewer dispatch and completion, not verification.
-
-### 9. Verification
-
-After coherent repair and cleanup, assess the intended outcome against the
-verification derived in step 2. Carry applicable observations forward; run missing
-or invalidated operations, real-Seam probes of the changed Interface, and
-required lint/typecheck/build and typed gate, with
-graph reanalysis when required. Follow AGENTS.md's attack-probe and verification rules.
-CI's `contracts` job owns the full runner here and step 12 waits for it.
-Verification records only through the unified CLI runner, which executes the command it records and derives status
-per-command-latest — any distinct command whose latest run failed keeps
-verification pending until that same command reruns green, overlapping runs
-record in completion order without rerunning, and a run whose reviewable tree
-changed between its start and its commit is retained invalid naming the
-drifted paths:
-
-```bash
-python3 "$HOME/.codex/skills/repo-production-workflow/scripts/workflow.py" verify -- <verification command>
-python3 "$HOME/.codex/skills/repo-production-workflow/scripts/workflow.py" verify --kind quality-gate --base-ref "<base>"
-```
-
-A lone pytest/unittest command the lead runs is already a receipt (the
-PreToolUse hook observes it); `verify --from-evidence <evidenceId>:<runIndex>`
-binds a current one instead of rerunning it.
-
-Typed verification needs no generic acknowledgement or dummy command. Correct a
-failed generic invocation with `verify --replaces <evidenceId>:<runIndex> --reason
-"<correction>" -- <command>`; only a valid current success retires that particular
-active failure. Other failures, stale/concurrent results and drift stay effective.
-Use preflight's selected resource/correctness operation in the ordinary verification call. Reuse the returned evidence ID and operation output; the returned manifest binds a generic receipt to its measured tree. Which commands suffice remains review judgment. Completion additionally requires the typed `quality-gate` run over the current reviewable tree.
-
-The typed runner uses the recorded graph input; reuse it when its binding and
-scope match the candidate. Refresh Repo Context Forge after relevant edits or
-when evidence is absent/stale. The gate's binding check adjudicates applicability;
-unchanged source alone does not establish coverage for a broadened contract.
-
-### 10. Delegate code review
-
-Do not spawn or task the reviewer until the lead has completed the investigation,
-repair, real outcome assessment and verification in steps 2–9. Missing lead proof
-is work for the lead, not an investigation to offload to the reviewer. This also
-applies before return review; preflight exploration is confined to before preflight.
-The existing tool hook blocks governed delegation while prerequisites or the
-verified tree are stale; readiness does not substitute for assessing real outcomes.
-
-Before final advisor review, obtain independent `code-review` of the original
-objective and current candidate. Lead self-cleanup and later GitHub review do not replace this
-step. For initial non-trivial review use a fresh native Codex background
-delegate (`spawn_agent`, `agent_type=default`, `fork_turns="none"`, normal native
-model selection) in the lead's native task checkout. Supply the target, original contract, correction
-delta and applicable evidence handles; instruct it to apply `code-review`.
-Wait without editing the candidate. It returns a
-Standards/Spec review and a findings intake. Verify every finding and
-disposition each one. A disposition is invalid
-without its measurement; advisor agreement is not authorization; historical behavior
-is contextual evidence only — a current Interface claim needs current documentation,
-callers, tests, or another active authority. In this governed workflow `workflow.py record review` is the required producer for non-trivial review state; outside the governed
-workflow it stays optional. For a genuinely trivial change, record
-`set-phase --phase code-review --status not-required --findings none`.
-
-Retain its agent and intake IDs. Resume it via `followup_task` with the correction
-delta, finding IDs and changed/missing evidence.
-Do not reload unchanged skills or repeat execution solely for handoff. Keep the
-reviewer read-only and assign each needed operation once; the lead owns repairs,
-TDD/verification recording and dispositions. Use a fresh reviewer when context is
-unavailable or changed scope/architecture makes it unusable, naming that reason.
-Historical receipts retain their original identity. Every review must describe
-the current candidate.
-
-Record the delegate's JSON intake (`{"findings":[{"id","claim","material","kind"}]}`),
-then, when it has findings, dispositions against the returned `summaryId`:
-`{"intakeEvidenceId":"<summaryId>","dispositions":[{"finding_id":"R-1","status":"fixed","evidenceRefs":["E:0"],"reason":"..."}]}`.
-`record review --help` prints both shapes; a document carrying both refuses.
-Pass `--review-context-id <agent-id>` with the delegate's review: a second
-recurrence hands its repair to the first reviewer a review names.
-
-```bash
-python3 "$HOME/.codex/skills/repo-production-workflow/scripts/workflow.py" record review --input <review.json> --review-context-id <agent-id>
-```
-
-A no-finding intake binds the reviewed tree and passes immediately. A finding
-intake stays pending until its appended dispositions resolve every material
-finding. Dispositions may cover any subset of an intake; every material finding still
-needs a terminal disposition before completion; a `material:false` note needs none. Verification, the typed gate, and a new review all run while findings
-are open; open findings block completion only. A false premise records normalized `result`
-exactly `false`; otherwise
-rejection requires zero occurrence on a complete domain. `report-only` resolves
-completion without authorizing an edit and cannot later become `fixed`. A
-behavioral finding is fixed by owning it: add the attack item with its finding
-`sourceRefs` through `record tdd-map`, drive RED/GREEN, then record
-`fixed` with the zero-count complete-domain occurrence; nonbehavioral
-corrections record their current-tree evidence directly. A later map update
-that would leave a fixed finding without its owning attack refuses.
-
-#### Recurring behavioral repairs
-
-Before another repair, explain the missed cause, affected inputs/paths, invariants,
-class-wide correction and latest counterexample; include reachable states/shared
-writers where relevant. Record once in diagnosis, linked `record tdd-map` reassessment,
-or disposition `mechanism` prose/reference (`{"evidenceId":"...","id":"..."}`).
-References preserve workflow/finding ownership. Review requires an adequate
-explanation and current owning attacks; instance-only repairs remain
-`accepted-follow-up` with the in-pass obligation open.
-
-Both intake paths reconcile retained namespace/ID and exact behavioral claims
-(outer whitespace only). Changed wording/identity can use an owned
-`priorFinding: {"evidenceId":"...","id":"..."}`; ambiguous matches require one.
-Distinct findings need distinct IDs. Pending retries preserve progress; only `fixed` → re-intake increments
-recurrence. Observations, dispositions, mechanism evidence and proof stay immutable.
-
-At recurrence two or later, the retained reviewer implements and the lead reviews. This
-exception overrides step 10's read-only and repair-before-dispatch rules: continue
-its recorded context, without a fresh/nested reviewer or interim advisor. Certify
-through `record review` using the actual lead context and `implementationContextId`
-for the repair author. Require current-candidate, independent certification and
-product verification, then the mandatory final advisor. Ordinary assessment without
-`implementationContextId` may proceed while ownership is pending; it neither
-certifies the repair nor changes owners.
-
-For unusable/wrong-checkout contexts, follow step 10's rooted fallback. Record
-authorized succession in the lead-review intake as
-`repairSuccession: {context, findings, previousOwner, evidence}`: current
-workflow/candidate, affected `{evidenceId, id}` references, exact previous
-implementer/reviewer pair, and authorization/native-checkout evidence. Author/reviewer
-fields name actual successors. Only named pending recurring repairs transfer;
-predecessor history remains and self-certification is forbidden.
-
-After compaction, recover mechanism references and ownership from summary/checkpoint;
-retrieve long evidence with `workflow evidence`. Report missing evidence; prove
-resumed-agent use, not merely availability.
-
-### 11. Final Codex Advisor review
-
-Before the consult, reconcile known material obligations using step 2's verification
-and the delegate's findings. Reference the applicable observations and unresolved
-acceptance gaps; load only missing evidence, not the verification history.
-
-The final Codex Advisor judges readiness to push/open the PR from the candidate,
-the delegate review, and the lead's dispositions. Invoke it against the live diff
-with wrapper phase `final-review` and the same slug; the checkpoint supplies the
-diff anchors. It applies
-[Production Code's outcome verification](../production-code/SKILL.md#minimum-implementation-decision)
-to the original objective before judging implementation and dispositions. Missing material
-acceptance evidence forbids `commit-ready`. Address and disposition material findings. The
-wrapper leaves final findings pending; the lead explicitly records `none` or
-`addressed` only after validating the output. After a production edit, satisfy current-candidate verification, continue review
-on the affected delta, and repeat final review. Reuse applicable evidence.
-
-### 12. Delivery and reviewer completion
-
-After the final advisor finds the candidate ready, commit, push, and open/update
-the PR when intended for integration. Run AGENTS.md's reviewer completion gate
-(Reviewer Findings And Completion) on the current head. Merge only with explicit
+Then commit, push, and open/update the PR when intended for integration, following
+[PR delivery](PR-DELIVERY.md) on the current head. Merge only with explicit
 maintainer authorization; passing checks and reviews do not authorize merge.
-Keep the pass active through reviewer closure; corrections repeat only the
-affected steps, including verification and independent review.
-
-### 13. Complete the workflow
-
-Complete after the current-head reviewer gate closes, or on the no-PR route below.
-
-```bash
-python3 "$HOME/.codex/skills/repo-production-workflow/scripts/workflow.py" \
-  complete --repo "$PWD"
-```
-
-`complete` refuses, from inside its transaction, unless every contract item is GREEN, baseline `already-satisfied`, or `withdrawn`, every preservation item is GREEN or validly dispositioned — a superseded item of either kind instead needs a GREEN terminal replacement — no proof gap remains, required phases are ready, material code-review findings are dispositioned, and the context-matched final `codex-advisor` intake has only effective terminal findings. The immutable raw verdict remains evidence but is not an indefinite veto after closure; `context-mismatch` or a pending one-response rejection appeal still blocks; a material re-raise reopens the finding as pending until the lead dispositions it once more against the new measurement; that second measured disposition stands. The reviewable working tree must match the manifest recorded by the lead review, and every evidence phase must carry its producer's evidence reference — a passed phase without one is a bare claim and reads pending, including legacy in-flight state at upgrade time. It changes workflow state only. It does not inspect, intercept, authorize, or execute Git.
 
 When the completed work is intentionally not delivered as a PR — local-only
-config, an estate sync, or work the user told you not to push — the no-PR
-route is: complete the workflow, report the change and its verification in the
-final response, and name why no PR exists. The completed state then simply
-remains until the next `begin` replaces it; no reviewer gate applies.
+config, an estate sync, or work the user told you not to push — report the change
+and its verification in the final response and name why no PR exists; no reviewer
+gate applies. The pass remains until the next `begin` replaces it.
 
 ## Failure semantics
 
-Missing or corrupt workflow state is pending, never success. For an unavailable
-advisor, follow [Failure and disposition](../codex-advisor/SKILL.md#failure-and-disposition).
-Incoming findings can be recorded while verification is pending; that receipt
-does not certify review. [Hook roles](WORKFLOW-MAP.md#hook-roles) owns edit observation
-and documentation exceptions. Use the task repository as the tool workdir.
+Missing or corrupt workflow state is pending, never success. A genuinely unavailable
+preflight advisor is recorded `unavailable` with the measured reason and approves nothing;
+final review has no such exception. Readiness is judged when state is read
+([hook roles](WORKFLOW-MAP.md#hook-roles)). Use the task repository as the tool workdir.
 
 Locate the file or symbol first; read the returned path, never a filename inferred
-from its concept. Retain that owner path with its supported command across resumes.
-Keep searches separate from independent actions; handle expected no-match results
-explicitly. Serialize ledger mutations and stop dependent batches on unexpected
-failure (`set -euo pipefail`; Python `check=True`).
+from its concept. Keep searches separate from independent actions; handle expected
+no-match results explicitly.

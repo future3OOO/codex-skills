@@ -25,7 +25,7 @@ For existing projects, include the current behavior and smallest sufficient chan
 as baselines. For greenfield work, use the brief and mark proposed structure as proposed.
 Turn the unsettled behaviors into questions whose answers could change implementation.
 Prioritize by impact on the requested outcome and consequences of being wrong, not
-ease of searching. Reuse existing obligations rather than inventing another Behavior Map.
+ease of searching. Reuse existing obligations rather than inventing a second set of probes.
 Ask only when a material ambiguity cannot be discovered and blocks dependent research.
 
 ## 2. Find behavioral comparables
@@ -89,6 +89,6 @@ behavior-to-implementation questions have supported answers or explicit gaps; co
 only when further research could change the choice, adaptation or proof plan.
 
 Hand off through the existing process: `execution-planning` for governed delivery,
-`production-preflight` for the authoritative contract and Behavior Map, or the user for
+`production-preflight` for the authoritative contract and its probes, or the user for
 unresolved intent. Follow their entry conditions; research grants no implementation
 approval or completed gate. Propose glossary or ADR changes for `domain-modeling`.

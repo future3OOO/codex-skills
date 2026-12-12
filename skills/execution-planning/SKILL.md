@@ -15,7 +15,7 @@ It turns planning and remediation into durable governing designs under workflow 
 For new non-trivial planning work, use this order:
 
 1. [repo-production-workflow](../repo-production-workflow/SKILL.md) to begin the workflow state
-2. [repo-context-forge](../repo-context-forge/SKILL.md) to establish repository context
+2. the context bootstrap that `begin` runs, to establish repository context
 3. delivery-governance skill, when planning needs delivery-shape decisions
 4. execution-planning (this skill)
 
@@ -48,7 +48,7 @@ python3 <estate>/skills/repo-production-workflow/scripts/workflow.py paths --rep
 Create exactly one advisor-bound governing design for the planned work. Before the first advisor consult, the design must contain:
 
 - the complete decided design and delivery map
-- every material preservation obligation and load-bearing assumption, stated in prose the Behavior Map can turn into concrete attacks
+- every material preservation obligation and load-bearing assumption, stated in prose a pass's probes can turn into concrete attacks
 - every unverified falsifiable prediction explicitly marked unresolved
 
 The wrapper records the design's declaration (its SHA-256, or a stated absence) as workflow evidence at each consult.
@@ -57,7 +57,7 @@ The wrapper records the design's declaration (its SHA-256, or a stated absence) 
 
 - The lead owns semantic completeness: every material preservation obligation and load-bearing assumption must be expressed.
 - The Preflight Advisor derives the load-bearing promises from the original request and challenges omissions and missing attacks.
-- Production preflight turns those obligations into Behavior Map falsifiers; findings own their attacks through finding `sourceRefs`.
+- Production preflight turns those obligations into the probes that falsify them.
 - The Final Advisor re-derives the attack surface from the original request and public Interface before checking declared evidence.
 
 The design is a falsifiable hypothesis, not an immutable authority. Deepen it append-only in the same unpushed workflow and carry the current file to each consult; a changed declaration records as new workflow evidence and never by itself requires another `begin`, another preflight consult, or a Repo Context Forge rerun.
@@ -106,12 +106,12 @@ Name:
 - branch names
 - owner slice per PR
 - commit structure per PR
-- estimated net-line budget per PR (review-budget measurement rules live in the delivery-governance skill)
+- estimated size per PR (delivery-governance)
 - scope breaker or regroup rule
 
 If the design cannot answer “which PR owns this behavior,” it is not ready.
 
-If any PR slice is likely to run past the review-budget target (~500 net lines), record the reason and shrink it where practical. If any slice is likely to exceed the split threshold (1,000 net lines), split it before implementation or record explicit user approval for the exception.
+If any PR slice is likely to run past delivery-governance's review budget, record the reason and shrink it where practical; if one is likely to exceed its split threshold, apply its split rule before implementation.
 
 If the work updates an existing PR, also name:
 
@@ -191,7 +191,7 @@ Do not call the design ready unless it names all of the following:
 - PR ownership
 - PR order
 - commit structure
-- net-line budget per PR, with no unapproved slice above the split threshold
+- size per PR, none above delivery-governance's split threshold
 - verification commands
 - regroup or consolidation rule
 - every material preservation obligation and load-bearing assumption in prose
@@ -238,8 +238,8 @@ Rules for that prompt:
 - say explicitly: do not create a new plan or re-plan this pass
 - say explicitly: deepen the design append-only when new obligations surface; use workflow history and GitHub PR state for durable progress, with Tasks only as session-local convenience
 - when the work targets an existing PR, require realignment of the exact checkout to the live PR head before edits, then commit and push before resolving review threads as fixed
-- keep the PR near the review-budget target unless the user approved a concrete exception
-- require [Production Code’s Minimum Implementation Decision](../production-code/SKILL.md#minimum-implementation-decision) before edits and completion, including its [transaction doctrine](../production-code/references/transaction-doctrine.md) when applicable
+- keep the PR near the review-budget target; any overage stays below the split threshold, justified in the governing artifact
+- require [Production Code’s Lowest-Cost Implementation Decision](../production-code/SKILL.md#lowest-cost-implementation-decision) before edits and completion, including its [transaction doctrine](../production-code/references/transaction-doctrine.md) when applicable
 - direct each execution pass through [repo-production-workflow](../repo-production-workflow/SKILL.md), which records this prompt verbatim as that pass's intent
 - keep the prompt compact; do not duplicate the design
 

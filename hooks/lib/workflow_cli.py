@@ -4,81 +4,43 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
+from contextlib import redirect_stdout
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-from ._workflow_db import CHECK_ONLY, LedgerError, _canonical, history, read_evidence
-from .command_runner import _tail, emit_json as _emit_json, print_output as _print_output, run as _run, run_entry as _run_entry
-from .repo_identity import RepoIdentity, RepoIdentityError, resolve_repo_identity, try_resolve_repo_identity
+from ._workflow_db import LedgerError, _canonical, history, read_evidence
+from .case_runner import folder_text, folder_tree, restore_floor
+from .command_runner import emit_json as _emit_json, interruptible, print_output as _print_output
+from .repo_identity import RepoIdentity, RepoIdentityError, resolve_repo_identity
 from .state_prune import prune
-from .state_store import _active_candidate_tree, analysis_unchanged, repo_state_dir, state_root, tree_manifest, utc_timestamp
-from .tdd_surface import identify
-from .workflow_documents import (
-    DOCUMENT_SHAPE_TABLE,
-    advisor_envelope,
-    design_declaration,
-    load_json,
-    preflight_document,
-    review_summary,
-    validate_gate_result,
-)
-from .workflow_state import (
-    WorkflowError,
-    advisor_disposition,
-    begin,
-    bound_state,
-    checkpoint,
-    commit_evidence_phase,
-    commit_review,
-    commit_verification,
-    complete,
-    evidence_document,
-    execution_receipt,
-    next_operation,
-    operation_receipt as _receipt,
-    pause,
-    public_status,
-    read_workflow,
-    record_advisor_result,
-    set_phase,
-    summary,
-)
+from .state_store import active_candidate_tree, atomic_write_json, codex_home, comparison_scope, repo_state_dir, secure_dir, state_root, utc_timestamp
+from . import workflow_documents as wd, workflow_state as ws
+from .workflow_state import WorkflowError, _require_state, bound_state, read_workflow
 
 ROOT = Path(__file__).resolve().parents[2]
-ITEM_SHAPE = ('{"id":"BM_X","kind":"contract|preservation","basis":"where this item came from",'
-              '"behavior":"...","seam":"...","expected":"...",'
-              '"redFailure":"MARKER","status":"pending|already-satisfied|omitted",'
-              '"sourceRefs":[{"type":"finding","evidenceId":"<intake>","id":"SPEC-1"}]}')
-RECORD_SHAPES = {
-    "preflight": f'{{"authoritativeContract":"text","behaviorMap":[{ITEM_SHAPE}]}}',
-    "review": ('intake {"findings":[{"id":"R-1","claim":"...","material":true,"kind":"behavioral|nonbehavioral",'
-               '"priorFinding":{"evidenceId":"...","id":"..."}}],"implementationContextId":"optional"} or '
-               'disposition {"intakeEvidenceId":"...","dispositions":[{"finding_id":"R-1","status":"fixed|'
-               'rejected-with-evidence|report-only|accepted-follow-up","reason":"...","evidenceRefs":["E:0"]}]}'),
-    "advisor-result": ('the advisor envelope {"schemaVersion":1,"findings":[{"id":"SPEC-1","claim":"...",'
-                       '"material":true,"kind":"behavioral|nonbehavioral"}],"verdict":"approved|changes-required|completed|commit-ready|'
-                       'fix-before-commit|context-mismatch"}, or --verdict unavailable --reason TEXT'),
-    "advisor-disposition": ("--finding F --fixed|--rejected|--report-only|--follow-up REF --evidence-ref E:i "
-                            "[--behavior-id BM] [--reason TEXT]; or --stage S --findings none; or --input "
-                            '{"intakeEvidenceId":"...","context":{...},"dispositions":[...]}, each disposition:\n'
-                            + DOCUMENT_SHAPE_TABLE),
-    "tdd-map": (f'{{"sourceBehaviorId":"BM_GREEN","items":[{ITEM_SHAPE}],"dispositions":['
-                '{"id":"BM_X","sourceRefs":[...]} | {"id":"BM_X","status":"omitted|superseded|withdrawn",'
-                '"supersededBy":"BM_Y"} | {"id":"BM_X","revalidate":true,"evidence":"why"}],"reassessment":"optional"}'),
-}
-DISPOSITION_FLAGS = {"fixed": "fixed", "rejected": "rejected-with-evidence", "report_only": "report-only"}
-# Failing checks' first five locations, then the first six active findings with three each. Each location
-# prints as at most 100 bytes of JSON, escapes included (file:line tail kept), so the whole stays under 4,200.
-REPORT_PROJECTION = (
-    'def clip: if (tojson | utf8bytelength) > 100 then "…" + (.[-100:] | until((tojson | utf8bytelength) <= 97; .[1:])) '
-    'else . end; .document.report[0] | (.checks[] | select(.passed == false) | {check: .name, count: (.sample | length), '
-    'at: (.sample[:5] | map(clip))}), ([.findings[] | select(.status == "finding" and .region.scope != "evaluation")] | '
-    '.[:6][] | {rule: .ruleId, id: .findingId, state, at: ([.evidence.gaps[]?, .evidence.owners[]?, '
-    '(.evidence.duplicates[]?.regions[] | "\\(.path):\\(.displayLine)")] | .[:3] | map(clip))})'
-)
+# The two long-running entry points beside the pass's own steps, so the one blocking tool reaches all three.
+ENTRY = {"consult": [sys.executable, str(ROOT / "skills/codex-advisor/scripts/advisor_consult.py"), "--quiet"],
+         "context": [sys.executable, str(ROOT / "skills/repo-context-forge/scripts/bootstrap.py")]}
+JsonObject = dict[str, object]
+
+
+# Failing checks' first five locations. Each location prints as at most 100 bytes of JSON, escapes included
+# (file:line tail kept).
+def _report_projection(report: dict[str, object]) -> bytes:
+    def clip(text):
+        if len(json.dumps(text, ensure_ascii=False).encode()) <= 100:
+            return text
+        text = text[-100:]
+        while len(json.dumps(text, ensure_ascii=False).encode()) > 97:
+            text = text[1:]
+        return "…" + text
+    rows = [{"check": check["name"], "count": len(check["sample"]), "at": list(map(clip, check["sample"][:5]))}
+            for check in report["checks"] if check["passed"] is False]
+    return b"".join((json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode() for row in rows)
 
 
 def _repo(command: argparse.ArgumentParser, *, instance: bool = False) -> argparse.ArgumentParser:
@@ -90,6 +52,8 @@ def _repo(command: argparse.ArgumentParser, *, instance: bool = False) -> argpar
 
 
 def parser() -> argparse.ArgumentParser:
+    """Every command but the pass's next step, which takes no word: a lead's begin and abandon (dispute is read by
+    main), the read-only views, and the final advisor's record."""
     result = argparse.ArgumentParser(prog="workflow", description=__doc__)
     commands = result.add_subparsers(dest="command", required=True)
 
@@ -98,447 +62,245 @@ def parser() -> argparse.ArgumentParser:
     source = command.add_mutually_exclusive_group()
     source.add_argument("--intent", default="")
     source.add_argument("--intent-file")
+    commands.add_parser("abandon", help="end the active pass once the user confirms").set_defaults(repo=".")
 
-    command = _repo(commands.add_parser("status"))
-    command.add_argument("--fields", help="comma-separated fields; default is full status")
-    _repo(commands.add_parser("summary"))
-    command = _repo(commands.add_parser("paths", help="print the resolved workflow-state paths; "
-                                        "with --workflow-id also the governing-design path"))
-    command.add_argument("--workflow-id")
-    command = _repo(commands.add_parser("history", help="read ordered accepted events"))
-    command.add_argument("--workflow-id")
-    command = _repo(commands.add_parser("evidence", help="evidence metadata; --full for the document"))
+    _repo(commands.add_parser("status"), instance=True).add_argument("--fields", nargs="+", help="comma- or space-separated fields; default is full status")
+    _repo(commands.add_parser("summary"), instance=True)
+    _repo(commands.add_parser("paths", help="print the resolved workflow-state paths; with --workflow-id also the governing-design path")).add_argument("--workflow-id")
+    _repo(commands.add_parser("history", help="read ordered accepted events")).add_argument("--workflow-id")
+    command = _repo(commands.add_parser("evidence", help="evidence metadata and a compact document; --full for the raw document"))
     command.add_argument("--evidence-id", required=True)
     command.add_argument("--full", action="store_true")
+    command.add_argument("--fields", nargs="+", help="comma- or space-separated document fields")
+    commands.add_parser("prune", help="report or apply workflow-state retirement").add_argument("--apply", action="store_true")
 
-    command = _repo(commands.add_parser("set-phase", help="record code-review not-required"), instance=True)
-    command.add_argument("--phase", required=True)
-    command.add_argument("--status", required=True)
-    command.add_argument("--findings")
-    command = _repo(commands.add_parser("pause", help="record an honest wait"), instance=True)
-    command.add_argument("--reason", required=True)
-    command = _repo(commands.add_parser("checkpoint", help="query advisor readiness without mutation"))
-    command.add_argument("--phase", required=True)
-    command.add_argument("--reconsult", action="store_true", help="resume review of a revised preflight draft")
-    command.add_argument("--channel-dir", help="write the advisor evidence channels here and list them in order")
-    command.add_argument("--preflight-file", help="draft artifact reviewed before its single recording")
-    _repo(commands.add_parser("complete", help="complete a ready workflow"), instance=True)
-    commands.add_parser("tdd", help="run and record one real RED/GREEN candidate")
-
-    command = _repo(commands.add_parser("verify", help="execute and record typed verification"), instance=True)
-    command.add_argument("--kind", choices=("generic", "quality-gate"), default="generic")
-    command.add_argument("--base-ref")
-    command.add_argument("--replaces", help="failed generic evidence-id:zero-based-run-index")
-    command.add_argument("--reason")
-    command.add_argument("--timeout", type=int, default=900)
-    command.add_argument("--observed", action="store_true", help="run a command transparently, keeping its receipt")
-    command.add_argument("--from-evidence", help="bind an executed receipt evidence-id:run-index as verification")
-    command.add_argument("runner_command", nargs=argparse.REMAINDER)
-
-    record = commands.add_parser("record", help="validate and record one document; --check records nothing")
-    kinds = record.add_subparsers(dest="kind", required=True)
-    for kind, shape in RECORD_SHAPES.items():
-        command = _repo(kinds.add_parser(kind, epilog=f"accepted shape: {shape}",
-                                         formatter_class=argparse.RawDescriptionHelpFormatter), instance=True)
-        command.add_argument("--check", action="store_true", help="validate against the ledger without recording")
-        command.add_argument("--input", help="document path, or - for stdin" + (
-            "; defaults to the retained approved draft" if kind == "preflight" else ""))
-        if kind == "review":
-            command.add_argument("--review-context-id")
-        elif kind == "advisor-result":
-            command.add_argument("--stage", required=True)
-            command.add_argument("--source", default="codex-advisor")
-            command.add_argument("--verdict")
-            command.add_argument("--reason")
-            command.add_argument("--design-declaration")
-            command.add_argument("--expected-candidate-tree")
-            command.add_argument("--preflight-file")
-        elif kind == "advisor-disposition":
-            command.add_argument("--stage")
-            command.add_argument("--findings", choices=("none", "addressed"))
-            command.add_argument("--finding")
-            status = command.add_mutually_exclusive_group()
-            for flag in DISPOSITION_FLAGS:
-                status.add_argument(f"--{flag.replace('_', '-')}", action="store_true")
-            status.add_argument("--follow-up", metavar="REFERENCE")
-            command.add_argument("--evidence-ref", action="append", default=[])
-            command.add_argument("--behavior-id")
-            command.add_argument("--reason")
-
-    command = commands.add_parser("prune", help="report or apply workflow-state retirement")
-    command.add_argument("--apply", action="store_true")
+    command = _repo(commands.add_parser("record", help="record the final advisor's verdict, findings and repair in one call",
+                                        epilog=f"findings: {wd.FINDINGS_SHAPE}", formatter_class=argparse.RawDescriptionHelpFormatter))
+    command.add_argument("--verdict", required=True, help=" | ".join(ws.VERDICTS))
+    command.add_argument("--input", default='{"findings": []}', help="FINDINGS.json: a path, - for stdin, or the JSON itself")
     return result
 
 
+def _opening_message() -> str | None:
+    """In a fresh Codex session, the user's one message so far; else None. The rollout log named for
+    CODEX_THREAD_ID records the user's own words as UserMessage items (instructions, skills and
+    environment context are other items). Relocation's own note after a successful codex-relocate is
+    not the user's; a second message or a session that already began a pass is deep."""
+    thread = os.environ.get("CODEX_THREAD_ID")
+    logs = sorted((codex_home() / "sessions").glob(f"*/*/*/rollout-*-{thread}.jsonl")) if thread else []
+    if not logs:
+        return None
+    opening, relocated = None, None
+    try:
+        with open(logs[0], encoding="utf-8") as lines:
+            for line in lines:
+                record = json.loads(line)  # a corrupt line makes the log unreadable
+                if '"item_completed"' not in line:
+                    continue
+                item = record.get("payload", {}).get("item") or {}
+                kind = item.get("type")
+                if kind == "UserMessage":
+                    text = "".join(str(part.get("text", "")) for part in item.get("content", ()) if part.get("type") == "text")
+                    if text != relocated and opening is not None:
+                        return None
+                    opening, relocated = (opening if text == relocated else text), None
+                elif (kind, item.get("server"), item.get("tool")) == ("McpToolCall", "workflow", "run"):  # a begin through the workflow tool
+                    words = item.get("arguments", {}).get("args") or [None]
+                    if words[0] == "begin" and not {"--help", "-h"} & set(words) and not item.get("result", {}).get("isError", True):
+                        return None
+                elif kind == "CommandExecution":
+                    ok = item.get("exit_code") == 0
+                    command = " ".join(map(str, item.get("command", ()))) if ok else ""
+                    relocation = re.search(r"codex-relocate\S*\s+\"?(/\S+?)\"?(?:\s|$)", command) if ok else None
+                    relocated = f"continue from {relocation.group(1)}" if relocation else None
+                    if ok and re.search(r"workflow\.py\S*\s+begin\b", command) and not re.search(r"\s(?:--help|-h)\b", command):
+                        return None
+    except (OSError, UnicodeError, ValueError, AttributeError):
+        return None
+    return opening
+
+
 def _intent(args: argparse.Namespace) -> str:
-    """The task text exactly as the caller sent it: raw UTF-8, no newline translation;
-    U+0000 is refused because the consult payload cannot carry it."""
+    """The task text exactly as sent: in a fresh Codex session the opening message, then any
+    supplied text; otherwise the supplied text. Raw UTF-8, no newline translation; U+0000 is
+    refused because the consult payload cannot carry it."""
     if args.intent_file is not None:
         text = Path(args.intent_file).read_bytes().decode("utf-8")
     else:
         text = sys.stdin.buffer.read().decode("utf-8") if args.intent == "-" else args.intent
+    if (opening := _opening_message()) is not None:
+        text = opening + ("\n\n" + text if text else "")
     if "\0" in text:
         raise ValueError("intent text cannot contain U+0000; the consult payload cannot carry it")
     return text
 
 
-def _command(values: list[str]) -> list[str]:
-    command = values[1:] if values and values[0] == "--" else values
-    if not command:
-        raise ValueError("a command is required after --")
-    return command
-
-
-def _passed(command: str, exit_code: object, output: str) -> bool:
-    """Exit 0, and for a pytest/unittest command a runner-reported executed passing
-    test: a run that executed none (collect-only, --fixtures, an empty discover), or
-    reported no count (-qq), verifies nothing. The runner is TDD's (`identify`), which
-    recognises bare invocations only."""
-    from .tdd_workflow import _pass_proof
-    return exit_code == 0 and _pass_proof(identify(shlex.split(command)), output, baseline=False, exit_code=0)[0] is not None
-
-
-def _observed(command: list[str]) -> int:
-    """Run a hook-rewritten test command as asked; at the root of a checkout with an
-    open workflow, also keep its receipt. The exit code is the command's; while a
-    receipt is kept, its stderr is merged into stdout."""
-    identity = try_resolve_repo_identity(os.getcwd())
-    state = None
-    if identity is not None and str(Path.cwd().resolve()) == identity.root:
-        try:
-            state = read_workflow(identity)
-        except LedgerError as exc:  # an unreadable ledger never stops the command
-            print(f"workflow receipt not recorded: {exc}", file=sys.stderr)
-    if state is None or state.get("phase") == "complete" and not state.get("revalidation"):
-        return subprocess.run(command, check=False).returncode
-    binding_error = None
-    try:
-        tree_before: dict[str, str] | None = tree_manifest(identity)
-    except RuntimeError as exc:
-        tree_before, binding_error = None, str(exc)
-    # In the caller's process group, streaming as it runs: a kill of the tool call
-    # stops the command, and the output arrives when it would have directly.
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    chunks: list[bytes] = []
-    for chunk in iter(lambda: process.stdout.read1(65536), b""):
-        chunks.append(chunk)
-        sys.stdout.buffer.write(chunk)
-        sys.stdout.flush()
-    raw, exit_code, timed_out = b"".join(chunks), process.wait(), False
-    run = _run_entry(raw, exit_code, timed_out, kind="observed", command=shlex.join(command), outputBytes=len(raw),
-                     **({"bindingError": binding_error} if binding_error else {}))
-    run["valid"] = binding_error is None and _passed(run["command"], exit_code, run["outputTail"])
-    try:
-        state, evidence_id, recorded = commit_verification(identity, state["slug"], state["workflowId"], run,
-                                                           tree_before=tree_before)
-        receipt = _receipt(state, identity, kind="observed", evidenceId=evidence_id,
-                           runIndex=recorded["runIndex"], valid=recorded["valid"])
-        print(f"workflow observed receipt {evidence_id}:{recorded['runIndex']}; verification={state['verification']}", file=sys.stderr)
-        if receipt["next"]["command"]:
-            print("Next invocation: " + receipt["next"]["command"], file=sys.stderr)
-        else:
-            print(receipt["next"]["input"], file=sys.stderr)
-    except (LedgerError, ValueError, OSError) as exc:
-        print(f"workflow receipt not recorded: {exc}", file=sys.stderr)
-    return exit_code
-
-
-def _verify(args: argparse.Namespace, identity: RepoIdentity) -> int:
-    if bool(args.replaces) != bool(args.reason and args.reason.strip()):
-        raise ValueError("--replaces and a non-empty --reason are required together")
-    if args.replaces and args.kind != "generic":
-        raise ValueError("only generic verification can replace a failed invocation")
-    state = bound_state(identity, args.slug, args.workflow_id)
-    slug, workflow_id = str(state["slug"]), str(state["workflowId"])
-    if args.from_evidence:
-        if args.runner_command or args.kind != "generic":
-            raise ValueError("--from-evidence binds a recorded receipt and takes no command")
-        receipt, manifest = execution_receipt(identity, state, args.from_evidence)
-        run = {key: receipt[key] for key in ("command", "exitCode", "timedOut", "outputBytes") if key in receipt}
-        run.update(kind="generic", sourceReference=args.from_evidence,
-                   valid=_passed(str(receipt.get("command", "")), receipt.get("exitCode"), str(receipt.get("outputTail", ""))),
-                   at=utc_timestamp(), **({"replaces": args.replaces, "replacementReason": args.reason.strip()}
-                                          if args.replaces else {}))
-        state, evidence_id, recorded = commit_verification(identity, slug, workflow_id, run, tree_before=manifest)
-        _emit_json(_receipt(state, identity, evidenceId=evidence_id, runIndex=recorded["runIndex"],
-                           valid=recorded["valid"], kind="generic", verification=state["verification"]))
-        return 0 if recorded["valid"] is True else 2
-
-    # The tree this run's result will describe. The recorder compares it with
-    # the tree at commit; a run that could not sample it is recorded invalid.
-    binding_error: str | None = None
-    tree_before: dict[str, str] | None = None
-    graph_evidence_id: str | None = None
-    graph_context_path: str | None = None
-    try:
-        tree_before = tree_manifest(identity)
-    except RuntimeError as exc:
-        binding_error = str(exc)
-
-    if args.kind == "quality-gate":
-        if not args.base_ref:
-            raise ValueError("quality-gate verification requires --base-ref")
-        if args.runner_command:
-            raise ValueError("quality-gate verification runs the bundled gate and accepts no command")
-        command = [sys.executable, str(ROOT / "skills" / "production-code" / "scripts" / "code_quality_gate.py"),
-                   "check", "--repo", str(identity.root), "--base-ref", args.base_ref]
-        # The pass's recorded Repo Context Forge evidence, handed to the gate
-        # unchanged when it carries the producer's snapshot-bound gate context;
-        # the gate's own binding check adjudicates match, stale, or absent.
-        recorded = state.get("repoContextForgeEvidence")
-        graph_document = evidence_document(identity, recorded if isinstance(recorded, str) else None)
-        graph_context = (
-            graph_document.get("gateContext")
-            if isinstance(graph_document, dict) and graph_document.get("workflowId") == workflow_id
-            else None
-        )
-        if isinstance(graph_context, dict):
-            candidate = _active_candidate_tree(identity)
-            indexed = str(graph_context.get("candidate", ""))
-            if indexed != candidate and analysis_unchanged(identity, indexed, candidate):
-                graph_context = {**graph_context, "candidate": candidate, "reusedFromCandidate": indexed}
-            graph_evidence_id = str(recorded)
-            handle = tempfile.NamedTemporaryFile(
-                "w", encoding="utf-8", prefix="quality-gate-graph-", suffix=".json", delete=False,
-            )
-            with handle:
-                json.dump(graph_context, handle)
-            graph_context_path = handle.name
-            command += ["--gitnexus-context-json", graph_context_path]
-    else:
-        if args.base_ref:
-            raise ValueError("--base-ref belongs to --kind quality-gate")
-        command = _command(args.runner_command)
-
-    try:
-        raw, exit_code, timed_out = _run(command, identity, args.timeout)
-    finally:
-        if graph_context_path is not None:
-            os.unlink(graph_context_path)
-    valid = binding_error is None and not timed_out and _passed(shlex.join(command), exit_code, _tail(raw))
-    gate: dict[str, object] | None = None
-    report: dict[str, object] | None = None
-    shown = raw
-    if args.kind == "quality-gate":
-        try:
-            # Text mode: the bounded summary for the lead, then the complete report the ledger keeps.
-            summary, _, line = raw.rstrip(b"\n").rpartition(b"\n")
-            report = json.loads(line.decode("utf-8"))
-            gate = validate_gate_result(report)
-            shown, raw = summary.rstrip(b"\n") + b"\n", (json.dumps(gate, sort_keys=True) + "\n").encode()
-            valid = valid and gate.get("ok") is True
-            errors = gate.get("errors")
-            capture = next(
-                (
-                    error for error in (errors if isinstance(errors, list) else ())
-                    if isinstance(error, str) and error.startswith("candidate capture ")
-                ),
-                None,
-            )
-            if binding_error is None and capture is not None:
-                # Drift and outright capture failure are one condition here: the gate
-                # never held a tree still, so nothing it reports binds to one.
-                binding_error = (
-                    "reviewable tree changed during the quality-gate run"
-                    if capture.startswith("candidate capture drift:")
-                    else f"the quality gate could not capture the reviewable tree: {capture}"
-                )
-        except (UnicodeError, json.JSONDecodeError, ValueError) as exc:
-            valid = False
-            binding_error = str(exc)
-
-    run = _run_entry(
-        raw, exit_code, timed_out,
-        kind=args.kind, command=shlex.join(command), valid=valid, outputBytes=len(raw),
-    )
-    if args.replaces:
-        run.update(replaces=args.replaces, replacementReason=args.reason.strip())
-    if args.kind == "quality-gate":
-        run.update(baseRef=args.base_ref, gate=gate, bindingError=binding_error, graphEvidenceId=graph_evidence_id)
-    elif binding_error is not None:
-        run["bindingError"] = binding_error
-    state, evidence_id, recorded = commit_verification(identity, slug, workflow_id, run, tree_before=tree_before,
-                                                       report=report if gate is not None else None)
+def _gate(identity: RepoIdentity, state: JsonObject) -> tuple[JsonObject, JsonObject]:
+    """Run the typed quality gate on the candidate and hold its result; a failing gate's bounded summary goes to stderr."""
+    base_ref, tree = str(state.get("baseOid") or state["passStartOid"]), active_candidate_tree(identity)
+    scripts = str(ROOT / "skills" / "production-code" / "scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    from _quality_gate.runner import check as _gate_check, format_text as _gate_text
+    report = _gate_check(Path(identity.root), base_ref, False, identity)
+    gate = {"ok": bool(report["ok"]), "errors": report.get("errors") or []}
+    base = str(((report.get("evaluation") or {}).get("base") or {}).get("commit") or "") or None
+    capture = next((error for error in gate["errors"] if str(error).startswith("candidate capture ")), None)
+    binding_error = (None if capture is None else "reviewable tree changed during the quality-gate run"
+                     if capture.startswith("candidate capture drift:") else f"the quality gate could not capture the reviewable tree: {capture}")
+    run = {"exitCode": 0 if gate["ok"] else 2, "timedOut": False, "at": utc_timestamp(), "valid": gate["ok"] and binding_error is None,
+           "baseCommit": base, "gate": gate, "bindingError": binding_error,
+           "command": shlex.join([sys.executable, str(ROOT / "skills/production-code/scripts/code_quality_gate.py"), "check", "--repo", identity.root, "--base-ref", base or base_ref])}
+    state, recorded = ws.commit_gate(identity, run, tree=tree, report=report)
+    if recorded["valid"] is True:  # a passing gate's report stays in the ledger
+        return state, {}
+    shown = (_gate_text(report) + "\n").encode("utf-8")
     if recorded.get("reportEvidenceId"):
-        # Retrieval stays outside chat: the save prints nothing, and the example projection is bounded.
-        location = shlex.quote(str(Path(tempfile.gettempdir()) / f"{recorded['reportEvidenceId']}.json"))
-        shown += (f"complete report: {len(report['findings'])} findings "
-                  f"({sum(item.get('status') == 'finding' for item in report['findings'])} active), "
-                  f"{len(json.dumps(report)):,} bytes; save it outside chat, then read bounded projections:\n  "
-                  + shlex.join([sys.executable, str(ROOT / "skills" / "repo-production-workflow" / "scripts" / "workflow.py"),
-                                "evidence", "--repo", str(identity.root), "--evidence-id", str(recorded["reportEvidenceId"]),
-                                "--full"]) + f" > {location}\n  jq -c {shlex.quote(REPORT_PROJECTION)} {location}\n").encode()
-    _print_output(shown)
-    _emit_json(_receipt(state, identity, **{
-        "evidenceId": evidence_id,
-        "exitCode": exit_code,
-        "kind": args.kind,
-        "verification": state["verification"],
-        "valid": recorded["valid"],
-        "runIndex": recorded["runIndex"],
-        "workflowId": workflow_id,
-        "treeManifestId": recorded.get("treeManifestId"),
-    }))
-    if recorded["valid"] is not True:
-        reason = recorded.get("bindingError") or ("verification command failed" if exit_code else "the runner reported no executed test")
-        print(f"{reason}; verification stays pending until its rerun is green", file=sys.stderr)
-        return 2
+        # The whole report is saved outside chat; the reply carries its bounded projection.
+        location = Path(tempfile.gettempdir()) / f"{recorded['reportEvidenceId']}.json"
+        location.write_text(json.dumps(read_evidence(identity, str(recorded["reportEvidenceId"]))), encoding="utf-8")
+        shown += (f"complete report: {len(json.dumps(report)):,} bytes, at {location}; its failing checks:\n").encode() + _report_projection(report)
+    with redirect_stdout(sys.stderr):
+        _print_output(shown)
+    return state, {"gate": recorded.get("bindingError") or "the quality gate failed: its report follows"}
+
+
+def _advance(identity: RepoIdentity) -> tuple[JsonObject, JsonObject]:
+    """Judge every probe on the candidate, then run the quality gate once that is green and no gate result describes this code."""
+    state = ws.advance(identity)
+    judged, gate, candidate = state.get("judged") or {}, state.get("gate") or {}, active_candidate_tree(identity)
+    if (state.get("nextAction") == "tdd" and judged.get("green") and judged.get("tree") == candidate
+            and judged.get("folder") == folder_tree(identity) and not (gate.get("valid") and gate.get("tree") == candidate)):
+        return _gate(identity, state)
+    return state, {}
+
+
+def _consult(identity: RepoIdentity, state: JsonObject, final: bool, dispute: str | None) -> int:
+    """The advisor consult the pass is at, or the lead's dispute to the last judge: the preflight advisor until the
+    final review has started. It prints the advisor's answer, and a preflight consult its reply."""
+    command = [*ENTRY["consult"], "--slug", state["slug"], "--cwd", identity.root, "--phase", "final-review" if final else "preflight-advice"]
+    design = ws.design_path(identity, state["workflowId"])
+    if not final and design.is_file():
+        command += ["--design-file", str(design)]
+    return subprocess.run(command + ([] if dispute is None else [f"--dispute={dispute}"]), check=False).returncode
+
+
+def _next(identity: RepoIdentity, values: list[str], *, chained: bool = False) -> int | JsonObject:
+    """The pass's next step, to its end: the context bootstrap, the judgment of every probe with the quality gate
+    once it is green, or the state a consult starts from. After `--`, the user's later instructions, each line
+    verbatim after `> `, are kept for every consult. `chained`, after a final consult, it takes the step that consult
+    left when no decision is in it: the gate on an applied repair, and a look that starts in a new session."""
+    lines = [line for value in values[1:] for line in value.splitlines() if line.strip()]
+    if values[:1] not in ([], ["--"]) or not all(re.match(r">(?: |$)", line) for line in lines):
+        raise WorkflowError("the next step takes no options: args [] run it; after \"--\", only the user's instructions given after begin, "
+                            "each line verbatim after \"> \"")
+    state = bound_state(identity)
+    if lines:
+        ws.add_user_lines(identity, lines)
+    if state["nextAction"] == "repo-context-forge":  # the bootstrap prints the packet; the pass's next step follows it
+        if code := subprocess.run(ws.context_command(identity, state), check=False).returncode:
+            return code
+    elif state.get("approval"):
+        # a failing probe the look left is the lead's: it is not judged again before the lead's edit
+        state, details = _advance(identity) if not chained or (state.get("judged") or {}).get("green") else (state, {})
+        if state["nextAction"] != "final-review" or chained and ws.fresh_look(state) is None:
+            _emit_json(ws.reply(identity, state, **details))
+            return 0
+    elif folder_text(identity, "contract.md").strip():
+        return state
+    state = bound_state(identity)
+    if state["nextAction"] == "final-review" or state["nextAction"] == "preflight" and folder_text(identity, "contract.md").strip():
+        return state
+    _emit_json(ws.reply(identity, state))
     return 0
 
 
-def _document(args: argparse.Namespace, label: str) -> dict[str, object]:
-    if not args.input:
-        raise ValueError(f"record {args.kind} requires --input <path|->")
-    return load_json(args.input, label=label)
+def _compact(value: object) -> object:
+    """A document for reading in chat: long text and long lists cut, their sizes said."""
+    if isinstance(value, str) and len(value) > 400:
+        return f"{value[:200]} … {value[-150:]} ({len(value)} characters)"
+    if isinstance(value, list):
+        return [*map(_compact, value[:40]), *([f"… {len(value) - 40} more"] if len(value) > 40 else [])]
+    return {key: _compact(item) for key, item in value.items()} if isinstance(value, dict) else value
 
 
-def _record(args: argparse.Namespace, identity: RepoIdentity) -> int:
-    """One ingest seam; --check runs the whole recording and rolls it back."""
-    CHECK_ONLY.set(args.check)
-    state = bound_state(identity, args.slug, args.workflow_id)
-    slug, workflow_id = str(state["slug"]), str(state["workflowId"])
-    def emit(receipt: dict[str, object]) -> None:  # a rolled-back --check names none of its rows
-        _emit_json({key: value for key, value in receipt.items() if key not in {"evidenceId", "summaryId"}}
-                   | {"checked": True} if args.check else receipt)
-    if args.kind == "preflight":
-        intake = evidence_document(identity, (state.get("advisorPreflight") or {}).get("intakeEvidence")) or {}
-        document = preflight_document(args.input) if args.input is not None else intake.get("preflightDraft")
-        try:
-            if not isinstance(document, dict):
-                raise WorkflowError("preflight requires advisor approval bound to a retained draft")
-            state, evidence_id = commit_evidence_phase(identity, slug, workflow_id, "preflight", {
-                "schemaVersion": 1, "slug": slug, "workflowId": workflow_id, "document": document,
-                "recordedAt": utc_timestamp()})
-        except WorkflowError as exc:
-            print(str(exc), file=sys.stderr)
-            _emit_json({"error": str(exc), "next": next_operation(
-                identity, bound_state(identity, slug, workflow_id), preflight_draft=document,
-                preflight_file=str(Path(args.input).resolve()) if args.input and args.input != "-" else None)})
-            return 2
-        emit(_receipt(state, identity, evidenceId=evidence_id, status="passed"))
-        return 0
-    if args.kind == "review":
-        if not args.input:
-            raise ValueError("record review requires --input <path|->")
-        document, status, findings = review_summary(
-            args.input, slug=slug, workflow_id=workflow_id, review_context_id=args.review_context_id)
-        state, evidence_id = commit_review(identity, slug, workflow_id, document, status, findings)
-        emit(_receipt(state, identity, summaryId=evidence_id, status=state["codeReview"]["status"]))
-        return 0
-    if args.kind == "tdd-map":
-        from .tdd_workflow import map_update
-        emit(map_update(identity, state, _document(args, "TDD map update")))
-        return 0
-    candidate = _active_candidate_tree(identity)
-    if args.kind == "advisor-result":
-        if args.input == "-" and args.design_declaration == "-":
-            raise ValueError("only one of --input and --design-declaration can read stdin")
-        intake, verdict = None, args.verdict
-        if args.input is not None:
-            if args.verdict is not None or args.reason is not None:
-                raise ValueError("record advisor-result --input derives the verdict; --verdict/--reason are for unavailable")
-            intake, verdict = advisor_envelope(args.input, slug=slug, workflow_id=workflow_id,
-                                               stage=args.stage, producer=args.source)
-        elif verdict is None:
-            raise ValueError("record advisor-result requires --input or --verdict unavailable --reason")
-        expected = args.expected_candidate_tree
-        if expected is not None and expected != candidate:
-            raise WorkflowError("active candidate changed after the advisor checkpoint")
-        state = record_advisor_result(
-            identity, slug, workflow_id, args.stage, args.source, verdict, reason=args.reason,
-            design=design_declaration(args.design_declaration) if args.design_declaration else None,
-            intake=intake, expected_candidate_tree=expected or candidate,
-            preflight_draft=preflight_document(args.preflight_file) if args.preflight_file else None)
-    else:
-        flag = None
-        if args.finding is not None:
-            status = next((DISPOSITION_FLAGS[name] for name in DISPOSITION_FLAGS if getattr(args, name)),
-                          "accepted-follow-up" if args.follow_up else None)
-            if status is None or not args.evidence_ref or args.input is not None:
-                raise ValueError("--finding needs one of --fixed/--rejected/--report-only/--follow-up, "
-                                 "at least one --evidence-ref, and no --input")
-            if status != "fixed" and not (args.reason and args.reason.strip()):
-                raise ValueError(f"{status} needs --reason with the measured judgment")
-            flag = {"finding": args.finding, "status": status, "evidenceRefs": args.evidence_ref,
-                    "reason": (args.reason or "").strip() or None, "reference": args.follow_up,
-                    "behaviorId": args.behavior_id}
-        elif args.behavior_id or args.evidence_ref:
-            raise ValueError("--behavior-id and --evidence-ref belong to --finding")
-        document = None if flag is not None or args.input is None else load_json(args.input, label="disposition")
-        findings = args.findings or ("none" if flag is None and document is None else "addressed")
-        state = advisor_disposition(identity, slug, workflow_id, args.stage, findings,
-                                    document=document, flag=flag, expected_candidate_tree=candidate)
-    emit(_receipt(state, identity))
-    return 0
-
-
-def _dispatch(args: argparse.Namespace) -> int:
+def _dispatch(args: argparse.Namespace, *, evidence_file: bool = False) -> int:
     if args.command == "prune":
         _emit_json(prune(apply=args.apply))
         return 0
-    if args.command == "verify" and args.observed:
-        defaults = {"repo": ".", "slug": None, "workflow_id": None, "kind": "generic", "base_ref": None,
-                    "replaces": None, "reason": None, "timeout": 900, "from_evidence": None}
-        if given := [name for name, value in defaults.items() if getattr(args, name) != value]:
-            raise ValueError("--observed takes only a command; drop " + ", ".join(f"--{n.replace('_', '-')}" for n in given))
-        return _observed(_command(args.runner_command))
-
     identity = resolve_repo_identity(args.repo)
+    fields = set(" ".join(args.fields).replace(",", " ").split()) if getattr(args, "fields", None) else None
     if args.command == "begin":
-        _emit_json(_receipt(begin(identity, args.slug, _intent(args)), identity))
+        _emit_json(ws.reply(identity, ws.begin(identity, args.slug, _intent(args))))
     elif args.command == "status":
-        state = read_workflow(identity)
-        if state is None:
-            raise WorkflowError("no active workflow")
-        _emit_json(public_status(state, identity, fields=set(args.fields.split(",")) if args.fields else None))
+        state = _require_state(read_workflow(identity))
+        ws._require_instance(state, args.slug, args.workflow_id)
+        _emit_json(ws.public_status(state, identity, fields=fields))
     elif args.command == "paths":
         directory = repo_state_dir(identity)
-        out: dict[str, object] = {"stateRoot": str(state_root()), "repoKey": identity.key, "repoStateDir": str(directory)}
+        out = {"stateRoot": str(state_root()), "repoKey": identity.key, "repoStateDir": str(directory)}
         if args.workflow_id:
-            out["designPath"] = str(directory / "designs" / f"{args.workflow_id}.md")
+            out["designPath"] = str(ws.design_path(identity, args.workflow_id))
         _emit_json(out)
     elif args.command == "summary":
-        print(summary(identity))
+        print(ws.summary(identity, args.slug, args.workflow_id))
     elif args.command == "history":
         _emit_json(history(identity, args.workflow_id))
     elif args.command == "evidence":
         value = read_evidence(identity, args.evidence_id)
         if value is None:
             raise WorkflowError("evidence not found")
+        if evidence_file and args.full:  # the whole document is saved outside chat
+            path = secure_dir(Path(ws.scratch_path(identity, {"workflowId": value["workflowId"]}))) / (value["evidenceId"] + ".json")
+            atomic_write_json(path, value)
+            _emit_json({"evidenceId": value["evidenceId"], "path": str(path), "bytes": path.stat().st_size})
+            return 0
         document = value.pop("document")
-        _emit_json({**value, "document": document} if args.full else {
-            **value, "bytes": len(_canonical(document).encode()), "fields": sorted(document)})
-    elif args.command == "set-phase":
-        if (args.phase, args.status, args.findings) != ("code-review", "not-required", "none"):
-            raise ValueError("set-phase records only --phase code-review --status not-required --findings none; "
-                             "producers record every other step")
-        _emit_json(_receipt(set_phase(identity, "code-review", "not-required", findings="none", slug=args.slug,
-                                      workflow_id=args.workflow_id,
-                                      expected_candidate_tree=_active_candidate_tree(identity)), identity))
-    elif args.command == "pause":
-        _emit_json(_receipt(pause(identity, args.slug, args.workflow_id, args.reason,
-                                  expected_candidate_tree=_active_candidate_tree(identity)), identity))
-    elif args.command == "checkpoint":
-        _emit_json(checkpoint(identity, args.phase, reconsult=args.reconsult, channel_dir=args.channel_dir,
-                              preflight_draft=preflight_document(args.preflight_file) if args.preflight_file else None))
-    elif args.command == "complete":
-        _emit_json(_receipt(complete(identity, slug=args.slug, workflow_id=args.workflow_id,
-                                     expected_candidate_tree=_active_candidate_tree(identity)), identity))
-    elif args.command == "verify":
-        return _verify(args, identity)
+        value.update(bytes=len(_canonical(document).encode()), fields=sorted(document))
+        _emit_json({**value, "document": document if args.full else _compact({key: item for key, item in document.items() if not fields or key in fields})})
+    elif args.command == "abandon":  # the workflow tool asks the user and abandons in its own process; a shell call is refused
+        ws.abandon(identity, None)
     elif args.command == "record":
-        return _record(args, identity)
+        result = ws.record_verdict(identity, args.verdict, wd.findings_document(args.input))
+        _emit_json(ws.reply(identity, result.pop("state"), **result))
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, evidence_file: bool = False) -> int:
+    """Run one workflow command. With no word, or `next`, the active pass's next step; a consult it reaches runs
+    after this process has let go of the pass's trees, as its own process. A final consult, a dispute to it too, is
+    followed by the next step: the call ends where a decision is the lead's or the pass is complete."""
     values = list(sys.argv[1:] if argv is None else argv)
     try:
-        # The TDD verb's parsing travels with its implementation.
-        if values and values[0] == "tdd":
-            from .tdd_workflow import _run_tdd
-            return _run_tdd(values[1:])
-        return _dispatch(parser().parse_args(values))
+        first = values[0] if values else "next"
+        if first in ENTRY:
+            return subprocess.run([*ENTRY[first], *values[1:]], check=False).returncode
+        dispute = " ".join(values[1:]) if first == "dispute" else None
+        chained = False
+        while True:
+            with interruptible(), comparison_scope():
+                identity = resolve_repo_identity(".") if dispute is not None or first == "next" or first.startswith("-") else None
+                if dispute is not None:
+                    state = bound_state(identity)
+                    if not state.get("approval"):
+                        raise WorkflowError(f"nothing is approved yet to dispute: {ws._sentence(identity, state)}")
+                    restore_floor(identity, state.get("floorFolder"))  # the author is asked about its own floor, never the lead's edit of it
+                    if (prior := ws.standing_dispute(identity, state, final=bool(state.get("final")))) is not None:
+                        sys.stdout.write(prior.strip() + "\n" + json.dumps(ws.reply(identity, state), sort_keys=True) + "\n")
+                        return 0
+                elif identity is not None:
+                    state = _next(identity, values[first == "next":], chained=chained)
+                else:
+                    commands = parser()
+                    if first not in next(action.choices for action in commands._actions if isinstance(action, argparse._SubParsersAction)):
+                        raise WorkflowError(f"no workflow command {first!r}: args [] run the pass's next step")
+                    return _dispatch(commands.parse_args(values), evidence_file=evidence_file)
+            if isinstance(state, int):
+                return state
+            final = bool(state.get("final")) or dispute is None and state.get("nextAction") == "final-review"
+            if (code := _consult(identity, state, final, dispute)) or not final:
+                return code
+            first, values, dispute, chained = "next", [], None, True
     except (RepoIdentityError, LedgerError, WorkflowError, ValueError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

@@ -1,6 +1,6 @@
 ---
 name: repo-large-implementation
-description: Govern large planned repo work — anything spanning multiple PRs, needing a durable governing design, or exceeding the review budget. Begins repo-production-workflow and Repo Context Forge before delivery-governance and execution-planning, continues that pass for first implementation, and uses new passes for later slices. Use before broad plans, PR restructuring, or stacked-branch recovery.
+description: Govern large planned repo work — anything spanning multiple PRs or needing a durable governing design. Begins repo-production-workflow and Repo Context Forge before delivery-governance and execution-planning, continues that pass for first implementation, and uses new passes for later slices. Use before broad plans, PR restructuring, or stacked-branch recovery.
 ---
 
 # Repo Large Implementation
@@ -15,7 +15,7 @@ It enforces the workflow order that large work must follow in this repo.
 For qualifying work, use the following order:
 
 1. [repo-production-workflow](../repo-production-workflow/SKILL.md) to begin the workflow state
-2. [repo-context-forge](../repo-context-forge/SKILL.md) to establish repository context
+2. the context bootstrap that `begin` runs, to establish repository context
 3. delivery-governance skill, when planning needs delivery-shape decisions
 4. [execution-planning](../execution-planning/SKILL.md) to create the durable governing design under the selected workflow state root when the work is new and non-trivial
 5. continue the same repo-production-workflow pass for the first implementation
@@ -39,7 +39,7 @@ Use this skill when any of the following are true:
 
 ## Affected Surface Rule
 
-Apply [Production Code’s Minimum Implementation Decision](../production-code/SKILL.md#minimum-implementation-decision) to each slice before edits and completion. Keep the governing design and preflight map aligned with the affected guarantees; use the transaction doctrine below for stateful work.
+Apply [Production Code’s Lowest-Cost Implementation Decision](../production-code/SKILL.md#lowest-cost-implementation-decision) to each slice before edits and completion. Keep the governing design and preflight map aligned with the affected guarantees; use the transaction doctrine below for stateful work.
 
 ## Transaction-Sensitive Work
 
@@ -63,8 +63,8 @@ owns, and no review-local plan may narrow that surrounding surface.
 - For existing-PR remediation, use one explicit implementation checkout and realign that exact checkout to the live PR head before editing.
 - Detached review worktrees are for inspection only unless they are deliberately realigned and used as the implementation checkout.
 - Keep active dependent stack depth as low as possible. If the plan would create more than `3` active dependent PRs, stop and regroup.
-- Keep each PR near the review budget (target ~500 net lines; measurement and split threshold in the delivery-governance skill).
-- If a planned or active PR is likely to exceed the split threshold, stop adding scope and either split by integration boundary, remove nonessential changes, or ask the user for explicit approval to exceed it for a concrete reason.
+- Keep each PR near delivery-governance's review budget.
+- If a planned or active PR is likely to exceed the split threshold, stop adding scope and apply delivery-governance's split threshold rule.
 - When drift appears, preserve behavior, not branch archaeology.
 
 ## Required Planning Output
@@ -76,7 +76,7 @@ Before implementation edits begin, the governing design must define:
 - target branch
 - commit structure
 - PR structure and ownership map
-- estimated net-line budget per PR, including a split plan for any slice likely to exceed the split threshold
+- estimated size per PR, with a split plan for any slice likely to exceed delivery-governance's split threshold
 - verification gates per PR
 - active branch order
 - stack depth limit
@@ -101,6 +101,6 @@ A large implementation is not complete until:
 
 - the governing design exists and was followed
 - the owning PR is green under the repo quality gate
-- the owning PR is within the review budget, or the user explicitly approved a justified exception before the oversize work continued
+- the owning PR is within the review budget, or below the split threshold with its overage justified in the governing artifact
 - coupled tests/docs/contracts moved with the code
 - drift or supersession status is recorded honestly

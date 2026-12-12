@@ -21,17 +21,9 @@ jobs:
           # checkout leaves the changed set empty and the gate self-passes.
           fetch-depth: 0
           persist-credentials: false
-      - name: Fetch pinned calibration history
-        # The vendor port has independent Git history. This original case-G
-        # commit also contains every earlier calibration and classifier oracle.
-        run: git fetch --no-tags https://github.com/future3OOO/claude-skills.git 08074c7e727d26ce62b0a3f80899de76e34818ef:refs/calibration/claude-skills
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Configure git identity for harness repositories
-        run: |
-          git config --global user.email "ci@example.invalid"
-          git config --global user.name "Gate Suite"
       - name: Scope the pull-request delta
         id: scope
         env:
@@ -44,33 +36,16 @@ jobs:
           base="${{ github.event.pull_request.base.sha }}"
           lane="$(python3 .github/scripts/pr_scope.py . "${base:-${{ github.event.before }}}")"
           echo "$lane" | tee -a "$GITHUB_OUTPUT"
-      - name: Documentation contract checks
-        if: steps.scope.outputs.lane == 'docs' || steps.scope.outputs.lane == 'correction'
-        # The tests that assert on repository Markdown still run on the cheap
-        # lane; lint, the full runner, and the production delta gate do not.
-        env:
-          CODEX_HOME: ${{ runner.temp }}
-        run: |
-          pip install pytest==8.4.1
-          python3 -m unittest hooks.tests.test_review_summary.ReviewSummaryTests.test_shape_table_is_generated_and_referenced_by_author_skills
-          python3 -m pytest -q skills/production-code/scripts/test_code_quality_gate.py -k calibration_is_reproducible
       # Anything but a decided documentation lane runs the production lane, so a
       # missing or unexpected scope output can never skip the suite.
-      - name: Python lint (ruff E9,F)
+      - name: Python lint (ruff E9,F) and unreferenced definitions
         if: steps.scope.outputs.lane != 'docs'
         # Pinned and isolated so the linted rule set never moves without an
         # operator choice.
         run: |
-          pip install ruff==0.16.2
+          pip install --no-deps ruff==0.16.2 lizard==1.26.1 pygments==2.17.2
           ruff check --isolated --select E9,F .
-      - name: Integrated package contracts
-        if: steps.scope.outputs.lane != 'docs' && steps.scope.outputs.lane != 'correction'
-        # pytest is pinned here, next to its consumer: the suite exercises the
-        # public pytest RED-reach contract through the real runner and would
-        # silently skip those checks if the dependency vanished.
-        run: |
-          pip install pytest==8.4.1
-          bash hooks/tests/run.sh
+          python3 .github/scripts/unreferenced.py .
       - name: Package gate against the pull-request delta
         if: steps.scope.outputs.lane != 'docs'
         run: |

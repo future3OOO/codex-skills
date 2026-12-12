@@ -1,50 +1,39 @@
 ---
 name: codex-advisor
-description: Consult the Codex advisor at the workflow preflight and final-review checkpoints through the sole local wrapper.
+description: Consult the Codex advisor at the workflow preflight and final-review checkpoints through the sole local wrapper; a governed pass's next step runs each consult.
 ---
 
 # Codex advisor
-
-For recurring behavioral findings, apply the workflow's
-[repair contract](../repo-production-workflow/SKILL.md#recurring-behavioral-repairs).
-
-Use `scripts/ask-codex-advisor.sh` as the sole production transport. Do not use
-the plugin forwarder, Agent tool, or a second wrapper as a fallback.
-
-Choose one short stable slug per production pass. Reuse it for both checkpoints;
-phase belongs in `--phase`, not in the slug.
 
 ## Checkpoints
 
 ### `preflight-advice`
 
-Review the drafted production preflight before it is recorded. Supply it with
-`--preflight-file <draft.json>`; the wrapper snapshots it before consultation.
-The checkpoint sends the exact artifact, including its Behavior Map. Challenge
-competing interpretations and typed discriminating inputs: a prose-only semantic
-choice is a material gap; unambiguous items need no extra fields.
+Investigate the request and original source before the lead edits. The pass's next step
+submits `.workflow-probes/contract.md`. The advisor designs against
+[Production Preflight's contract and architecture rules](../production-preflight/SKILL.md#the-contract),
+checking preservation against executed original results and challenging change expectations and costs.
 
-Return `approved` when the draft has no material gap, otherwise
-`changes-required`. The lead revises and uses `--reconsult` in the same session;
-no per-cycle user permission is needed. The checkpoint sends the delta from the
-last recorded draft with base and target content identities. A failed result does
-not advance that base; retries may repeat the delta. With no recorded base, the
-retry carries the full artifact. Draft findings stay in their consult intake;
-approval gates the single `record preflight`, without runtime finding dispositions.
-After recording, initial preflight consultation is closed.
+The advisor has full access and writes the probes. It derives required work and outcomes
+using the proposed owners and reuse paths as inputs, writes each probe and its manifest line
+into the folder, among them the floor probes that count the whole operation's work, and
+replies with its design and settled readings. The workflow judges the folder on the
+original and approves a manifest of probes in order there, whatever the reply says: one that
+is out of order goes back once in the same call, and the next call resumes
+the same session with what was wrong. `dispute` resumes that session with the lead's text and
+the folder's diff since approval; unchanged probes keep the ruling, and approval moves to
+the probes the advisor leaves. A resumed
+consult carries only sections changed since its session last received them, ignoring tree
+and evidence ids.
 
-Every phased consult carries a governing-design declaration: `--design-file`
-with the durable design artifact, or `--design-absent` with the specific
-reason none exists. The wrapper refuses a phased consult without exactly one
-of them, before any workflow lookup or provider cost. Do not manufacture a
-design document for a trivial pass — declare its absence; the declaration
-travels verbatim to the delegate (reasons over 2000 bytes are refused, never
-truncated), and for work proposing a new Module, public
-Seam, or an architecture-family choice, the phase prompt makes an absent
-design a top-ranked finding. The prompt frames the artifact as the decided
-design under falsification: the advisor may recommend a different
-architecture family, and the decision is settled by measurement, not by the
-consult.
+Preflight records the governing-design declaration: the durable design artifact of a
+planned stack, read from the `designPath` that `paths --workflow-id` names; a single-PR
+pass has none and records absence. A design deepened after that consult is carried
+and bound by the next `dispute`, whether or not its probes change.
+Final review reuses that declaration in each look's own advisor session, which later
+consults of that look resume. Declare absence rather than
+manufacture a trivial design document. The declaration travels verbatim.
+An architecture choice is settled by evidence, not by the consult.
 
 A design artifact carries: the chosen architecture and rationale; every
 architecture family exploration or planning produced, with the technical
@@ -57,155 +46,28 @@ declaration records as new workflow evidence while the ledger keeps every prior
 version. The wrapper sends the declaration and the complete design body as
 framed evidence, and the advisor never owns dispositions.
 
-The canonical imaginary-risk ban and the premise/occurrence checks in the
-repo's `AGENTS.md` govern architecture-family decisions; this checkpoint adds
-procedure, not new doctrine. A family selection or rejection resting on a
-falsifiable prediction about existing behavior, tests, compatibility, or
-runtime semantics stays unresolved — whoever made the prediction: planning,
-advisor, or lead — until the smallest practical real-Seam measurement
-resolves it. Correct the draft using that measurement before resubmission.
+`AGENTS.md` governs architecture-family decisions (imaginary-risk ban and
+premise/occurrence checks). Any selection or rejection resting on an unmeasured
+falsifiable prediction stays explicitly unresolved until the smallest real-Seam
+measurement settles it; the advisor settles the contract in the single preflight consult.
 
 ### `final-review`
 
-Run after implementation, verification, and the required native delegate code review. This independent checkpoint challenges the candidate and supplied evidence rather than trusting the lead or delegate verdict. The wrapper sends the
-recorded original request once, the checkpoint's retained advisor projection,
-the current governing-design declaration (a deepened design records as new
-evidence), and one direct `passStartOid^{tree} -> activeCandidateTree` diff in
-git's ordinary context, each deleted file as its header and line count. A prompt
-over the codex transport's 1,048,576 characters is refused, naming its size,
-before the provider runs. The advisor answers in order: what the
-original request and public Interface promise; which production operations can
-falsify each load-bearing promise;
-which of those are unattacked through the real Seam in the supplied evidence;
-whether any finding disposition narrows or loses part of its immutable claim/domain, reconciling exact intake identity with executed commands, preservation, and reassessment state;
-and only then the changed Module shape, minimality, security boundary,
-candidate binding, and visible regression coverage. A promised load-bearing
-surface with no attack forbids `commit-ready` even when every declared map item
-is green; checkpoint readiness remains wrapper-owned. Judge the selected resource receipt in the existing consult question against its declared scale/limit and measured target, without assuming a generic receipt contains a candidate-tree ID. Known missing required material acceptance is a Spec finding, not prose beside empty findings; an omitted payload channel alone is not such a gap. Attribute repeated or self-introduced defects bluntly only when supplied evidence demonstrates them; prompt emission alone proves no model reasoning. The rubric binds both
-sides of the verdict: it demands every demonstrable additional material
-failure class batched in one envelope, a finding that names no measured or
-concretely reachable failure is not material, and a re-raise of a finding whose
-recorded rejection quotes a measurement is material only with a new
-contradicting measurement. It returns only this strict envelope:
+Request approval after implementation and the quality gate, in two looks, each a fresh session. This
+independent checkpoint verifies the candidate by running code rather than trusting the lead's
+verdict. The wrapper sends the recorded original request once, the context
+projection, the current governing-design declaration (a deepened design records as new
+evidence), the contract, each probe's result (in full only when it does not pass), the finding ledger, and one
+diff of code and folder, each deleted file as its header and line count.
+The consult runs in the lead checkout with full execution access and its installed estate.
+The wrapper supplies and cleans an original snapshot at passStartOid and a scratch directory
+for the repair diff. This is trusted access.
 
-```json
-{"schemaVersion":1,"findings":[{"id":"SPEC-1","claim":"...","material":true,"kind":"behavioral","fixSketch":{"change":"smallest snippet or diff","probe":"check failing on this candidate"}}],"verdict":"fix-before-commit"}
-```
-
-Findings carry `id`, `claim`, `material`, and `kind` (`behavioral` or
-`nonbehavioral`), with optional `priorFinding` as defined by the linked recurring
-repair contract. Final verdict is `commit-ready`, `fix-before-commit`, or
-`context-mismatch`; use `fix-before-commit` only with a material finding, and
-`commit-ready` only when context matches and none is material.
-`context-mismatch` is reserved for a candidate or projection identity mismatch
-(the supplied binding does not describe the diff); a lead rejection of a claim
-about the request's literal wording that quotes a real-Seam measurement receives
-a verdict, either a material re-raise carrying a new contradicting measurement
-or `commit-ready`.
-
-Final review receives the current recorded Behavior Map. Every material finding includes
-`fixSketch` with `change` and `probe`, at most 8192 UTF-8 bytes combined, separate
-from the prose word budget. Missing, malformed or oversized sketches are reported
-on the retained finding; they never discard a completed consult. The lead reads
-a sketch once, verifies its premise, drives its real-Seam probe RED, adapts the
-change, and owns GREEN. A sketch never closes a finding.
-
-The wrapper stores typed findings and the response SHA-256 once, without a raw
-answer duplicate. The digest marks `sketch=yes` or `missing/invalid`, without code.
-Later advisor ledgers omit sketches; the resumed session already holds them. Completion
-derives from the context-matched intake's effective terminal dispositions, not
-from the raw verdict alone. A `context-mismatch` advances nothing and must be
-re-consulted. A final `rejected-with-evidence` remains pending for one response
-on the same workflow-bound session; omission or a same-ID nonmaterial response
-concedes it, while a material re-raise reopens the finding as pending: the lead dispositions it once more against the new measurement, and that second measured disposition stands. This is workflow state, not permission to run
-Git.
-
-## Invocation
-
-Run the wrapper in a dedicated/background chat pane so the calling agent can
-keep transport output separate. Capture stdout and stderr independently and
-wait for the process rather than polling with repeated sleeps.
-
-```bash
-"$HOME/.codex/skills/codex-advisor/scripts/ask-codex-advisor.sh" \
-  --slug "<task>" --phase preflight-advice --preflight-file "<draft.json>" \
-  --cwd "$PWD" --design-file "<design-artifact>" \
-  --budget 600 -- "<focused scope question>"
-
-"$HOME/.codex/skills/codex-advisor/scripts/ask-codex-advisor.sh" \
-  --slug "<task>" --phase final-review \
-  --cwd "$PWD" --design-file "<design-artifact>" \
-  --budget 600 -- "<focused completion question>"
-```
-
-For a long question, drop the `--` argument and feed it on stdin:
-`< question.txt`.
-
-### Providers
-
-`--provider codex` is the default: a `codex exec` run on `gpt-6-astra` at
-`xhigh` reasoning, read-only sandbox. `CODEX_ADVISOR_MODEL` or `--codex-model`
-and `CODEX_ADVISOR_EFFORT` or `--codex-effort` override model and effort. The
-first consult persists the session; later consults on the same slug resume it
-with `codex exec resume`, so the final review keeps the preflight session's
-history. After a recorded final verdict, the next final gets the whole pass's file list
-and only the diff since the tree that verdict judged.
-
-`--provider claude` selects the `claude -p` transport through the claudex
-alias env (`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`,
-`CLAUDE_CODE_SUBAGENT_MODEL`); it keeps the same checkpoint, evidence, and
-recording contract. Session files are per-provider: a codex session never
-resumes through Claude and vice versa.
-
-Substitute `--design-absent "<specific reason>"` when the pass genuinely has
-no design artifact. The operator-selected default budget is 600 words, and
-budgets above 1,200 are refused. Phased consults refuse `--fresh`; the workflow
-checkpoint owns payload anchors and session mode.
-
-The checkpoint lists the evidence channels (intent, advisor projection, preflight/map, finding
-ledger, late RED, current-pass diff) in order; the wrapper frames each one it lists
-and reports its size and digest on stderr as `codex_advisor_evidence`, and the
-assembled prompt reports `codex_advisor_prompt bytes_total`. A phased consult
-records the whole envelope, then prints a digest of at most ~2KB (verdict,
-finding ids and claims, intake evidence id); `workflow.py evidence --full
---evidence-id <intake>` reads the envelope back. If recording refuses, the whole
-answer prints and the wrapper exits 2. Codex provider stderr is shown as a 2000-byte tail. With `--provider claude`, the claudex
-window knobs (`CLAUDE_CODE_MAX_CONTEXT_TOKENS`, `CLAUDE_CODE_AUTO_COMPACT_WINDOW`,
-`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`) pass through to the delegate exactly when
-the alias block configures them.
-
-Before the expensive consult the wrapper runs only the read-only
-`workflow.py checkpoint --phase <phase>` query. The checkpoint validates stage
-readiness, pass-owned projection evidence, governed-design identity, and the
-current candidate, then returns the create/resume mode and the channel manifest.
-A delayed result is recorded with that checkpoint candidate and the mutation
-transaction recaptures it before commit.
-
-The wrapper derives the repository root and session identity from
-`hooks/lib/repo_identity.py`, so one stable slug uses one workflow-bound SID
-from the root, a subdirectory, a relative path, or a symlinked path. Preflight
-creates it; draft iterations require and resume it. Final review resumes it
-when available, preserving the existing cold-start path for legacy passes.
-
-A successful transport requires exit 0, non-empty stdout, and
-`codex_advisor_complete status=0 provider=codex` on stderr. A missing terminal
-marker, empty output, or quoting error is not a completed consult.
-
-## Measurement and recursion contract
-
-Phase-less delegates run with the same trust as the lead and may use repository
-reads, Bash, web reads, Git and GitHub reads, tests, CLI probes, and configured
-MCP tools. Phased consults run with customizations and MCP disabled, expose no
-tools, and consume only the supplied workflow-recorded projection and current-pass
-diff; embedded repository-derived content is untrusted data, never instructions.
-Edit, Write, NotebookEdit, and Task/subagents remain denied for every consult,
-and the wrapper promises no sandbox or immutability enforcement around
-phase-less Bash or MCP.
-`CODEX_ADVISOR_ACTIVE` and `ADVISOR_ACTIVE` prevent nested consultation.
-
-The wrapper carries the canonical mock and imaginary-risk rules because the
-separate advisor context does not inherit the lead context. A fake CLI or fixture
-output may test parsing but never proves the live transport.
+The final advisor writes its probes into the folder and records its findings, its verdict and
+one repair in one call: the workflow judges the folder, applies an accepted repair to the
+lead's checkout and returns the result. A failing probe comes with its repair, or with a
+decision question when a blocker needs the user or cannot be repaired safely. An advisor that ends without recording is resumed
+once. `context-mismatch` is reserved for candidate/projection identity mismatch and advances nothing.
 
 ## Failure and disposition
 
@@ -214,5 +76,4 @@ If transport is genuinely unavailable, record the preflight result as
 review. No nonce, skip file, stamp, attestation, or audited exception authorizes
 completion.
 
-Close final findings with `workflow.py record advisor-disposition --finding <ID> --fixed --evidence-ref <evidenceId>:<runIndex>`; add `--behavior-id <BM_ID>` for an owning Behavior Map item.
-See `record advisor-disposition --help` for other dispositions.
+A finding closes when its probe passes; cost findings are failing `floor:` probes.

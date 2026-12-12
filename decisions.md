@@ -1982,3 +1982,216 @@ Decisions:
   commands; such a command still runs, without a receipt).
 
 Delivery status: in progress on `fix/pr102-review-followup`; merge awaits explicit authorization.
+
+## 2026-11-26 — PR #180 restore: legacy readers retired
+
+User decision: keep no legacy or compatibility path. Every lead and benchmark run has its own fresh estate,
+so no pass crosses an install; a recorded run that needs old behaviour replays on the workflow tree it was
+recorded with. This retires the in-place ledger migration and the older-writer refusal (`format_guard` and
+the refusing views) from the 2026-09-23 entry; a ledger of another format is refused. It also retires the
+untyped-draft reader: an approved item without `measured: true` is unmeasured. A case that relied on a
+retired reader is rebuilt in the current format. Step-2 screening: the two 72fe5a9e benchmark runs hold
+0 failed workflow calls. Both recording roots' PR #180 arms hold 17 failed and 22 same-verb passing calls.
+Each was replayed with `run_at.py` on 72fe5a9e and on the candidate from the state it met, typed in the
+current format (`measuredItems` from the intake's additions), as the workflow tool runs it (`next` before
+step arguments). At the model boundary a `codex` first on `PATH` records the prompt and returns the
+advisor's recorded answer for each of the six passing consults (exit 7 elsewhere). After ids, paths and
+timings are normalised, all 39 replies end in the same outcome (`screen3-summary.txt`,
+`screen4-summary.txt` and `screen.py` beside the PR #180 restore cases). Consult prompts differ only by
+this change's instruction text; each recorded answer records the same verdict on both trees, and the
+approval at `93abd48` line 140 also runs the written baseline on the candidate, where 72fe5a9e hands the
+lead that `tdd` call. One passing `tdd --correct` differs only in 72fe5a9e asking for an immediate rerun;
+the next `tdd` reaches code-review on both. The passing `verify` at `2a0023d` line 488 holds TDD on both
+trees with the same measured-cost lines: it reached the quality gate only on the tree that recorded it.
+The same decision named the quality gate's `gitnexusQueries` projection (`runner.py:172-173` at 72fe5a9e) for removal:
+no reader of the gate report in this repository, Repo Context Forge, the resume kit or the benchmark project uses
+it, and none checks the report's `schemaVersion`, so it is removed within schema v2.
+
+## 2026-12-08 — Root seams pass 1: the engine keeps no memory of a probe
+
+Each run judges the current probes against the current code. Nothing is frozen, retained, archived, traced or
+asserted, and a finished pass is a state rather than a call.
+
+- **Replacing a probe never refuses.** `--retire` and `--case ITEM OLD NEW` remove the named bindings; the
+  `protected` reply, the retained `ITEM:<key>` copies and the archive of the files a measured probe read are
+  gone. An OLD key that names no current case is listed `unmatched` and NEW is bound as an addition.
+- **No system-call tracing.** A run's identity is the environment, the programs it names, the sha256 of the
+  probe's own files outside the checkout and the Python and node package folders. Its own files are each file the
+  command names and the rest of that file's folder, read whole. A tool's folder (on the search path, or a Python
+  environment's) brings nothing more, and in a folder other programs share (`/tmp`, `/var/tmp`, the home folder,
+  any folder holding the checkout or the pass's state) a file brings only the entries its text names. A file the
+  call itself changed leaves the identity. The 300-second allowance comes from the CPU supervisor, which sees a
+  descendant holding a session log open for writing. Gone with the trace: `work.processes`, the stand-in-program
+  refusal, and tool and `PATH`-lookup identities.
+- **Completion is `nextAction` `complete`**, reached by the reply to a clean final review once each retained
+  finding has a result on that tree, which that reply checks; the `complete` subcommand is removed. An edit
+  afterwards continues the same pass with its run folder and final advisor session.
+- **A verdict is the first JSON value of the answer**; text after it is accepted.
+- **`assert` is removed.** An advisor draft that still names it is refused like any unknown field (2026-11-26: no
+  compatibility path); a null `assert` and stored items that carry one load.
+- `LEDGER_FORMAT` stays `3`. An open pass recorded by `3eb3a40d` reruns its probes once, since its stored
+  identities were traced; a pass it stored as complete stays ended.
+
+Measured against `3eb3a40d`: `hooks/lib` 8,404 to 7,325 lines, the tdd entry 496 to 436 with its 16 options kept
+(each remaining one is a tie the next slice removes and recorded calls still use). On the Issue 34 standard run a
+clean `tdd` reply falls from 5.5–5.7 KB to 1.7–2.2 KB (13 rows to 3) and one carrying open work from 5.8–7.2 KB
+to 2.8–3.8 KB; the 2,000 B bar holds only for a clean reply, because open lines and `proxyDivergence` are kept
+whole. One whole call that reruns the pass's probes takes 8–11 s before and 4–7 s after on Issue 34, 10.8 s and
+5.2 s on fmt (C++), 0.94 s and 0.80 s on a gin (Go) coverage build; 20 traced and 20 untraced Go runs crashed
+0 times.
+
+Step 2 replayed every model-free lead call of the two `3eb3a40` Issue 34 runs and of the gin, fmt, msw and
+docusaurus runs on both trees with `run_at.py`, the five final-advisor cause calls, the `58bc425` reviewer
+repair, and seven appeals with the advisor's recorded answer returned by a `codex` first on `PATH`. Failing calls
+of the removed kinds pass (the `protected` refusals at performance lines 263 to 298, the bounced verdict, the
+stop at `complete-workflow`, the archive error "meter inputs changed before they could be archived"); passing
+calls keep their outcome apart from merged rows, the absent retained lines and the `assert` no longer judged. The
+one appeal whose recorded answer sets `assert` is refused and is decided once the field is left out. Step 3
+resumed the standard lead at three cuts with the successor's text: after the clean final review 5 of 5 write the
+final report with no call (3 of 3 call `run([])` on the baseline text); after the first merged-rows reply the
+next calls are of the same kinds; where the baseline's only open line is the advisor's failing assertion 3 of 3
+delegate the reviewer (3 of 3 appeal on the baseline). With the tree installed into restored copies, 3 of 3
+retirements at performance line 263 succeed (3 of 3 `protected` before).
+
+## 2026-12-08 — Root seams pass 2: the probe is the unit
+
+Proof is one folder, `.workflow-probes/`, that every role writes to: `contract.md`, each probe as a file at its
+repo-relative path, and a `manifest` with one `change: COMMAND` or `kept: COMMAND` line per probe. The engine no
+longer holds requirement records, so nothing ties a probe to an id, key, kind, count or option.
+
+- **One judge**, `hooks/lib/case_runner.py:judge`, with one rule, `verdict`: a `change` probe fails on the original
+  and passes on the tree, a `kept` probe passes on both, a printed `WORKFLOW_RESULT` is equal on both (on one
+  version only is a difference), and a timed-out or memory-killed run decides nothing. Approval (the tree is the
+  original), the lead's run, a finding and a repair all read it. `behavior_map.py`, `tdd_workflow.py`, `_own_files`,
+  the filename test overlay, growth, metrics, `measured`/`remaining`/`dependsOn`/readings and the execution cache
+  are deleted.
+- **A probe runs as its author ran it.** Each version's checkout holds the version alone as Git sees it, with every
+  probe file beside it as an untracked, excluded file at its repo-relative path and in `.workflow-probes/`. Commands
+  run as written from the checkout root. Two real advisor consults decided this: one located its data from the
+  probe's own place in the folder, one walked the project's files through Git and met the probes.
+- **The cost is one checked number.** One probe prints `WORKFLOW_COST=<seconds>` for the whole operation on its
+  callers' workload; approval and every later judgment need it at 0.05 s or more on the original, and the pass is
+  not green until the tree's is one tenth (`cost target: Nx` in `contract.md` sets N; an N under ten, or under a
+  higher approved one, counts only while its line stands and states two counts). Every judged reply carries the
+  line: original, now, target.
+  A reviewer's record is held to it too: a folder approval would return (no single cost probe in order) is
+  rejected, and a cost not met is open like a failing probe, so no clean verdict stands on it and a repair may
+  answer it.
+- **The lead has four calls**: `begin`, `[]`, `dispute TEXT`, `abandon`. `[]` judges every probe, runs the gate once
+  that is green, and starts the final review; a step's name and every removed verb is an error that runs nothing.
+  A dispute goes to the preflight advisor until the final review has started, then to the final advisor.
+  Reviewers have `review` (the package) and `record --verdict V --input FINDINGS.json` (claims with a probe or a
+  decision question, a withdrawal, one repair). A finding is open while its probe fails; a question, until its
+  author's next record, so a pass with one open is never complete, whatever repair was applied.
+- **Completion is the state** of exactly the code and folder the final advisor judged clean, its applied repair
+  left, or the lead's fix closed its last finding on. A folder edit counts like a code edit; the code reviewer is
+  consulted once; a documentation-only edit reruns the probes and no review.
+- A preflight answer is prose that begins `approved`: the contract and probes are files, so no answer carries them
+  as JSON (a consult of this pass was lost to one unescaped quote in a draft). A folder out of order goes back once
+  in the call, and the next call resumes the same session with what was wrong.
+- `LEDGER_FORMAT` is `4`; a ledger of the earlier engine is refused by `_ensure_authority`.
+
+Measured against `f0a3142c`: `hooks/lib` 7,325 to 3,446 lines (the wrapper scripts 887 to 820); the four skill
+files a pass loads 1,492/422/552/808 to 1,229/407/551/796 words. A clean reply is 255 to 258 bytes on the carried
+recorded states (614 to 1,905 from the engines that recorded them), 403 to 432 when it reads complete with its
+report opening, 1,226 and 1,953 with two and three failing probes. The bar of 1,000 bytes clean holds; the bar of
+5,500 lines is replaced by the measured 3,446. The advisors' prompts grow: `_PREFLIGHT` 191 to 378 words and
+`_FINAL_BASE` 225 to 395, with `tests.md` 1,307 to 1,334 and `advisor-role.md` 171 to 177; each added sentence
+answers a failure a screen below showed.
+
+Step 2 ran on recorded passes carried into the new form inside each arm's own namespace (`run_at.py`): the
+recorded ledger is read by the engine that wrote it; a new pass begins on the arm's checkout with the recorded
+request and context evidence; the recorded scratch and `/tmp` probe files are copied unchanged under
+`.workflow-probes/wfprobes/`; each recorded command becomes a manifest line through a wrapper that makes its
+approved count ceilings its exit status (`change` where the recorded original was over a ceiling, else `kept`);
+a count that was seconds over a budget is dropped for the cost probe; approval is given by a `codex` first on
+`PATH`. Results:
+
+- **Cost (15).** With a probe timing the benchmark's five lookups, the `f0a3142c` standard final state reads
+  `original 0.1151 s, now 0.1209 s, target 0.01151 s (10x): not met` and the performance one
+  `original 0.113 s, now 0.009341 s, target 0.00113 s (100x): not met`; both were recorded complete.
+- **Dead end (16) and one recording call (8).** From the standard run's state before its final review, the recorded
+  cause and repair go in by one call (the tree it leaves is the recorded `repairTree`), and the next `[]`, which
+  got the same reply four times, reads complete. The `58bc425` reviewer repair is rejected as first recorded
+  (its test fails with the repair), recording nothing, then accepted and applied; the `3eb3a40` performance final
+  advisor's two causes and cumulative diff are accepted in one call where three of five recorded calls failed.
+- **Appeals (9).** Of the six `3eb3a40` appeals, the four about the advisor's own probe need no call (the lead puts
+  the corrected probe in the folder; the assertion mechanism of the fourth no longer exists), and the two about the
+  contract take one `dispute` each, one changing it and one keeping it; an answer that also corrects two unnamed
+  requirements is accepted where the recorded one was refused.
+- **One judge (2).** `verdict` on the 3,556 distinct recorded probe runs agrees with the `f0a3142c` engine on
+  3,011. Of the 545 others, 405 are change probes that print a differing (306) or one-sided (99) result and one is
+  a kept probe that does, 118 fail a ceiling of a requirement the run did not serve, and 21 are runs the engine
+  held open for bookkeeping.
+- **Result line (3).** A recorded change probe rewritten to print what both versions keep passes on the recorded
+  change and catches a planted kept regression by its result line, on Issue 34 and on gin (Go).
+- **Runners (4).** The folder works under pytest, `go test`, `node --test` on TypeScript and `make` with `g++`, in a
+  linked worktree with `git status` and the `git add -A` tree unchanged.
+- **No test selected (5).** 5 of 2,822 distinct recorded runs selected no test; one read green (`go test -run`,
+  exit 0 on both versions). No rule is added: a review package shows each passing run's last output line.
+- **Loop (13).** One call that reruns the probes after a code edit, gate and cost probe included, against the
+  recording engine's own call in the same namespace, two rounds of two calls: Issue 34 3.7 to 4.2 s (7.5 to 8.7),
+  fmt 5.14 to 5.15 s (4.95 to 4.97), gin 0.58 to 0.59 s (1.0 to 1.1), msw 0.61 to 0.66 s (0.65 to 0.79); an
+  unchanged call takes 0.06 to 0.08 s. fmt is 0.2 s slower than the engine that recorded it and level with the
+  5.2 s of `f0a3142c`: profiled, the call is the probe's own compile (4.91 s), the gate (0.13 s), which the
+  recording engine's call skips once its final review has started, and 0.17 s of engine. A word of a command is
+  looked up as a program only until the first that is none: one miss costs 40 ms on a search path of 80 folders.
+- **Locks (6).** The weakening replay reruns as before: a lock on the original's value would trip on 154 of 544
+  multi-run items on Issue 34 and 18 of 150 on the other tasks.
+- **Forms (1).** All 316 recorded failed lead calls (150 sessions) sent with their recorded arguments to a judged
+  pass: 263 are removed forms and answer with an error naming `args []`, no event and no advisor turn (129 `tdd`
+  forms, 37 options on the next step, 28 `record` kinds, 26 `verify`, 23 `final-review`, 13 `complete`, 7 others);
+  33 are the advisor wrapper's own `consult` (27 errors, 5 `--help`, one unphased consult, kept); 20 are `[]` and
+  `begin`, which failed on the pass's state.
+- **Ten times (15).** The five-lookups probe on the final tree of each of the 97 recorded Issue 34 arms, against
+  0.1106 s on their common base: 36 reach ten times (28 of 54 performance, 8 of 41 standard, 0 of 2 with no
+  workflow), none a hundred (best 98 times, 1.1 ms), 34 stay under 1.5 times. Held to its own bar, ten times or a
+  hundred, 8 of the 95 governed arms would read complete. The other-language tasks share no operation to time.
+
+Step 3 asked recorded turns again of the model that took them, five times a text. What it showed changed both
+advisor prompts and the engine.
+
+- **Preflight (15).** The recorded standard preflight turn. With the `f0a3142c` prompt, four approve binding counts
+  of work classes ("not 10x total latency", "speedup unmeasured") and one answer is refused for its form; none
+  holds the operation's time. With the successor's, every consult writes a probe that times the whole operation,
+  which the engine then holds the pass to: 4 of 5 keep the tenth and one argues it to 3x on a contract line with
+  counts, but all five time an input built around the changed branch. After the prompt names the callers'
+  workload, 5 of 5 keep the tenth and time the project's own files; one of those five walked Git, met the probes
+  and was returned twice, which the excluded files now prevent: a last five all approve in one call and keep the
+  tenth.
+- **The bar under dispute.** Five times that turn was approved by the real advisor, the recorded lead's final code
+  put in (as slow as the original) and the `3eb3a40` lead's recorded dispute of a ten-times requirement sent: 5 of
+  5 keep ten times, answer that function shares are no counted floor, and write into the contract that no
+  particular redesign is required.
+- **Lead replies (1).** 21 cuts in eight recorded lead sessions (Issue 34 on three engines, gin, fmt, msw), each
+  resumed five times with the successor installed, the skill message replaced by the successor's `SKILL.md` and
+  the reply before the cut by what the successor's tool prints on that carried state, against five each on the
+  recording unchanged at 16 of them. The first call is `begin --slug NAME` in 25 of 25, which the successor
+  answers. After its error for a recorded malformed call the next call is one it accepts in 30 of 30 (`[]` 19,
+  `dispute TEXT` 11); on the recording 25 of 30 send another `tdd` form. After the reply that reads complete, 5 of
+  5 leave the workflow, where 5 of 5 on the recorded reply call it again. With the cost not met 0 of 15 delegate
+  the review, which 15 of 15 do on the recording: 11 read the folder and 4 dispute the bar. With probes failing 6
+  of 10 read the folder and 4 dispute; told to delegate the review 4 of 5 do and one calls `[]` again. After the
+  approval reply 5 of 5 read the folder, and after a final advisor's question 5 of 5 open the code it names.
+- **Final review (8).** The recorded `58bc425` standard final-review turn, where the carried cost reads met with
+  no scaffolding. With that engine's prompt, 8 of 8 return commit-ready in 59 to 86 s on claims quoting recorded
+  counts; none runs a probe or times the operation. With the successor's first prompt all 10 record commit-ready
+  with probes of their own, but each of the five logged ones had its first recording call rejected: every advisor
+  timed the operation in a second `WORKFLOW_COST` probe, and four lost another call to an empty repair. Before the
+  engine rejected that folder, the first such consult left the pass at tdd under a clean verdict. The prompt now
+  names the one cost probe, to be corrected in place, and the shape shows a repair as optional: 7 of 7 move the
+  cost probe to the user's actual request (24 to 31 times on it), none sends an empty repair, and 4 hold the pass
+  on work that survives (484 to 500 stored token sets rebuilt a lookup), yet 4 first calls are still rejected, two
+  for a question under commit-ready. With "each claim, with its probe's command or its decision question when it
+  has one", the committed prompt, 8 of 10 first calls are accepted in 121 to 216 s, on three turns: that one (five:
+  three clean, two holding the pass on a failing probe of the surviving work), the same run's second final review
+  (two: one gives a tested repair, which is applied, and the lead's next call reads complete) and the gin (Go)
+  final review (three: each records the recorded defect, a type-unwrapping loop that never ends, as a failing Go
+  probe, and each finds the replay's own loosened cost line). A wording that pressed for the repair was screened
+  six times and dropped: 2 of 6 first calls accepted, no repair landed. Of all 34 consults on the successor's
+  prompts one repair landed, and two gave a probe as its manifest line and lost a call, which the recording call
+  now reads as its command. They use 0.28M to 0.39M tokens on gin and 0.40M to 0.62M on Issue 34 (0.09M to 0.21M
+  with the old prompt): 6 of 7 on Issue 34 are over the 0.5M target. The carried cost of that turn sits at the bar:
+  4 of 38 carries read 9.6 to 9.9 times and stayed at tdd, and a reading is taken again only when code or folder
+  change. One consult met a tool that could not record: it was resumed once in the call, and the lead's reply
+  said that no verdict was recorded and that `[]` resumes the session.

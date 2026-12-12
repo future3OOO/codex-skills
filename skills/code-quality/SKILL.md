@@ -1,21 +1,27 @@
 ---
 name: code-quality
-description: Compact quality rubric: the seven principles for judging a change. Use when reviewing or challenging a diff, as an advisor or review rubric, or when another skill needs the quality-rule vocabulary; for implementing production changes use production-code.
+description: Apply the seven quality principles when choosing the first design for production work and when reviewing or challenging a change. Production Code owns implementation and verification.
 ---
 
 # Code Quality Rubric
 
-This skill owns the seven quality principles below. `production-code` extends
-them with execution procedure; it does not redefine them.
+This skill owns the seven quality principles below; `production-code` adds
+execution procedure without redefining them.
 
-Judge the changed surface, not unrelated legacy debt. Cite the diff, contract,
-and concrete proof. The hard invariants remain owned by `AGENTS.md`.
+Judge code the change edits or its requested operation runs through. Cite the
+diff, contract and concrete proof. The Hard Production Invariants govern proof, risk and root-cause rules.
+
+Performance is established at preflight as exact work counts, never gated on a timer. The original is a baseline, never the target. Measure the operation as its production callers run it: their entry, arguments and state, from a fresh process. Attribute the dominant work to its cause — removing a smaller or unrelated term never excuses leaving the dominant cost. On every task, the preflight advisor measures the whole operation once on real-size inputs at two scales (scaling both active input content and any unused state) using exact runtime/tooling or boundary counters (profiler calls/ops, allocations, store/content reads, storage footprint; never private helper names or banning specific library calls so any fast design passes), separating one-time setup from hot distinct-input calls after warmup (no input-keyed cache). Identify every avoidable work class — repeated store/content reads on unchanged state (allow a constant-cost freshness check), work growing with unused data (require sublinear growth with modest margin), extra full-input passes or rescans, and per-item/intermediate allocations — and unless nothing avoidable remains, set `floor:` ceilings on total work and scaling strictly below the original's waste at the minimum work/allocations the output needs (printing `WORKFLOW_COST=<count>`).
+
+A `floor:` probe passes on the candidate (and passes on the original too when no avoidable work remains). Only its author can change it; a lead cannot loosen a floor or argue it away over wording, scope, or probe style without a measurement proving that removing the work costs more. Every cost finding in review is a failing `floor:` probe, never a fraction, never a question, and never a passing probe; under dispute, keep every cost finding open — replacing any earlier question or weak probe with a failing `floor:` probe — unless shown a measurement proving that removing the work costs more. Aim for at least ten times faster by default, and a hundred times on a performance request.
+
+Rank outcomes: correct required behavior, then the caller's operational cost (work, queries, scans, latency, payload, retries), then structural simplicity, judged in review. Deleting help text, comments or annotations lowers a count, not a cost.
 
 ## Seven principles
 
-### 1. Minimal code
+### 1. Minimal whole-system cost
 
-- Is this the smallest correct change?
+- Does the design reach the caller's floor, leaving no avoidable work class?
 - Did it remove code it made obsolete?
 - Did it avoid one-off wrappers, pass-through modules, and speculative options?
 
@@ -35,21 +41,19 @@ and concrete proof. The hard invariants remain owned by `AGENTS.md`.
 
 - Does every claimed proof satisfy the canonical mock ban?
 - Did the change suppress, swallow, disable, or bypass a real failure?
-- Are failures corrected at their source rather than muted?
 
 ### 5. Cleanup discipline
 
-- Are temporary artifacts, leaked state, obsolete branches, and
-  change-created dead code removed?
-- Is cleanup deterministic where the change creates external or temporary state?
-- If an Interface promises cleanup, rollback, or atomicity around caller-controlled work, is it proved for success, ordinary failure, and supported interruption/cancellation paths?
+- Are temporary artifacts, leaked state, obsolete branches and change-created
+  dead code removed, deterministically where the change creates external state?
+- Does every acquired resource (iterator, generator, handle, subscription, lock) close on every exit (return, throw, finally, cancellation), with promised rollback and atomicity proved there?
 - Are no placeholders, broad catch/pass paths, or blanket suppressions left?
 
 ### 6. Consequence coverage
 
 - Were callers, callees, adjacent consumers, no-change surfaces, and persisted
   contracts traced where the change affects them?
-- For stateful edits, does proof cross the combined behavior surface?
+- For stateful edits, does proof cross the combined behavior surface, keep the original state-transition order around reset or removed items, and reach the spec's grammar boundaries beyond existing fixtures?
 - Are required coupled updates included in the same change?
 
 ### 7. Simple implementation
@@ -61,8 +65,8 @@ and concrete proof. The hard invariants remain owned by `AGENTS.md`.
 
 ## Language checks
 
-For Python, retain useful public-boundary types, validate external input at the
-boundary, and report broad exception swallowing or unjustified type ignores.
+For Python, retain useful public-boundary types and report broad exception
+swallowing or unjustified type ignores.
 
 For TypeScript/JavaScript, narrow untrusted values, reject unsafe `any`, broad
 casts and suppressions, and make exhaustive state handling fail closed.
