@@ -5,15 +5,9 @@ description: Apply the seven quality principles when choosing the first design f
 
 # Code Quality Rubric
 
-This skill owns the seven quality principles below; `production-code` adds
-execution procedure without redefining them.
+Apply the Hard Production Invariants including caller cost, floors and disputes. Cite diff, contract and evidence for edited code and the requested path.
 
-Judge code the change edits or its requested operation runs through. Cite the
-diff, contract and concrete proof. The Hard Production Invariants govern proof, risk and root-cause rules.
-
-Apply the shared cost and dispute rules in the Hard Production Invariants.
-
-Rank outcomes: correct required behavior, then the caller's operational cost (work, queries, scans, latency, payload, retries), then structural simplicity, judged in review. Deleting help text, comments or annotations lowers a count, not a cost.
+Rank required behavior first, caller cost (work, queries, scans, latency, payload, retries) second and structural simplicity third. Deleting help, comments or annotations alone proves no savings.
 
 ## Seven principles
 
