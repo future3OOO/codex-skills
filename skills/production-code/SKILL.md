@@ -15,10 +15,10 @@ telemetry needs no action.
 
 ## Execution Checklist
 
-- Complete the Lowest-Cost Implementation Decision before writing code in any file or worktree, including scratch and generated source.
-- After a coherent edit, execute TDD's [required probe loop](../tdd/SKILL.md#required-probe-loop)
-  before verification or review. TDD owns constructing, extending and comparing the
-  batched direct probe; these standards govern which observed changes are authorized.
+- Make the Lowest-Cost Implementation Decision before writing any code, including scratch and generated source.
+- Dispute a floor that misses dominant waste or excludes a cheaper correct design.
+  Test cheaper designs on the same requests. Follow TDD's [probe loop](../tdd/SKILL.md#required-probe-loop)
+  to select cases before editing and compare each coherent edit before review.
   Exercise cross-owner recovery through its real owner and independently observe the durable
   continuation when that responsibility is affected.
 - Treat the gate as changed-scope evidence, not as a substitute for the repo's own lint, typecheck, tests, build, and domain-specific quality gates.
@@ -70,11 +70,6 @@ Resolve ownership placement inside that decision:
 4. Ship the smallest maintainable size (`delivery-governance`) that delivers the required behavior, justified performance, and necessary proof. Delete superseded code. Keep added code only when removing it would lose one of those outcomes. Preserve required behavior, immutable proof, surviving tests and necessary regression coverage. Moving complexity or compressing formatting does not count.
 
 Implementation mechanism never chooses placement: a library or native capability does not justify a new Module or Seam. Every choice must preserve required behavior, boundary validation, security, accessibility, data-loss protection, cleanup, and affected-surface proof.
-
-The decision is complete only when one outcome is recorded:
-
-- Existing behavior: name its owning Interface and real test-surface evidence; plan no production change.
-- Change required: name the responsible owner, preflight's Module-shape decision when preflight ran, Interface and test surface, existing capability to reuse or why custom Implementation is required, lowest-cost changed surface, and every superseded surface to delete.
 
 ## Core Standard
 

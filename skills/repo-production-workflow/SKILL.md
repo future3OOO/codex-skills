@@ -72,52 +72,46 @@ initial target and coverage surface.
 
 ### 2. Task contract
 
-Derive verification from the user's intended production behavior using
-[Production Code's outcome verification](../production-code/SKILL.md#lowest-cost-implementation-decision).
-The lead owns correctness and performance for every task, through implementation
-and repair; the final advisor's looks challenge it. Use the packet to trace affected paths, state skipped and
-preserved surfaces, and establish review-budget fit.
+The lead owns correctness and performance through delivery. Trace packet paths,
+name skipped and preserved surfaces and check review budget. Select real caller
+probes before editing per [Production Code](../production-code/SKILL.md#lowest-cost-implementation-decision).
 
 ### 3. Packet-scoped GitNexus
 
-The bootstrap already ran and recorded the packet's graph checks. Before editing, run
-AGENTS.md's GitNexus checks on what the packet's rows leave unanswered.
+Bootstrap recorded the packet checks. Apply AGENTS.md's GitNexus rules to
+unanswered questions before editing.
 
 ### 4. Contract and preflight
 
 Write `.workflow-probes/contract.md` with `production-preflight`, then call `[]`.
-The preflight advisor investigates the same operation with full access, writes the
-probes (including `floor:` probes) and replies with its design and settled readings.
-The workflow judges the folder on the original and approves a manifest of probes in
-order there, whatever the reply says. The lead builds to the approved folder and its floor.
+The advisor independently investigates, writes probes and returns its design
+and settled readings. Approval judges the manifest in order on the original.
+Reuse approved caller probes or fill gaps with distinct paths and commands.
+Retain them through both looks and repairs.
 
 ### 5. Implement and compare
 
-Invoke `production-code` for its standards. Reuse the existing Module and remove the
-machinery the change replaces. Follow TDD's
-[required probe loop](../tdd/SKILL.md#required-probe-loop): edit, then `[]`, which
-judges every probe on both versions and, once all pass, runs the
-typed quality gate. Run the project's own lint, type checks and build as well.
+Apply `production-code` and TDD's [probe loop](../tdd/SKILL.md#required-probe-loop).
+After edits, `[]` compares both versions then runs the typed gate on success.
+Run project lint, type checks and build too.
 
 ### 6. Final Codex Advisor review
 
-Once every probe and the gate pass, the same `[]` runs the final Codex Advisor in the
-lead checkout as two looks, each a fresh session given the whole change. A look probes,
-records its findings and verdict in one call, and repairs what it finds: its tested
-repair is applied to the checkout, the probes and the gate run again, and the second
-look judges the result. The call returns to the lead only for a failing probe or gate,
-a repair that could not be applied, a look's open question, which an edit or a
-`dispute` answers in that look's session, or a look that judged nothing
-(`context-mismatch`, or no verdict recorded), which `[]` resumes.
+The same `[]` runs two independent looks in fresh sessions. Each probes the
+whole change and records findings, verdict and tested repair together. Repairs
+apply locally and rerun probes and gate before continuation. Resolve failures,
+answer questions by edit or `dispute` and resume `context-mismatch` or missing
+verdicts with `[]`.
 
 ### 7. Completion
 
-Completion is a state, with no call left: every probe passes, the
-gate passes, no finding is open, and the code and folder are exactly those the final
-advisor's second look judged clean, those its applied repair left, or those on which the lead's
-fix closed its last finding. The reply that reaches it says so; open the final report
-with its `finalReportBeginsWith`. Any other edit of code or folder continues the same
-pass and returns to the second look.
+Completion requires green probes and gate with no open findings after both looks.
+Check doc delivery separately. Review matching excludes docs.
+
+After repairs the lead independently remeasures the delivered tree at the same
+caller entry. Continue this pass for edits or surviving waste. Open with
+`finalReportBeginsWith`. Separate probe ratios from raw caller work and
+same-session timings on both trees. Report misses and only measured gains.
 
 ### 8. Delivery
 
