@@ -20,13 +20,13 @@ jump from Repo Context Forge straight to edits.
 `$tdd` owns the original/candidate comparison. Use `$diagnose` only when a
 repair or a raised issue stays unresolved.
 
-Docs-only work creates no workflow or slug. Verify checkout/branch, inspect files
-directly, edit minimally, clean up, run diff checks, and after any required review,
-commit, then push and open/update the PR when a remote exists, following
-`$HOME/.codex/skills/repo-production-workflow/PR-DELIVERY.md`. Skip Repo Context Forge
-and GitNexus. Governance docs that change agent behavior (`AGENTS.md`,
-`CLAUDE.md`, `docs/agents/`) also require independent `$code-review` before
-handoff.
+On production passes both advisor looks review the entire change, including agent docs.
+Do not add a separate reviewer.
+
+Docs-only work skips workflow, slug, Repo Context Forge and GitNexus. Verify checkout and branch,
+inspect directly, edit minimally, clean up and check the diff. In docs-only work, require independent
+`$code-review` before commit if `AGENTS.md`, `CLAUDE.md` or `docs/agents/` changes agent behavior.
+Commit, then push and open/update the PR if a remote exists, per `$HOME/.codex/skills/repo-production-workflow/PR-DELIVERY.md`.
 
 - Escalate to `$repo-large-implementation` before coding when work needs a new
   tracked plan, branch strategy, remediation map, or multi-PR coordination.
