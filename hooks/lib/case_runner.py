@@ -36,6 +36,7 @@ OUTPUT_KEPT = 4000  # characters of a run's output a judgment keeps; a failing r
 NAMES_NONE = f"names no file in {FOLDER}/: a change probe runs the same probe code on both versions"
 _MANIFEST = re.compile(r"(change|kept|floor):\s*(\S.*)")
 _COST_VALUE = re.compile(rb"([^\s]+)(?:\s+([A-Za-z][A-Za-z0-9_/-]*))?")
+_TIME_UNITS = frozenset({"s", "sec", "secs", "second", "seconds", "ms", "msec", "us", "usec", "ns", "nsec"})
 
 
 class Unstartable(WorkflowError):
@@ -235,7 +236,7 @@ def _prepared_tree(identity: RepoIdentity, scope, laid: str, tree: str, probes: 
             alternates.write_text("".join(path + "\n" for path in paths))
         else:
             laid_before, prev_places = set(), {}
-            subprocess.run(["git", "clone", "--shared", "--quiet", "--no-checkout", identity.root, str(root)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", "--shared", "--quiet", "--no-checkout", "--template=", identity.root, str(root)], check=True, capture_output=True)
             paths = alternates.read_text().splitlines()
             if cache:
                 (cache / "alternates").write_text("".join(path + "\n" for path in paths))
@@ -267,14 +268,26 @@ def _prepared_tree(identity: RepoIdentity, scope, laid: str, tree: str, probes: 
         for name, (mode, oid) in places.items():
             if prev_places.get(name) != [mode, oid] or _stamp(root / name) is None:
                 _write_entry(root, name, mode, read(oid))
+        (root / ".git/info").mkdir(exist_ok=True)
         (root / ".git/info/workflow-places").write_text(json.dumps({name: list(value) for name, value in places.items()}))
         (root / ".git/info/exclude").write_text("".join("/" + re.sub(r"([\\*?\[\]])", r"\\\1", name) + "\n" for name in places))
         alternates.write_text("".join(str(scope["objects"][path]) + "\n" for path in paths))
-        metadata = {str(path.relative_to(root)): ("100755" if path.stat().st_mode & 0o111 else "100644", path.read_bytes())
-                    for path in (root / ".git").rglob("*") if path.is_file()}
-        scope["sources"][laid] = {"root": root, "metadata": metadata, "managed": entries | places,
-                                  "directories": [str(path.relative_to(root)) for path in (root / ".git").rglob("*") if path.is_dir()],
-                                  "ignore": None, "read": read, "resources": scope["resources"],
+        metadata: dict[str, tuple[str, bytes | None]] = {}
+        directories: list[str] = []
+        if wait:  # overlay runs never restore into the prepared tree; skip .git snapshot entirely there
+            git_dir = root / ".git"
+            for dirpath, dirnames, filenames in os.walk(git_dir):
+                rel_dir = os.path.relpath(dirpath, root)
+                for dname in dirnames:
+                    directories.append(f"{rel_dir}/{dname}")
+                for fname in filenames:
+                    rel = f"{rel_dir}/{fname}"
+                    full = Path(dirpath) / fname
+                    mode = "100755" if full.stat().st_mode & 0o111 else "100644"
+                    # .git/index is rebuilt from `tree` on mutation instead of slurping it into RAM
+                    metadata[rel] = (mode, None if rel == ".git/index" else full.read_bytes())
+        scope["sources"][laid] = {"root": root, "identity": identity, "tree": tree, "metadata": metadata, "managed": entries | places,
+                                  "directories": directories, "ignore": None, "read": read, "resources": scope["resources"],
                                   "cache": cache, "wait": wait, "measure": measure, "times": []}
     return scope["sources"][laid]
 
@@ -304,17 +317,25 @@ def _ignored(state, name: str) -> bool:
             ["git", "-C", str(state["root"]), "check-ignore", "--no-index", "--stdin", "-z", "--verbose", "--non-matching"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={**os.environ, "GIT_FLUSH": "1"}))
         state["resources"].callback(state["ignore"].stdin.close)
+        state["ignore_buf"] = bytearray()
     process = state["ignore"]
     process.stdin.write(os.fsencode(name) + b"\0")
     process.stdin.flush()
+    buf = state["ignore_buf"]
+    fd = process.stdout.fileno()
     fields = []
-    for _ in range(4):
-        field = bytearray()
-        while (byte := process.stdout.read(1)) != b"\0":
-            if not byte:
+    pos = 0
+    while len(fields) < 4:
+        end = buf.find(b"\0", pos)
+        if end < 0:
+            chunk = os.read(fd, 4096)
+            if not chunk:
                 raise WorkflowError("Git ignore classification unavailable; comparison not recorded")
-            field.extend(byte)
-        fields.append(bytes(field))
+            buf.extend(chunk)
+            continue
+        fields.append(bytes(buf[pos:end]))
+        pos = end + 1
+    del buf[:pos]
     return bool(fields[2]) and not fields[2].startswith(b"!")
 
 
@@ -334,16 +355,22 @@ def _require_overlay(executable: str) -> None:
 
 def _restore_case(state, before):
     root = state["root"]
+    restore_index = False
     for name, expected in before.items():
         if _stamp(root / name) != expected:
             if name in state["metadata"]:
                 mode, data = state["metadata"][name]
+                if data is None and name == ".git/index":
+                    restore_index = True
+                    continue
             else:
                 mode, oid = state["managed"][name]
                 data = state["read"](oid)
                 if data is None:
                     raise WorkflowError("source restoration object unavailable: " + oid)
             _write_entry(root, name, mode, data, expected[3] if expected and stat.S_ISREG(expected[0]) else 0)
+    if restore_index:
+        _git(state["identity"], "read-tree", state["tree"], env={"GIT_INDEX_FILE": str(root / ".git/index")})
     for name in state["directories"]:
         (root / name).mkdir(parents=True, exist_ok=True)
     parents = {str(parent) for name in before for parent in Path(name).parents if str(parent) != "."} | set(state["directories"])
@@ -790,6 +817,18 @@ def _format_count(value: float, unit: str = "") -> str:
     return f"{shown} {unit}" if unit else shown
 
 
+def _timing_locked(held: JsonObject | None) -> bool:
+    return (
+        bool(held)
+        and held.get("outcome") == "failed"
+        and isinstance(held.get("exitCode"), int)
+        and 0 < held["exitCode"] < 128
+        and not held.get("timedOut")
+        and not held.get("protocolError")
+        and str(held.get("costUnit") or "").lower() in _TIME_UNITS
+    )
+
+
 def _cost(rows: list[JsonObject]) -> JsonObject:
     """Each probe's work count on both versions, reported in manifest order."""
     measured = [row for row in rows if len(arms := row.get("arms", ())) == 2 and all("cost" in arm for arm in arms)]
@@ -807,7 +846,8 @@ def _cost(rows: list[JsonObject]) -> JsonObject:
 def _reusable(identity: RepoIdentity, held: JsonObject | None, version: str, original: str,
               folder: str, probes: dict[str, tuple[str, str]], words: list[str]) -> bool:
     if not held or not (held["outcome"] == "passed" or held["outcome"] == "failed" and version == original):
-        return False
+        if not _timing_locked(held):
+            return False
     prev_folder = held.get("folder")
     if prev_folder == folder or not isinstance(prev_folder, str):
         return prev_folder == folder

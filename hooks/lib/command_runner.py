@@ -26,6 +26,7 @@ _OWNED_ENV = frozenset({
 TERM_GRACE_SECONDS = 0.2
 KILL_GRACE_SECONDS = 0.2
 GROUP_POLL_SECONDS = 0.05
+_POLL_STEPS = (0.001, 0.002, 0.005, 0.01, 0.02, GROUP_POLL_SECONDS)
 
 
 def _interrupt(signum, frame):
@@ -122,14 +123,17 @@ def _group_exits_by(process: subprocess.Popen[bytes], deadline: float, cancel: t
         except subprocess.TimeoutExpired:
             if cancel is None:
                 return False
+    step = 0
     while os.name == "posix":
         try:
             os.killpg(process.pid, 0)
         except ProcessLookupError:
             break
-        if cancel is not None and cancel.is_set() or time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if cancel is not None and cancel.is_set() or remaining <= 0:
             return False
-        time.sleep(GROUP_POLL_SECONDS)
+        time.sleep(min(remaining, _POLL_STEPS[min(step, len(_POLL_STEPS) - 1)]))
+        step += 1
     return True
 
 
