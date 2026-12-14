@@ -462,10 +462,29 @@ def _judge(identity: RepoIdentity, state: JsonObject, tree: str, previous=None, 
                  cache=repo_state_dir(identity) / "execution-trees" / state["workflowId"], **options)
 
 
-def restore_active_floor(identity: RepoIdentity, state: JsonObject) -> None:
-    # A withdrawal retires the command, not the snapshot shared by surviving floors.
+def _floors(identity: RepoIdentity, folder: str) -> set[str]:
+    return {cmd for kind, cmd in manifest_lines(identity, folder)[0] if kind == "floor"}
+
+
+def _review_folder(state: JsonObject) -> str | None:
+    final = state.get("final") or {}
+    # Starting Look 2 resets final. Its handoff already reflects the preceding restoration.
+    accepted = final.get("judged") or (state.get("handed") if final.get("look", 1) > 1 else None)
+    return accepted and accepted["folder"]
+
+
+def _retired_floors(identity: RepoIdentity, state: JsonObject, accepted: str | None) -> set[str]:
     statuses = {item["probe"]: item["status"] for item in state.get("findings", ()) if "probe" in item}
-    restore_floor(identity, state.get("floorFolder"), withdrawn={cmd for cmd, status in statuses.items() if status == "withdrawn"})
+    retired = {cmd for cmd, status in statuses.items() if status == "withdrawn"}
+    if accepted and state.get("floorFolder"):
+        retired.update(_floors(identity, state["floorFolder"]) - _floors(identity, accepted))
+    return retired
+
+
+@comparison_scope()
+def restore_active_floor(identity: RepoIdentity, state: JsonObject) -> None:
+    accepted = _review_folder(state)
+    restore_floor(identity, state.get("floorFolder"), withdrawn=_retired_floors(identity, state, accepted), reviewed=accepted)
 
 
 def advance(identity: RepoIdentity) -> JsonObject:
@@ -759,12 +778,18 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
     manifest, saved = Path(identity.root) / FOLDER / "manifest", folder_text(identity, "manifest")
     kept = [line for line in saved.splitlines() if not ((found := _MANIFEST.fullmatch(line.strip())) and found[2].strip() in gone)]
     lines = [f"floor: {found[2].strip()}" if (found := _MANIFEST.fullmatch(line.strip())) and found[1] != "floor" and found[2].strip() in extra_kinds else line for line in kept]
+    if state.get("floorFolder"):
+        approved = _floors(identity, state["floorFolder"])
+        listed = {found[2].strip(): found[1] for line in lines if (found := _MANIFEST.fullmatch(line.strip()))}
+        live = {cmd for cmd, kind in listed.items() if kind == "floor"} | set(extra_kinds)
+        missing = approved - _retired_floors(identity, state, _review_folder(state)) - gone - live
+        if missing and (repair is None or missing.intersection(listed.keys() | set(probes)) or not live - approved - _floors(identity, handed["folder"])):
+            raise ValueError("approved floor removal requires a verified repair and replacement floor: " + "; ".join(sorted(missing)))
     try:
         if gone or lines != kept:  # a withdrawn or floor-upgraded probe updates the manifest; a rejected call puts it back
             manifest.write_text("".join(line + "\n" for line in lines))
         extra = [(extra_kinds.get(cmd), cmd) for cmd in dict.fromkeys(probes)]
-        floor_opt = {"floor_folder": None} if repair is not None else {}
-        reviewed = after = _judge(identity, state, candidate, extra=extra, **floor_opt)
+        reviewed = after = _judge(identity, state, candidate, extra=extra)
         rows = {row["command"]: row for row in reviewed["rows"]}
         check_rows = reviewed["rows"] if word == "commit-ready" or repair is not None else [
             rows[cmd] for cmd in dict.fromkeys(probes) if cmd in rows]
@@ -775,7 +800,7 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
             if not failing:
                 errors.append("a repair comes with a probe that fails on the reviewed tree and passes with it")
             try:
-                after = _judge(identity, state, _indexed(identity, candidate, (("apply", "--cached", "-"), repair)), reviewed["rows"], extra=extra, floor_folder=None)
+                after = _judge(identity, state, _indexed(identity, candidate, (("apply", "--cached", "-"), repair)), reviewed["rows"], extra=extra)
                 errors += [] if after["green"] else [f"with the repair: {line}" for line in judgment_lines(after)]
             except RuntimeError as exc:
                 errors.append(f"the repair does not apply to the reviewed tree: {exc}")
@@ -823,8 +848,6 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
                 "verdict": word, "findings": document["findings"], "reviewed": handed, "left": pair,
                 **({"repair": repair.decode("utf-8", "replace"), "applied": applied} if repair is not None else {})})]
             repair_err = {"repairError": applied} if applied and not repaired else {}
-            if repaired:
-                state["floorFolder"] = left["folder"]
             state["final"] = {"look": state["final"].get("look", 1), "recorded": recorded, "verdict": word, "judged": pair, **repair_err,
                               **({"repair": pair} if repaired else {"clean": pair} if word == "commit-ready" and repair is None else {})}
             state.pop("settled", None)

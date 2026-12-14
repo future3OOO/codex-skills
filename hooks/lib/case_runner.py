@@ -702,12 +702,17 @@ def folder_text(identity: RepoIdentity, name: str) -> str:
 def manifest_lines(identity: RepoIdentity, folder: str | None = None) -> tuple[list[tuple[str, str]], list[str]]:
     """The manifest's probes in order, each its kind and command, and the lines that are neither: of the folder as it
     stands, or of a stored `folder`."""
-    probes, others = [], []
     if folder is None:
-        text = folder_text(identity, "manifest")
-    else:
+        return _parse_manifest(folder_text(identity, "manifest"))
+
+    def stored():
         entry = _tree_entries(identity, folder).get("manifest")
-        text = _reader(identity)(entry[1]).decode("utf-8", "replace") if entry else ""
+        return _parse_manifest(_reader(identity)(entry[1]).decode("utf-8", "replace") if entry else "")
+    return _sample_input(("manifest", identity.root, folder), stored)
+
+
+def _parse_manifest(text: str) -> tuple[list[tuple[str, str]], list[str]]:
+    probes, others = [], []
     for line in map(str.strip, text.splitlines()):
         if found := _MANIFEST.fullmatch(line):
             probes.append((found[1], found[2].strip()))
@@ -789,7 +794,8 @@ def _folder_probes(identity: RepoIdentity, folder: str) -> dict[str, tuple[str, 
 
 
 @comparison_scope()
-def restore_floor(identity: RepoIdentity, author_folder: str | None, *, withdrawn: set[str] | None = None) -> None:
+def restore_floor(identity: RepoIdentity, author_folder: str | None, *, withdrawn: set[str] | None = None,
+                  reviewed: str | None = None) -> None:
     """Put back every active `floor:` line and each probe file its command names from `author_folder` into `.workflow-probes/`."""
     folder_root = Path(identity.root) / FOLDER
     if not author_folder or author_folder == folder_tree(identity) or not folder_root.is_dir() or folder_root.is_symlink():
@@ -798,12 +804,23 @@ def restore_floor(identity: RepoIdentity, author_folder: str | None, *, withdraw
     if not floors:
         return
     author_probes, read = _folder_probes(identity, author_folder), _reader(identity)
+    # A new live review command can extend the same script an approved floor names.
+    # Leave shared files live: the judge already isolates the approved command.
+    skip = set()
+    if reviewed and reviewed != author_folder:
+        original = set(manifest_lines(identity, author_folder)[0])
+        for kind, command in manifest_lines(identity, reviewed)[0]:
+            if (kind, command) not in original:
+                words, _ = probe_command(identity, command)
+                skip.update(name for name in _named_probes(identity, words, author_probes)
+                            if _tree_entries(identity, reviewed).get(name) != author_probes[name])
     for command in floors:
         try:
             words, _ = probe_command(identity, command)
         except ValueError:
             continue
-        for name in _named_probes(identity, words, author_probes):
+        for name in _named_probes(identity, words, author_probes) - skip:
+            skip.add(name)
             mode, oid, target = *author_probes[name], folder_root / name
             data = read(oid)
             if not target.is_file() or target.is_symlink() or target.read_bytes() != data or bool(target.stat().st_mode & 0o111) != (mode == "100755"):
