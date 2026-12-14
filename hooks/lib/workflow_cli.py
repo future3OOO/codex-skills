@@ -289,6 +289,10 @@ def _consult(identity: RepoIdentity, state: JsonObject, final: bool, dispute: st
     """The advisor consult the pass is at, or the lead's dispute to the last judge: the preflight advisor until the
     final review has started. It prints the advisor's answer, and a preflight consult its reply."""
     command = [*ENTRY["consult"], "--slug", state["slug"], "--cwd", identity.root, "--phase", "final-review" if final else "preflight-advice"]
+    for option in ("model", "effort"):
+        value = os.environ.get("CODEX_ADVISOR_" + option.upper())
+        if value is not None:
+            command.append(f"--codex-{option}={value}")
     design = ws.design_path(identity, state["workflowId"])
     if not final and design.is_file():
         command += ["--design-file", str(design)]

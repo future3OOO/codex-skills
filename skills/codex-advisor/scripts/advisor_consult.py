@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -33,6 +34,7 @@ from hooks.lib.workflow_state import (  # noqa: E402
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 MAX_PROMPT_CHARS = 1048576
+ASK_TIMEOUT_SECONDS = 300
 _IDS_RE = re.compile(r'\b(?:[0-9a-f]{40}|[0-9a-f]{64})\b|evidence-[0-9a-f]{32}|"runIndex": ?\d+')
 
 
@@ -150,7 +152,9 @@ def launch_spec(provider: str, arguments: list[str], extra_env: dict[str, str] |
         "CODEX_WORKFLOW_STATE_ROOT": os.environ.get("CODEX_WORKFLOW_STATE_ROOT", str(native / "state")),
     }
     if provider == "codex":
-        servers = json.loads(subprocess.run(["codex", "mcp", "list", "--json"], capture_output=True, text=True, check=True, timeout=20).stdout)
+        # The catalog query runs before the provider sandbox. Tie it to this caller too.
+        catalog = ["setpriv", "--pdeathsig", "KILL", "--", "codex", "mcp", "list", "--json"]
+        servers = json.loads(subprocess.run(catalog, capture_output=True, text=True, check=True, timeout=20).stdout)
         if not isinstance(servers, list) or any(not isinstance(s, dict) or not isinstance(s.get("name"), str) for s in servers):
             raise ValueError("native Codex returned an invalid MCP catalog")
         names = {s["name"] for s in servers}
@@ -344,24 +348,43 @@ class _ProviderSession:
         else:
             p_args = ["-p", "--resume" if self.resumed else "--session-id", self.sid, "--dangerously-skip-permissions",
                       "--model", self.model, "--effort", "xhigh", "--output-format", "text", "--tools", "default", "--disallowed-tools", "Task"]
-        launch_argv, env = launch_spec(self.provider, p_args, self.env, self.repo_root)
-        for key in self.unset:
-            env.pop(key, None)
-        proc = subprocess.run(launch_argv, input=prompt_text.encode("utf-8", "surrogateescape"),
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.repo_root, env=env, check=False)
-        out_file.write_bytes(proc.stdout)
-        if proc.stderr:
-            self.log(f"codex_advisor_provider_stderr bytes={len(proc.stderr)} shown=tail\n" + proc.stderr[-2000:].decode("utf-8", "replace"))
-        if proc.returncode:
-            raise _ConsultError(f"{self.provider} advisor returned status {proc.returncode}", proc.returncode, final_answerless=self.phase == "final-review")
-        if self.provider == "codex" and (matches := re.findall(rb"^session id: (.+)$", proc.stderr, flags=re.MULTILINE)) and (cap := matches[-1].decode("utf-8", "replace").strip()):
-            atomic_write_bytes(self.sid_file, (cap + "\n").encode("utf-8"))
-            self.sid = cap
-        self.resumed = True
-        answer = proc.stdout.decode("utf-8", "replace")
-        if not answer.strip():
-            raise _ConsultError(f"{self.provider} advisor returned empty output", 2, final_answerless=self.phase == "final-review")
-        return answer
+
+        def expired(signum, frame):
+            if self.provider == "claude" and not self.resumed:
+                self.sid_file.unlink(missing_ok=True)
+            raise _ConsultError(f"{self.provider} advisor timed out after {ASK_TIMEOUT_SECONDS}s", 124)
+
+        # One wall deadline includes estate preparation and output handling. The CLI owns this timer.
+        previous = signal.signal(signal.SIGALRM, expired)
+        mask = signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
+        try:
+            signal.setitimer(signal.ITIMER_REAL, ASK_TIMEOUT_SECONDS)
+            launch_argv, env = launch_spec(self.provider, p_args, self.env, self.repo_root)
+            for key in self.unset:
+                env.pop(key, None)
+            # Keep even independently grouped MCPs in the turn's PID namespace.
+            # Mount proc after the root bind so workflow sees its actual Codex parent.
+            separator = launch_argv.index("--")
+            launch_argv[separator:separator] = ["--unshare-pid", "--as-pid-1", "--proc", "/proc"]
+            proc = subprocess.run(launch_argv, input=prompt_text.encode("utf-8", "surrogateescape"),
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.repo_root, env=env, check=False)
+            out_file.write_bytes(proc.stdout)
+            if proc.stderr:
+                self.log(f"codex_advisor_provider_stderr bytes={len(proc.stderr)} shown=tail\n" + proc.stderr[-2000:].decode("utf-8", "replace"))
+            if proc.returncode:
+                raise _ConsultError(f"{self.provider} advisor returned status {proc.returncode}", proc.returncode, final_answerless=self.phase == "final-review")
+            if self.provider == "codex" and (matches := re.findall(rb"^session id: (.+)$", proc.stderr, flags=re.MULTILINE)) and (cap := matches[-1].decode("utf-8", "replace").strip()):
+                atomic_write_bytes(self.sid_file, (cap + "\n").encode("utf-8"))
+                self.sid = cap
+            self.resumed = True
+            answer = proc.stdout.decode("utf-8", "replace")
+            if not answer.strip():
+                raise _ConsultError(f"{self.provider} advisor returned empty output", 2, final_answerless=self.phase == "final-review")
+            return answer
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            signal.signal(signal.SIGALRM, previous)
 
 
 def _channels_text(cp: dict, log) -> str:
