@@ -456,16 +456,23 @@ def _hold(state: JsonObject, document: JsonObject) -> EvidenceWrite:
 
 
 def _judge(identity: RepoIdentity, state: JsonObject, tree: str, previous=None, **options) -> JsonObject:
+    options.setdefault("floor_folder", state.get("floorFolder") if state.get("approval") else None)
     return judge(identity, original_tree(identity, state), tree,
                  (evidence_document(identity, (state.get("judged") or {}).get("evidence")) or {}).get("rows", []) if previous is None else previous,
                  cache=repo_state_dir(identity) / "execution-trees" / state["workflowId"], **options)
+
+
+def restore_active_floor(identity: RepoIdentity, state: JsonObject) -> None:
+    # A withdrawal retires the command, not the snapshot shared by surviving floors.
+    statuses = {item["probe"]: item["status"] for item in state.get("findings", ()) if "probe" in item}
+    restore_floor(identity, state.get("floorFolder"), withdrawn={cmd for cmd, status in statuses.items() if status == "withdrawn"})
 
 
 def advance(identity: RepoIdentity) -> JsonObject:
     """The lead's run: judge the folder on the candidate and hold the result. A judgment already green on this code
     and folder stands; any other is made again, taking each run it can from the last."""
     state = bound_state(identity)
-    restore_floor(identity, state.get("floorFolder"))
+    restore_active_floor(identity, state)
     candidate, judged = active_candidate_tree(identity), state.get("judged") or {}
     if not state.get("approval") or judged.get("green") and judged.get("tree") == candidate and judged.get("folder") == folder_tree(identity):
         return state
@@ -756,7 +763,8 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
         if gone or lines != kept:  # a withdrawn or floor-upgraded probe updates the manifest; a rejected call puts it back
             manifest.write_text("".join(line + "\n" for line in lines))
         extra = [(extra_kinds.get(cmd), cmd) for cmd in dict.fromkeys(probes)]
-        reviewed = after = _judge(identity, state, candidate, extra=extra)
+        floor_opt = {"floor_folder": None} if repair is not None else {}
+        reviewed = after = _judge(identity, state, candidate, extra=extra, **floor_opt)
         rows = {row["command"]: row for row in reviewed["rows"]}
         check_rows = reviewed["rows"] if word == "commit-ready" or repair is not None else [
             rows[cmd] for cmd in dict.fromkeys(probes) if cmd in rows]
@@ -767,7 +775,7 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
             if not failing:
                 errors.append("a repair comes with a probe that fails on the reviewed tree and passes with it")
             try:
-                after = _judge(identity, state, _indexed(identity, candidate, (("apply", "--cached", "-"), repair)), reviewed["rows"], extra=extra)
+                after = _judge(identity, state, _indexed(identity, candidate, (("apply", "--cached", "-"), repair)), reviewed["rows"], extra=extra, floor_folder=None)
                 errors += [] if after["green"] else [f"with the repair: {line}" for line in judgment_lines(after)]
             except RuntimeError as exc:
                 errors.append(f"the repair does not apply to the reviewed tree: {exc}")
@@ -815,7 +823,8 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
                 "verdict": word, "findings": document["findings"], "reviewed": handed, "left": pair,
                 **({"repair": repair.decode("utf-8", "replace"), "applied": applied} if repair is not None else {})})]
             repair_err = {"repairError": applied} if applied and not repaired else {}
-            state["floorFolder"] = left["folder"]
+            if repaired:
+                state["floorFolder"] = left["folder"]
             state["final"] = {"look": state["final"].get("look", 1), "recorded": recorded, "verdict": word, "judged": pair, **repair_err,
                               **({"repair": pair} if repaired else {"clean": pair} if word == "commit-ready" and repair is None else {})}
             state.pop("settled", None)

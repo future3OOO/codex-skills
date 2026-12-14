@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 
 from ._workflow_db import LedgerError, _canonical, history, read_evidence
-from .case_runner import folder_text, folder_tree, restore_floor
+from .case_runner import folder_text, folder_tree
 from .command_runner import emit_json as _emit_json, interruptible, print_output as _print_output
 from .repo_identity import RepoIdentity, RepoIdentityError, resolve_repo_identity
 from .state_prune import prune
@@ -421,7 +421,7 @@ def main(argv: list[str] | None = None, *, evidence_file: bool = False, from_too
                         raise WorkflowError(f"nothing is approved yet to dispute: {ws._sentence(identity, state)}")
                     if not state.get("final") and (state.get("approval") or {}).get("route") == "low":
                         raise WorkflowError("low-risk approval has no preflight advisor to dispute; edit probes in place")
-                    restore_floor(identity, state.get("floorFolder"))  # the author is asked about its own floor, never the lead's edit of it
+                    ws.restore_active_floor(identity, state)  # the author is asked about its own floor, never the lead's edit of it
                     if (prior := ws.standing_dispute(identity, state, final=bool(state.get("final")))) is not None:
                         sys.stdout.write(prior.strip() + "\n" + json.dumps(ws.reply(identity, state), sort_keys=True) + "\n")
                         return 0

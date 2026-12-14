@@ -716,7 +716,15 @@ def manifest_lines(identity: RepoIdentity, folder: str | None = None) -> tuple[l
     return probes, others
 
 
-def read_folder(identity: RepoIdentity, versions: tuple[str, ...]):
+def _approved_unit(identity: RepoIdentity, folder: str, manifest):
+    def read():
+        commands = {cmd for kind, cmd in manifest_lines(identity, folder)[0] if kind == "floor"}
+        return commands, _folder_probes(identity, folder) if commands else {}
+    commands, files = _sample_input(("approved", identity.root, folder), read)
+    return (commands, files) if any(kind == "floor" and cmd in commands for kind, cmd in manifest) else (set(), {})
+
+
+def read_folder(identity: RepoIdentity, versions: tuple[str, ...], floor_folder: str | None = None, *, extra=()):
     """The folder as the judge reads it: its tree, what is wrong with it, the probe files to lay over each version
     (path to mode and blob), and the manifest's probes. A probe file has a path of its own: none of the original's,
     and one of the candidate's only with identical content, which is how a probe ships."""
@@ -732,16 +740,27 @@ def read_folder(identity: RepoIdentity, versions: tuple[str, ...]):
         errors.append(f"{FOLDER}/.gitignore must hold only `*`, which keeps the folder out of Git")
     manifest, others = manifest_lines(identity)
     errors += [f"manifest line is no probe (change: COMMAND, kept: COMMAND or floor: COMMAND): {line}" for line in others]
-    paths = sorted({str(path) for name in probes for path in (PurePosixPath(name), *PurePosixPath(name).parents)} - {"."})
+    listed = {line for _, line in manifest}
+    for item in extra:
+        kind, command = item if isinstance(item, tuple) else (None, item)
+        if command not in listed:
+            listed.add(command)
+            manifest.append((kind, command))
+    floor_probes = _approved_unit(identity, floor_folder, manifest)[1] if floor_folder and floor_folder != folder else {}
+    checked = (probes, floor_probes) if floor_probes and floor_probes != probes else (probes,)
+    names = set().union(*checked)
+    parents = {str(path) for name in names for path in PurePosixPath(name).parents} - {"."}
+    paths = names | parents
+    pathspec = sorted(paths)
     for position, version in enumerate(versions if paths else ()):
         owner = "a candidate file with other content" if position else "a file of the original"
-        for record in filter(None, _git(identity, "ls-tree", "-z", version, "--", *paths, env={"GIT_LITERAL_PATHSPECS": "1"}).split(b"\0")):
+        for record in filter(None, _git(identity, "ls-tree", "-z", version, "--", *pathspec, env={"GIT_LITERAL_PATHSPECS": "1"}).split(b"\0")):
             (mode, kind, oid), name = record.split(b"\t", 1)[0].decode().split(), os.fsdecode(record.split(b"\t", 1)[1])
             if name not in paths:  # a neighbour Git lists beside a deeper path
                 continue
-            if name not in probes and kind != "tree":
+            if name in parents and kind != "tree":
                 errors.append(f"a probe file lies under {name}, {owner.replace(' with other content', '')}")
-            elif name in probes and (not position or probes[name] != (mode, oid)):
+            elif any(name in unit and (not position or unit[name] != (mode, oid)) for unit in checked):
                 errors.append(f"{FOLDER}/{name} takes the path of {owner}")
     return folder, errors, probes, manifest
 
@@ -770,12 +789,12 @@ def _folder_probes(identity: RepoIdentity, folder: str) -> dict[str, tuple[str, 
 
 
 @comparison_scope()
-def restore_floor(identity: RepoIdentity, author_folder: str | None) -> None:
-    """Put back every `floor:` line and each probe file its command names from `author_folder` into `.workflow-probes/`."""
+def restore_floor(identity: RepoIdentity, author_folder: str | None, *, withdrawn: set[str] | None = None) -> None:
+    """Put back every active `floor:` line and each probe file its command names from `author_folder` into `.workflow-probes/`."""
     folder_root = Path(identity.root) / FOLDER
     if not author_folder or author_folder == folder_tree(identity) or not folder_root.is_dir() or folder_root.is_symlink():
         return
-    floors = [command for kind, command in manifest_lines(identity, author_folder)[0] if kind == "floor"]
+    floors = [command for kind, command in manifest_lines(identity, author_folder)[0] if kind == "floor" and not (withdrawn and command in withdrawn)]
     if not floors:
         return
     author_probes, read = _folder_probes(identity, author_folder), _reader(identity)
@@ -849,19 +868,19 @@ def _cost(rows: list[JsonObject]) -> JsonObject:
         elif low_units[0] in _DIAGNOSTIC_UNITS:
             suffix = " (diagnostic)"
         else:
-            suffix = f" ({pair[0] / pair[1]:.3g}x work)" if pair[1] else ""
+            suffix = ""
         summary = f"original {_format_count(pair[0], units[0])}, now {_format_count(pair[1], units[1])}" + suffix
         return f"{row['command']}: {summary}" if len(measured) > 1 else summary
     return {"line": "; ".join(map(format_row, measured))}
 
 
-def _keep_finished(path: Path, pending: dict, folder: str, returned: list) -> None:
+def _keep_finished(path: Path, pending: dict, folders: dict[str, str], returned: list) -> None:
     """When a judgment is stopped before it returns, keep each run that finished complete, in one write, for the next
     judgment to take under the ordinary reuse rules until a judgment returns. A run stopped, cancelled or raising is
     not kept."""
     if returned[0]:
         return
-    finished = {key: {**future.result(), "key": key, "folder": folder} for key, future in pending.items()
+    finished = {key: {**future.result(), "key": key, "folder": folders[key]} for key, future in pending.items()
                 if future.done() and not future.cancelled() and future.exception() is None
                 and future.result()["outcome"] in ("passed", "failed")}
     if finished:
@@ -884,7 +903,8 @@ def _reusable(identity: RepoIdentity, held: JsonObject | None, version: str, ori
 
 
 @comparison_scope()
-def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extra=(), cache: Path | None = None) -> JsonObject:
+def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extra=(), cache: Path | None = None,
+          floor_folder: str | None = None) -> JsonObject:
     """The one judgment, for approval (the tree is the original), the lead's run, a finding and a repair.
 
     Every probe of the manifest, and every command of `extra` with its kind taken from its result on the original,
@@ -893,19 +913,24 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
     version, command, dependencies and every prior probe file are unchanged (an added file reruns only commands that
     name it or name no probe file)."""
     scope, versions = _EXECUTION.get(), tuple(dict.fromkeys((original, tree)))
-    folder, errors, probes, manifest = read_folder(identity, versions)
+    folder, errors, probes, manifest = read_folder(identity, versions, floor_folder=floor_folder, extra=extra)
     rows = [{"kind": kind, "command": command} for kind, command in manifest]
-    listed = {line for _, line in manifest}
-    for item in extra:
-        kind, command = item if isinstance(item, tuple) else (None, item)
-        if command not in listed:
-            listed.add(command)
-            rows.append({"kind": kind, "command": command})
     document = {"original": original, "tree": tree, "folder": folder, "errors": errors, "rows": rows}
     # what a run rests on in its checkout: the version, and each probe file beside it
-    laid = {version: hashlib.sha256(json.dumps([version, sorted(probes.items())]).encode()).hexdigest() for version in versions}
     if errors:
         return {**document, "rows": [], "cost": {}, "approvable": False, "green": False}
+
+    def layouts(files):
+        items = sorted(files.items())
+        return {version: hashlib.sha256(json.dumps([version, items]).encode()).hexdigest() for version in versions}
+
+    laid = layouts(probes)
+    floor_cmds, floor_probes = set(), probes
+    if floor_folder and floor_folder != folder:
+        floor_cmds, approved = _approved_unit(identity, floor_folder, manifest)
+        if floor_cmds:
+            floor_probes = approved
+    floor_laid = laid if floor_probes == probes else layouts(floor_probes)
     if cache is not None and "cache_root" not in scope:  # this pass's kept trees, held under its lock
         scope["resources"].enter_context(_flock(secure_dir(cache).with_suffix(".lock")))
         scope.update(cache_root=cache, finish=_finish_kept_trees, kept=dict(zip(laid.values(), (cache / "original", cache / "candidate"))))
@@ -913,41 +938,55 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
     kept_runs = cache / "interrupted.json" if cache is not None else None
     # Finished runs of a judgment stopped before it returned: taken only where the last judgment's own run is not.
     interrupted = {arm["key"]: arm for arm in json.loads(kept_runs.read_bytes())} if kept_runs is not None and kept_runs.is_file() else {}
-    pending, alone = {}, {}
+    pending, pending_folders, alone = {}, {}, {}
     returned = [kept_runs is None]
     if kept_runs is not None:
-        scope["resources"].callback(_keep_finished, kept_runs, pending, folder, returned)
+        scope["resources"].callback(_keep_finished, kept_runs, pending, pending_folders, returned)
+    commands, floors = [], set()
     for row in rows:
+        isolated = row["kind"] == "floor" and row["command"] in floor_cmds
+        row_folder = floor_folder if isolated else folder
+        row_probes = floor_probes if isolated else probes
+        row_laid = floor_laid if isolated else laid
         try:
             words, environment = probe_command(identity, row["command"])
-            row["named"] = bool(_named_probes(identity, words, probes))
+            row["named"] = bool(_named_probes(identity, words, row_probes))
             if row["kind"] == "change" and not row["named"]:
                 raise Unstartable(NAMES_NONE)
-            rests = _rests_on(identity, words, environment, probes)
+            rests = _rests_on(identity, words, environment, row_probes)
         except (ValueError, Unstartable) as exc:
             row.update(verdict="fail", version="original", why=str(exc))
             continue
-        row["keys"] = [hashlib.sha256(json.dumps([version, words, MAX_CASE_SECONDS, rests]).encode()).hexdigest() for version in (original, tree)]
+        # Equivalent spellings on the same layout share one run, even across kinds.
+        signature = (row_laid[original], tuple(words), rests)
+        if row["kind"] == "floor":
+            floors.add(signature)
+        commands.append((row, row_folder, row_probes, row_laid, words, environment, rests, signature))
+    for row, row_folder, row_probes, row_laid, words, environment, rests, signature in commands:
+        bases = row_laid if signature in floors else None
+        row["keys"] = [hashlib.sha256(json.dumps([bases[version] if bases else version, words, MAX_CASE_SECONDS, rests]).encode()).hexdigest()
+                       for version in (original, tree)]
         for key, version in zip(row["keys"], (original, tree)):
             if key in pending:
                 continue
             reuse = next((arm for arm in (known.get(key), interrupted.get(key))
-                          if _reusable(identity, arm, version, original, folder, probes, words)), None)
+                          if _reusable(identity, arm, version, original, row_folder, row_probes, words)), None)
             if reuse is not None:
                 known[key] = reuse
                 continue
-            state = _prepared_tree(identity, scope, laid[version], version, probes)
+            state = _prepared_tree(identity, scope, row_laid[version], version, row_probes)
             if scope["pool"] is None:
                 cpus = sorted(os.sched_getaffinity(0))
                 starts = iter(range(os.getpid(), os.getpid() + 8))
                 scope["pool"] = ThreadPoolExecutor(min(len(cpus), 8), initializer=lambda: os.sched_setaffinity(0, [cpus[next(starts) % len(cpus)]]))
                 scope["memory"] = _memory_available() // min(len(cpus), 8)
             _require_overlay(_executable(identity, "bwrap", environment))
-            alone[key] = partial(_after, scope["first"].get(laid[version]) if state["wait"] else None, identity, state, words,
-                                 MAX_CASE_SECONDS, environment, scope["cancel"], first=laid[version] not in scope["first"], scope=scope)
+            alone[key] = partial(_after, scope["first"].get(row_laid[version]) if state["wait"] else None, identity, state, words,
+                                 MAX_CASE_SECONDS, environment, scope["cancel"], first=row_laid[version] not in scope["first"], scope=scope)
             pending[key] = scope["pool"].submit(alone[key], scope["memory"], tuple(scope["objects"].items()))
+            pending_folders[key] = row_folder
             if state["wait"]:
-                scope["first"].setdefault(laid[version], pending[key])
+                scope["first"].setdefault(row_laid[version], pending[key])
     for key, execute in alone.items():  # a run that did not finish beside others, or for memory, runs once more alone
         result = pending[key].result()
         if result["outcome"] == "incomplete" and not result.get("session") and (len(alone) > 1 or not result["timedOut"]):
@@ -957,7 +996,7 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
         named = row.pop("named", False)
         if "keys" not in row:
             continue
-        arms = [{**pending[key].result(), "key": key, "folder": folder} if key in pending else known[key] for key in row.pop("keys")]
+        arms = [{**pending[key].result(), "key": key, "folder": pending_folders[key]} if key in pending else known[key] for key in row.pop("keys")]
         if row["kind"] is None and arms[0]["outcome"] != "incomplete":
             row["kind"] = "kept" if arms[0]["outcome"] == "passed" else "change"
         row.update(arms=arms, **({"verdict": "fail", "version": "original", "why": NAMES_NONE} if row["kind"] == "change" and not named
