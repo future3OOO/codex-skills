@@ -209,9 +209,9 @@ def _write_candidate_tree(identity: RepoIdentity) -> str:
     try:
         if seeded:
             try:
-                # -m keeps cached stat entries for files unchanged from HEAD while dropping non-HEAD paths
-                # (so changed .gitignore rules drop newly ignored untracked files cleanly).
-                _git(identity, *_STAT_FLAGS, "read-tree", "-m", "HEAD", env=env)
+                # --reset keeps cached stat entries for files unchanged from HEAD even when tracked or non-HEAD
+                # entries are dirty in the worktree, while dropping non-HEAD paths so changed .gitignore rules stick.
+                _git(identity, *_STAT_FLAGS, "read-tree", "--reset", "HEAD", env=env)
             except RuntimeError:
                 index_path.unlink(missing_ok=True)
                 seeded = False
