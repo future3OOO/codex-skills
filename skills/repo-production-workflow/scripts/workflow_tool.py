@@ -16,12 +16,10 @@ is this file again (`workflow_tool.py <args>`), which runs the command and watch
 from __future__ import annotations
 
 import json
-import io
 import os
 import signal
 import sys
 import threading
-from contextlib import redirect_stdout
 from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import url2pathname
@@ -33,19 +31,23 @@ TOOL = {"name": "run", "description": "Run the active workflow pass's next step 
             "cwd": {"type": "string"}, "args": {"type": "array", "items": {"type": "string"}}}}}
 
 
-def session(parent: int) -> str | None:
+def session(parent: int, *, with_log: bool = False) -> str | tuple[str, str] | None:
     """The thread whose session log `parent`, the Codex process, holds open: a live thread holds its own. None unless
     exactly one is open."""
     from hooks.lib import SESSION_LOG
-    threads = set()
+    threads: dict[str, str] = {}
     for descriptor in os.listdir(f"/proc/{parent}/fd"):
         try:
-            match = SESSION_LOG.search(os.readlink(f"/proc/{parent}/fd/{descriptor}"))
+            path = os.readlink(f"/proc/{parent}/fd/{descriptor}")
+            match = SESSION_LOG.search(path)
         except OSError:  # closed since it was listed
             continue
         if match:
-            threads.add(match[1])
-    return threads.pop() if len(threads) == 1 else None
+            threads[match[1]] = path
+    if len(threads) != 1:
+        return None
+    thread, path = threads.popitem()
+    return (thread, path) if with_log else thread
 
 
 def lead(args: list[str]) -> int:
@@ -56,15 +58,7 @@ def lead(args: list[str]) -> int:
     with open(os.devnull, "rb") as empty:
         os.dup2(empty.fileno(), 0)
     from hooks.lib.workflow_cli import main
-    if args[0] == "begin":  # its reply names its next step, the bootstrap, which this same call runs and reports
-        try:
-            with redirect_stdout(io.StringIO()) as begun:
-                code = main(args)
-        except SystemExit:  # --help: its text is the reply
-            print(begun.getvalue(), end="")
-            raise
-        return code or main(["next"])
-    return main(args, evidence_file=True)
+    return main(args, evidence_file=True, from_tool=True)
 
 
 def serve() -> None:
@@ -129,9 +123,10 @@ def serve() -> None:
             if not args or args[0].startswith("-"):
                 args = ["next", *args]
             env = environment
-            if args[0] == "begin":  # it reads the calling session's opening message by CODEX_THREAD_ID; with no single session, none
-                thread = session(os.getppid())
-                env = {key: value for key, value in environment.items() if key != "CODEX_THREAD_ID"} | ({"CODEX_THREAD_ID": thread} if thread else {})
+            if args[0] in ("begin", "next", "dispute"):  # only the unique calling session supplies user turns
+                env = {key: value for key, value in environment.items() if key not in ("CODEX_THREAD_ID", "_WORKFLOW_LEAD_LOG")}
+                if owner := session(os.getppid(), with_log=True):
+                    env.update(CODEX_THREAD_ID=owner[0], _WORKFLOW_LEAD_LOG=owner[1])
             identity = resolve_repo_identity(cwd)
             if args == ["abandon"]:  # the user is asked, by the host, whether to end the open pass; it ends here only on their acceptance
                 raw, code, _ = run([sys.executable, __file__, "status", "--fields", "slug,phase,workflowId"], identity, float("inf"), env, cancel)

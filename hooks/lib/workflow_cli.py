@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import json
 import os
 import re
@@ -17,7 +18,7 @@ from .case_runner import folder_text, folder_tree, restore_floor
 from .command_runner import emit_json as _emit_json, interruptible, print_output as _print_output
 from .repo_identity import RepoIdentity, RepoIdentityError, resolve_repo_identity
 from .state_prune import prune
-from .state_store import active_candidate_tree, atomic_write_json, codex_home, comparison_scope, repo_state_dir, secure_dir, state_root, utc_timestamp
+from .state_store import active_candidate_tree, atomic_write_json, codex_home, comparison_scope, read_json, repo_state_dir, secure_dir, state_root, utc_timestamp
 from . import workflow_documents as wd, workflow_state as ws
 from .workflow_state import WorkflowError, _require_state, bound_state, read_workflow
 
@@ -81,22 +82,39 @@ def parser() -> argparse.ArgumentParser:
     return result
 
 
+def _session_log(thread: str) -> Path | None:
+    sessions = codex_home() / "sessions"
+    if raw := os.environ.get("_WORKFLOW_LEAD_LOG"):
+        path = Path(raw)
+        try:
+            resolved_sessions = sessions.resolve()
+            if len(path.parents) >= 4 and path.parents[3] == resolved_sessions and path.name.endswith(f"-{thread}.jsonl"):
+                return path
+        except OSError:
+            return None
+        return None
+    logs = sorted(sessions.glob(f"*/*/*/rollout-*-{thread}.jsonl"))
+    return logs[0] if logs else None
+
+
 def _opening_message() -> str | None:
     """In a fresh Codex session, the user's one message so far; else None. The rollout log named for
     CODEX_THREAD_ID records the user's own words as UserMessage items (instructions, skills and
     environment context are other items). Relocation's own note after a successful codex-relocate is
     not the user's; a second message or a session that already began a pass is deep."""
     thread = os.environ.get("CODEX_THREAD_ID")
-    logs = sorted((codex_home() / "sessions").glob(f"*/*/*/rollout-*-{thread}.jsonl")) if thread else []
-    if not logs:
+    log = _session_log(thread) if thread else None
+    if log is None:
         return None
     opening, relocated = None, None
     try:
-        with open(logs[0], encoding="utf-8") as lines:
+        with open(log, encoding="utf-8") as lines:
             for line in lines:
-                record = json.loads(line)  # a corrupt line makes the log unreadable
-                if '"item_completed"' not in line:
+                if '"item_completed"' not in line or (
+                    '"UserMessage"' not in line and "begin" not in line and "codex-relocate" not in line
+                ):
                     continue
+                record = json.loads(line)
                 item = record.get("payload", {}).get("item") or {}
                 kind = item.get("type")
                 if kind == "UserMessage":
@@ -118,6 +136,98 @@ def _opening_message() -> str | None:
     except (OSError, UnicodeError, ValueError, AttributeError):
         return None
     return opening
+
+
+def _sync_lead_turns(identity: RepoIdentity, state: JsonObject) -> JsonObject:
+    """Bind post-begin user turns from the live session rollout log in O(|delta|) bytes before next or dispute."""
+    thread = os.environ.get("CODEX_THREAD_ID")
+    log = _session_log(thread) if thread else None
+    if log is None or not state.get("workflowId") or not state.get("createdAt"):
+        return state
+    cache = repo_state_dir(identity) / "execution-trees" / str(state["workflowId"]) / "lead.json"
+    mark = read_json(cache)
+    bound = isinstance(mark, dict) and mark.get("thread") == thread and bool(mark.get("bound"))
+    offset = int(mark["offset"]) if bound and isinstance(mark.get("offset"), int) else 0
+    cwd = str(mark.get("cwd") or "") if bound else ""
+    active, relocated = bound, None
+    lines_out: list[str] = []
+    ids_out: list[str] = []
+    try:
+        created = int(datetime.fromisoformat(str(state["createdAt"])).timestamp())
+        with log.open("rb") as handle:
+            if bound:
+                if os.fstat(handle.fileno()).st_size < offset:
+                    return state
+                handle.seek(offset)
+            else:
+                first_line = handle.readline()
+                if not first_line:
+                    return state
+                header = json.loads(first_line).get("payload") or {}
+                if header.get("id") != thread or isinstance(header.get("source"), dict):
+                    return state
+                cwd = str(header.get("cwd") or "")
+                offset = handle.tell()
+            for raw_line in handle:
+                if not raw_line.endswith(b"\n"):
+                    break  # retry a partially appended line on the next call
+                offset += len(raw_line)
+                if b'"item_completed"' not in raw_line or (
+                    b'"UserMessage"' not in raw_line and b"begin" not in raw_line and b"codex-relocate" not in raw_line
+                ):
+                    continue
+                record = json.loads(raw_line)
+                payload = record.get("payload") or {}
+                if payload.get("type") != "item_completed" or payload.get("thread_id", thread) != thread:
+                    continue
+                item = payload.get("item") or {}
+                kind = item.get("type")
+                if kind == "UserMessage":
+                    text = "".join(str(part.get("text", "")) for part in item.get("content", ()) if part.get("type") == "text")
+                    if active and text and text != relocated:
+                        item_id = str(item.get("id") or offset)
+                        for idx, part in enumerate(text.splitlines()):
+                            if part.strip():
+                                lines_out.append("> " + part)
+                                ids_out.append(f"{item_id}:{idx}")
+                    relocated = None
+                elif kind == "CommandExecution":
+                    ok = item.get("exit_code") == 0
+                    command = " ".join(map(str, item.get("command", ()))) if ok else ""
+                    relocation = re.search(r'codex-relocate\S*\s+"?(/\S+?)"?(?:\s|$)', command) if ok else None
+                    relocated = f"continue from {relocation.group(1)}" if relocation else None
+                elif (kind, item.get("server"), item.get("tool")) == ("McpToolCall", "workflow", "run"):
+                    arguments = item.get("arguments") or {}
+                    words = arguments.get("args") or []
+                    if words[:1] != ["begin"] or {"--help", "-h"} & set(words):
+                        continue
+                    started_ms = payload.get("started_at_ms")
+                    completed_ms = payload.get("completed_at_ms")
+                    if not bound and (not isinstance(started_ms, int) or not isinstance(completed_ms, int)
+                                      or not (started_ms // 1000 <= created <= completed_ms // 1000)):
+                        continue
+                    try:
+                        task = parser().parse_args(words)
+                    except SystemExit:
+                        continue
+                    base_cwd = str(arguments.get("cwd") or cwd or ".")
+                    root = os.path.realpath(os.path.join(base_cwd, task.repo))
+                    active = root == identity.root and ws.safe_slug(task.slug) == state["slug"]
+                    if not active:
+                        lines_out.clear()
+                        ids_out.clear()
+                    else:
+                        bound = True
+    except (OSError, UnicodeError, ValueError, AttributeError, TypeError):
+        return state
+    if bound:
+        cursor = {"thread": thread, "offset": offset, "bound": True, "cwd": cwd}
+        if cursor != mark:
+            atomic_write_json(cache, cursor)
+    if lines_out:
+        ws.add_user_lines(identity, lines_out, ids=ids_out)
+        return bound_state(identity)
+    return state
 
 
 def _intent(args: argparse.Namespace) -> str:
@@ -195,18 +305,28 @@ def _next(identity: RepoIdentity, values: list[str], *, chained: bool = False) -
         raise WorkflowError("the next step takes no options: args [] run it; after \"--\", only the user's instructions given after begin, "
                             "each line verbatim after \"> \"")
     state = bound_state(identity)
+    if not chained:
+        state = _sync_lead_turns(identity, state)
     if lines:
         ws.add_user_lines(identity, lines)
-    if state["nextAction"] == "repo-context-forge":  # the bootstrap prints the packet; the pass's next step follows it
+        state = bound_state(identity)
+    action = state["nextAction"]
+    if action == "edit":  # empty diff: defer Forge and preflight until a real diff exists
+        _emit_json(ws.reply(identity, state))
+        return 0
+    if action == "repo-context-forge":  # full-risk bootstrap prints the packet; the pass's next step follows it
         if code := subprocess.run(ws.context_command(identity, state), check=False).returncode:
             return code
-    elif state.get("approval"):
+    elif action == "approve" and folder_text(identity, "manifest").strip():  # low-risk AST path: judge lead's folder on original with no preflight advisor
+        state = ws.approve_low_risk(identity)
+        action = state["nextAction"]
+    if action in ("tdd", "final-review") and state.get("approval"):
         # a failing probe the look left is the lead's: it is not judged again before the lead's edit
         state, details = _advance(identity) if not chained or (state.get("judged") or {}).get("green") else (state, {})
         if state["nextAction"] != "final-review" or chained and ws.fresh_look(state) is None:
             _emit_json(ws.reply(identity, state, **details))
             return 0
-    elif folder_text(identity, "contract.md").strip():
+    elif action == "preflight" and folder_text(identity, "contract.md").strip():
         return state
     state = bound_state(identity)
     if state["nextAction"] == "final-review" or state["nextAction"] == "preflight" and folder_text(identity, "contract.md").strip():
@@ -266,7 +386,7 @@ def _dispatch(args: argparse.Namespace, *, evidence_file: bool = False) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None, *, evidence_file: bool = False) -> int:
+def main(argv: list[str] | None = None, *, evidence_file: bool = False, from_tool: bool = False) -> int:
     """Run one workflow command. With no word, or `next`, the active pass's next step; a consult it reaches runs
     after this process has let go of the pass's trees, as its own process. A final consult, a dispute to it too, is
     followed by the next step: the call ends where a decision is the lead's or the pass is complete."""
@@ -281,9 +401,11 @@ def main(argv: list[str] | None = None, *, evidence_file: bool = False) -> int:
             with interruptible(), comparison_scope():
                 identity = resolve_repo_identity(".") if dispute is not None or first == "next" or first.startswith("-") else None
                 if dispute is not None:
-                    state = bound_state(identity)
+                    state = _sync_lead_turns(identity, bound_state(identity))
                     if not state.get("approval"):
                         raise WorkflowError(f"nothing is approved yet to dispute: {ws._sentence(identity, state)}")
+                    if not state.get("final") and (state.get("approval") or {}).get("route") == "low":
+                        raise WorkflowError("low-risk approval has no preflight advisor to dispute; edit probes in place")
                     restore_floor(identity, state.get("floorFolder"))  # the author is asked about its own floor, never the lead's edit of it
                     if (prior := ws.standing_dispute(identity, state, final=bool(state.get("final")))) is not None:
                         sys.stdout.write(prior.strip() + "\n" + json.dumps(ws.reply(identity, state), sort_keys=True) + "\n")
@@ -294,7 +416,17 @@ def main(argv: list[str] | None = None, *, evidence_file: bool = False) -> int:
                     commands = parser()
                     if first not in next(action.choices for action in commands._actions if isinstance(action, argparse._SubParsersAction)):
                         raise WorkflowError(f"no workflow command {first!r}: args [] run the pass's next step")
-                    return _dispatch(commands.parse_args(values), evidence_file=evidence_file)
+                    args = commands.parse_args(values)
+                    if not (from_tool and args.command == "begin"):
+                        return _dispatch(args, evidence_file=evidence_file)
+                    identity = resolve_repo_identity(args.repo)
+                    state = ws.begin(identity, args.slug, _intent(args))
+                    if state["nextAction"] == "edit":
+                        _emit_json(ws.reply(identity, state))
+                        return 0
+                    if args.repo != "." and os.getcwd() != identity.root:
+                        identity = resolve_repo_identity(".")
+                    state = _next(identity, [])
             if isinstance(state, int):
                 return state
             final = bool(state.get("final")) or dispute is None and state.get("nextAction") == "final-review"
