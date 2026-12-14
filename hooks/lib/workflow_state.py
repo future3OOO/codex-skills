@@ -1,7 +1,9 @@
 """Repository-scoped production workflow policy and transactional commands."""
 from __future__ import annotations
 
+import ast
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -21,7 +23,7 @@ from .repo_identity import RepoIdentity
 from .workflow_documents import validate_advisor_projection, validate_design_declaration
 from .state_store import (
     _EXECUTION, _candidate_matches, _flock, _git, active_candidate_tree, analysis_unchanged, changed_paths,
-    comparison_scope, drifted_since, is_reviewable_path, repo_state_dir, utc_timestamp,
+    comparison_scope, drifted_since, is_reviewable_path, read_blobs, repo_state_dir, utc_timestamp,
 )
 
 JsonObject = dict[str, object]
@@ -56,7 +58,9 @@ def read_workflow(identity: RepoIdentity) -> JsonObject | None:
 
 def _live(identity: RepoIdentity, state: JsonObject | None) -> JsonObject | None:
     if state and state.get("phase") not in ENDED:
-        state["nextAction"] = next_action(identity, state, active_candidate_tree(identity), folder_tree(identity))
+        candidate, folder = active_candidate_tree(identity), folder_tree(identity)
+        state["looks"] = _looks(identity, state, candidate, folder)
+        state["nextAction"] = next_action(identity, state, candidate, folder)
     return state
 
 
@@ -69,6 +73,7 @@ def _require_state(state: JsonObject | None) -> JsonObject:
 def _commit(transaction: LedgerMutation, state: JsonObject, kind: str, *, evidence: Sequence[EvidenceWrite] = ()) -> JsonObject:
     state["updatedAt"] = utc_timestamp()
     state.pop("nextAction", None)  # derived on every read, never stored
+    state.pop("looks", None)
     return transaction.append(state, kind, evidence=evidence)
 
 
@@ -94,6 +99,65 @@ def _asks(state: JsonObject) -> list[JsonObject]:
     return [entry for entry in open_findings(state) if "decision" in entry]
 
 
+def _same_structure(before: ast.AST, after: ast.AST) -> bool:
+    """One paired walk: equal node types and field values, string constants' text aside. A changed number, bytes,
+    name, call, branch, signature or import is a structural change; comments and positions are not in the tree."""
+    stack = [(before, after)]
+    while stack:
+        left, right = stack.pop()
+        if type(left) is not type(right):
+            return False
+        if isinstance(left, ast.AST):
+            if not (isinstance(left, ast.Constant) and type(left.value) is str and type(right.value) is str):
+                stack.extend((getattr(left, name, None), getattr(right, name, None)) for name in left._fields)
+        elif isinstance(left, list):
+            if len(left) != len(right):
+                return False
+            stack.extend(zip(left, right))
+        elif left != right:
+            return False
+    return True
+
+
+@functools.lru_cache(maxsize=64)
+def _risk(identity: RepoIdentity, start: str, candidate: str) -> tuple[str, str]:
+    """How much review the actual change from `start` to `candidate` needs; both are immutable, so this is computed once.
+    Low: one modified Python file, same mode, whose syntax trees differ only in string constants. Pending: no change."""
+    changes = _git(identity, "diff", "--raw", "--no-renames", "--no-abbrev", start, candidate).decode().splitlines()
+    if not changes:
+        return "pending", "no change yet"
+    if len(changes) != 1:
+        return "full", f"{len(changes)} changed paths"
+    meta, path = changes[0].split("\t", 1)
+    old_mode, new_mode, old_blob, new_blob, status = meta[1:].split()
+    if status != "M" or old_mode != new_mode or not path.endswith(".py"):
+        return "full", f"{path}: {status} {old_mode} -> {new_mode}"
+    sources = read_blobs(Path(identity.root), [old_blob, new_blob])
+    try:
+        same = _same_structure(ast.parse(sources[old_blob] or ""), ast.parse(sources[new_blob] or ""))
+    except (SyntaxError, ValueError):
+        return "full", f"{path}: does not parse"
+    return ("low", f"{path}: string constants only") if same else ("full", f"{path}: structure changed")
+
+
+def diff_risk(identity: RepoIdentity, state: JsonObject, candidate: str) -> tuple[str, str]:
+    return _risk(identity, state["passStartOid"], candidate)
+
+
+def _low_route(identity: RepoIdentity, state: JsonObject, candidate: str) -> bool:
+    """A pass approved on the low route whose current change still qualifies."""
+    return (state.get("approval") or {}).get("route") == "low" and diff_risk(identity, state, candidate)[0] == "low"
+
+
+def _looks(identity: RepoIdentity, state: JsonObject, candidate: str, folder: str | None) -> int:
+    """One look suffices only when its latest record judged this low-risk code and folder clean and recorded nothing:
+    no finding of any status, no repair, no question. Anything else keeps the second look."""
+    final = state.get("final") or {}
+    one = (final.get("look", 1) == 1 and final.get("verdict") == "commit-ready" and not state.get("findings")
+           and _at(identity, final.get("clean"), candidate, folder) and _low_route(identity, state, candidate))
+    return 1 if one else LOOKS
+
+
 def fresh_look(state: JsonObject) -> int | None:
     """The look a final package starts in a new session: the first, or the next once the current one is done (no
     question open, and it judged clean, applied its repair, or had its last finding closed by the lead); else None."""
@@ -101,14 +165,20 @@ def fresh_look(state: JsonObject) -> int | None:
     if final is None:
         return 1
     done = not _asks(state) and ("clean" in final or "repair" in final or "settled" in state)
-    return final.get("look", 1) + 1 if done and final.get("look", 1) < LOOKS else None
+    return final.get("look", 1) + 1 if done and final.get("look", 1) < state.get("looks", LOOKS) else None
 
 
 def next_action(identity: RepoIdentity, state: JsonObject, candidate: str, folder: str | None) -> str:
-    if state.get("repoContextForge") != "passed" or not state.get("repoContextForgeEvidence"):
+    approval = state.get("approval")
+    if not approval and (risk := diff_risk(identity, state, candidate)[0]) != "full":
+        return "edit" if risk == "pending" else "approve"  # context and preflight wait for a change that is not low risk
+    low = bool(approval) and approval.get("route") == "low"
+    if low and _low_route(identity, state, candidate):
+        pass  # a low-risk change proceeds without a context packet
+    elif state.get("repoContextForge") != "passed" or not state.get("repoContextForgeEvidence"):
         return "repo-context-forge"
-    if not state.get("approval"):
-        return "preflight"
+    elif not approval or low:
+        return "preflight"  # a low approval whose change turned full is replaced by the advisor's
     judged, gate = state.get("judged") or {}, state.get("gate") or {}
     if not (judged.get("green") and judged.get("tree") == candidate and judged.get("folder") == folder
             and gate.get("valid") and _same_code(identity, gate.get("tree"), candidate)):
@@ -117,7 +187,7 @@ def next_action(identity: RepoIdentity, state: JsonObject, candidate: str, folde
     if final is None:
         return "final-review"
     asks = _asks(state)  # its open question keeps the pass from complete, on the code its applied repair left too
-    if not asks and final.get("look", 1) == LOOKS and any(
+    if not asks and final.get("look", 1) == state.get("looks", LOOKS) and any(
             _at(identity, pair, candidate, folder) for pair in (final.get("clean"), final.get("repair"), state.get("settled"))):
         return "complete"
     # a question of the final advisor waits on an edit or a dispute: asking it again on what it judged changes nothing
@@ -136,7 +206,14 @@ def begin(identity: RepoIdentity, slug: str, intent: str = "") -> JsonObject:
              "passStartOid": head, "intent": intent, "phase": "active", "repoContextForge": "pending",
              "createdAt": now, "updatedAt": now}
     with _ledger_mutation(identity, expected_candidate_tree=active_candidate_tree(identity)) as transaction:
-        previous = instance_id(transaction.state or {})
+        current = transaction.state or {}
+        if current.get("slug") == normalized and current.get("phase") not in ENDED and instance_id(current):
+            # The same task continues: its request, approval and folder stand; a restated request joins its later lines.
+            if not intent.strip() or intent in (current.get("intent"), *current.get("userLines", ())):
+                return _live(identity, current)
+            current["userLines"] = [*current.get("userLines", []), intent]
+            return _live(identity, _commit(transaction, current, "user-instructions"))
+        previous = instance_id(current)
         transaction.append(state, "begin", activate=True)
     if previous:
         _discard_execution_tree(identity, previous)
@@ -322,9 +399,18 @@ def original_tree(identity: RepoIdentity, state: JsonObject) -> str:
     return _git(identity, "rev-parse", f"{state['passStartOid']}^{{tree}}").decode().strip()
 
 
-def add_user_lines(identity: RepoIdentity, lines: list[str]) -> None:
-    """The user's instructions given after begin, verbatim: every later consult and review reads them with the request."""
+def add_user_lines(identity: RepoIdentity, lines: list[str], ids: list[str] | None = None) -> None:
+    """The user's instructions given after begin, verbatim: every later consult and review reads them with the request.
+    With `ids`, each source event is kept once, so a replayed transcript adds nothing; equal texts with their own ids
+    are both kept."""
+    if ids is not None and len(ids) != len(lines):
+        raise ValueError("one id per user line")
     with _change(identity, "user-instructions") as (state, _):
+        if ids is not None:
+            seen = set(state.get("userLineIds", ()))
+            kept = [(key, line) for key, line in zip(ids, lines) if key not in seen and not seen.add(key)]
+            state["userLineIds"] = [*state.get("userLineIds", []), *(key for key, _ in kept)]
+            lines = [line for _, line in kept]
         state["userLines"] = [*state.get("userLines", []), *lines]
 
 
@@ -447,11 +533,13 @@ def _disputed(state: JsonObject, **ruling: object) -> None:
     state.setdefault("disputes", []).append({**ruling, "at": utc_timestamp(), "lines": len(state.get("userLines", ()))})
 
 
-def record_approval(identity: RepoIdentity, answer: str, *, design: JsonObject | None = None, dispute: str | None = None) -> JsonObject:
+def record_approval(identity: RepoIdentity, answer: str, *, design: JsonObject | None = None, dispute: str | None = None,
+                    route: str | None = None) -> JsonObject:
     """The preflight advisor's answer: the folder it leaves decides, never its words. On a dispute, when `manifest`
     and every approved non-contract file are unchanged, the ruling stands and keeps the last judgment. Otherwise the
     folder is judged on the original: one whose manifest lists a probe, each in order there, is approved and
-    replaces the approved floor. Either way the governing design the consult carried is bound."""
+    replaces the approved floor. Either way the governing design the consult carried is bound. `route` marks an
+    approval given without the advisor (approve_low_risk)."""
     state = bound_state(identity)
     folder = folder_tree(identity) if dispute is not None else None
     stands = dispute is not None and _runnable_unchanged(identity, state.get("floorFolder") or (state.get("approval") or {}).get("folder"), folder)
@@ -464,7 +552,8 @@ def record_approval(identity: RepoIdentity, answer: str, *, design: JsonObject |
     with _change(identity, "advisor-dispute" if stands else "approval") as (state, writes):
         if not stands:
             writes.append(_hold(state, document))
-            state["approval"] = {"folder": folder, "evidence": writes[0].evidence_id, "findings": answer.strip()[:6000]}
+            state["approval"] = {"folder": folder, "evidence": writes[0].evidence_id, "findings": answer.strip()[:6000],
+                                 **({"route": route} if route else {})}
             state["floorFolder"] = folder
             state["advisorPreflight"] = {"status": "approved"}
         if dispute is not None:
@@ -473,6 +562,18 @@ def record_approval(identity: RepoIdentity, answer: str, *, design: JsonObject |
             writes.append(evidence_write(state["workflowId"], "governed-design", validate_design_declaration(design)))
             state["governedDesignEvidence"] = writes[-1].evidence_id  # a deepened design is recorded append-only in the same pass
     return _live(identity, state)
+
+
+def approve_low_risk(identity: RepoIdentity) -> JsonObject:
+    """Approve a low-risk change's folder without the preflight advisor: the lead's probes are judged on the original
+    exactly as the advisor's are. It holds while the change stays low risk; any other change goes through context and
+    preflight, whose approval replaces it."""
+    state = bound_state(identity)
+    risk, why = diff_risk(identity, state, active_candidate_tree(identity))
+    if state.get("approval") or risk != "low":
+        raise WorkflowError(f"only an unapproved low-risk change is approved without the preflight advisor ({why})")
+    return record_approval(identity, "", route="low",
+                           design={"schemaVersion": 1, "status": "absent", "reason": f"low-risk change: {why}"})
 
 
 def record_note(identity: RepoIdentity, kind: str, **fields: object) -> JsonObject:
@@ -539,7 +640,9 @@ def package(identity: RepoIdentity, role: str, directory: str, *, dispute: str |
                        + ("; " + "; ".join(str(row["probe"]) for row in judged.get("failing", ())) if action == "tdd" and judged.get("failing") else "") + ")")
     evidence_id = state.get("repoContextForgeEvidence")
     graph, projection = evidence_document(identity, evidence_id), None
-    if not _own_graph(graph, state.get("slug"), state.get("workflowId")):
+    if final and evidence_id is None and _low_route(identity, state, candidate):
+        pass  # a low-risk change is reviewed without a context packet: none was built for it
+    elif not _own_graph(graph, state.get("slug"), state.get("workflowId")):
         missing.append("advisor projection evidence of this pass")
     elif final or dispute is None:
         try:
@@ -728,6 +831,11 @@ def _sentence(identity: RepoIdentity, state: JsonObject) -> str:
     again = "call the workflow tool with args []"
     if state.get("phase") in ENDED:
         return "This pass was abandoned: begin --slug NAME starts another."
+    if action == "edit":
+        return f"Make the change, then {again}: its context and review are chosen from the actual diff."
+    if action == "approve":
+        return (f"This change is low risk ({diff_risk(identity, state, active_candidate_tree(identity))[1]}). Write its probes in "
+                f"{FOLDER}/ (manifest and probe files), then {again} to approve them on the original.")
     if action == "repo-context-forge":
         return f"To build the context packet, {again}."
     if action == "preflight":
