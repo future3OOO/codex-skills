@@ -24,7 +24,7 @@ from . import SESSION_LOG, secure_dir
 from ._workflow_db import WorkflowError, read_active
 from .command_runner import _tail, join_streams, probe_command, run as _run
 from .repo_identity import CanonicalRoot, RepoIdentity
-from .state_store import _EXECUTION, _flock, _git, blob_reader, comparison_scope, repo_state_dir
+from .state_store import _EXECUTION, _flock, _git, atomic_write_bytes, blob_reader, comparison_scope, repo_state_dir
 
 JsonObject = dict[str, object]
 _Input = TypeVar("_Input")
@@ -843,6 +843,20 @@ def _cost(rows: list[JsonObject]) -> JsonObject:
     return {"line": "; ".join(map(format_row, measured))}
 
 
+def _keep_finished(path: Path, pending: dict, folder: str, returned: list) -> None:
+    """When a judgment is stopped before it returns, keep each run that finished complete, in one write, for the next
+    judgment to take under the ordinary reuse rules until a judgment returns. A run stopped, cancelled or raising is
+    not kept."""
+    if returned[0]:
+        return
+    finished = {key: {**future.result(), "key": key, "folder": folder} for key, future in pending.items()
+                if future.done() and not future.cancelled() and future.exception() is None
+                and future.result()["outcome"] in ("passed", "failed")}
+    if finished:
+        kept = json.loads(path.read_bytes()) if path.is_file() else []
+        atomic_write_bytes(path, json.dumps([*(arm for arm in kept if arm["key"] not in finished), *finished.values()]).encode())
+
+
 def _reusable(identity: RepoIdentity, held: JsonObject | None, version: str, original: str,
               folder: str, probes: dict[str, tuple[str, str]], words: list[str]) -> bool:
     if not held or not (held["outcome"] == "passed" or held["outcome"] == "failed" and version == original):
@@ -885,7 +899,13 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
         scope["resources"].enter_context(_flock(secure_dir(cache).with_suffix(".lock")))
         scope.update(cache_root=cache, finish=_finish_kept_trees, kept=dict(zip(laid.values(), (cache / "original", cache / "candidate"))))
     known = {arm["key"]: arm for row in previous for arm in row.get("arms", ())}
+    kept_runs = cache / "interrupted.json" if cache is not None else None
+    # Finished runs of a judgment stopped before it returned: taken only where the last judgment's own run is not.
+    interrupted = {arm["key"]: arm for arm in json.loads(kept_runs.read_bytes())} if kept_runs is not None and kept_runs.is_file() else {}
     pending, alone = {}, {}
+    returned = [kept_runs is None]
+    if kept_runs is not None:
+        scope["resources"].callback(_keep_finished, kept_runs, pending, folder, returned)
     for row in rows:
         try:
             words, environment = probe_command(identity, row["command"])
@@ -898,7 +918,12 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
             continue
         row["keys"] = [hashlib.sha256(json.dumps([version, words, MAX_CASE_SECONDS, rests]).encode()).hexdigest() for version in (original, tree)]
         for key, version in zip(row["keys"], (original, tree)):
-            if key in pending or _reusable(identity, known.get(key), version, original, folder, probes, words):
+            if key in pending:
+                continue
+            reuse = next((arm for arm in (known.get(key), interrupted.get(key))
+                          if _reusable(identity, arm, version, original, folder, probes, words)), None)
+            if reuse is not None:
+                known[key] = reuse
                 continue
             state = _prepared_tree(identity, scope, laid[version], version, probes)
             if scope["pool"] is None:
@@ -927,5 +952,8 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
         row.update(arms=arms, **({"verdict": "fail", "version": "original", "why": NAMES_NONE} if row["kind"] == "change" and not named
                                  else verdict(row["kind"], *arms)))
     cost = _cost(rows)
+    returned[0] = True
+    if interrupted:  # this judgment's rows are now the newest runs; an older stopped run must never outrank them
+        kept_runs.unlink(missing_ok=True)
     return {**document, "cost": cost, "approvable": all(row["verdict"] == "pass" or row["version"] == "candidate" for row in rows),
             "green": all(row["verdict"] == "pass" for row in rows)}
