@@ -135,7 +135,7 @@ def _risk(identity: RepoIdentity, start: str, candidate: str) -> tuple[str, str]
     sources = read_blobs(Path(identity.root), [old_blob, new_blob])
     try:
         same = _same_structure(ast.parse(sources[old_blob] or ""), ast.parse(sources[new_blob] or ""))
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError, RecursionError):  # the parser recurses per nesting level of an expression
         return "full", f"{path}: does not parse"
     return ("low", f"{path}: string constants only") if same else ("full", f"{path}: structure changed")
 
