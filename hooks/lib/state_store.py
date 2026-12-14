@@ -124,7 +124,8 @@ def _git(
             env={**os.environ, **env} if env else None,
         )
     except subprocess.TimeoutExpired as exc:
-        raise OSError(f"git {args[0]} timed out after {exc.timeout} seconds") from exc
+        cmd = next((a for i, a in enumerate(args) if not a.startswith("-") and (i == 0 or args[i - 1] != "-c")), args[0])
+        raise OSError(f"git {cmd} timed out after {exc.timeout} seconds") from exc
     if result.returncode not in accepted:
         message = (result.stderr or result.stdout or b"git command failed").decode("utf-8", errors="replace").strip()
         raise RuntimeError(message)
@@ -264,11 +265,13 @@ def _candidate_matches(identity: RepoIdentity, expected: str) -> bool:
     if scope["candidates"][identity.root] != expected:
         return False
     env = {**os.environ, "GIT_INDEX_FILE": scope["indices"][identity.root]}
-    checked = subprocess.run(["git", "-C", str(identity.root), *_STAT_FLAGS, "diff", "--quiet", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty"],
-                             env=env, capture_output=True, check=False)
-    if checked.returncode not in {0, 1}:
+    checked = subprocess.run(
+        ["git", "-C", str(identity.root), *_STAT_FLAGS, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal", "--ignore-submodules=dirty"],
+        env=env, capture_output=True, check=False,
+    )
+    if checked.returncode != 0:
         raise OSError(checked.stderr.decode("utf-8", "replace"))
-    return checked.returncode == 0 and not _git(identity, "ls-files", "--others", "--exclude-standard", "-z", env=env)
+    return all(entry[1:2] == b" " for entry in checked.stdout.split(b"\0") if entry)
 
 
 def _paths(identity: RepoIdentity, *args: str) -> list[str]:

@@ -108,10 +108,10 @@ def _opening_message() -> str | None:
         return None
     opening, relocated = None, None
     try:
-        with open(log, encoding="utf-8") as lines:
+        with open(log, "rb") as lines:
             for line in lines:
-                if '"item_completed"' not in line or (
-                    '"UserMessage"' not in line and "begin" not in line and "codex-relocate" not in line
+                if b'"item_completed"' not in line or (
+                    b'"UserMessage"' not in line and b"begin" not in line and b"codex-relocate" not in line
                 ):
                     continue
                 record = json.loads(line)
@@ -151,7 +151,6 @@ def _sync_lead_turns(identity: RepoIdentity, state: JsonObject) -> JsonObject:
     cwd = str(mark.get("cwd") or "") if bound else ""
     active, relocated = bound, None
     lines_out: list[str] = []
-    ids_out: list[str] = []
     try:
         created = int(datetime.fromisoformat(str(state["createdAt"])).timestamp())
         with log.open("rb") as handle:
@@ -185,11 +184,9 @@ def _sync_lead_turns(identity: RepoIdentity, state: JsonObject) -> JsonObject:
                 if kind == "UserMessage":
                     text = "".join(str(part.get("text", "")) for part in item.get("content", ()) if part.get("type") == "text")
                     if active and text and text != relocated:
-                        item_id = str(item.get("id") or offset)
-                        for idx, part in enumerate(text.splitlines()):
+                        for part in text.splitlines():
                             if part.strip():
                                 lines_out.append("> " + part)
-                                ids_out.append(f"{item_id}:{idx}")
                     relocated = None
                 elif kind == "CommandExecution":
                     ok = item.get("exit_code") == 0
@@ -215,7 +212,6 @@ def _sync_lead_turns(identity: RepoIdentity, state: JsonObject) -> JsonObject:
                     active = root == identity.root and ws.safe_slug(task.slug) == state["slug"]
                     if not active:
                         lines_out.clear()
-                        ids_out.clear()
                     else:
                         bound = True
     except (OSError, UnicodeError, ValueError, AttributeError, TypeError):
@@ -225,7 +221,7 @@ def _sync_lead_turns(identity: RepoIdentity, state: JsonObject) -> JsonObject:
         if cursor != mark:
             atomic_write_json(cache, cursor)
     if lines_out:
-        ws.add_user_lines(identity, lines_out, ids=ids_out)
+        ws.add_user_lines(identity, lines_out)
         return bound_state(identity)
     return state
 
@@ -314,23 +310,16 @@ def _next(identity: RepoIdentity, values: list[str], *, chained: bool = False) -
     if lines:
         ws.add_user_lines(identity, lines)
         state = bound_state(identity)
-    action = state["nextAction"]
-    if action == "edit":  # empty diff: defer Forge and preflight until a real diff exists
-        _emit_json(ws.reply(identity, state))
-        return 0
-    if action == "repo-context-forge":  # full-risk bootstrap prints the packet; the pass's next step follows it
+    if state["nextAction"] == "repo-context-forge":  # the bootstrap prints the packet; the pass's next step follows it
         if code := subprocess.run(ws.context_command(identity, state), check=False).returncode:
             return code
-    elif action == "approve" and folder_text(identity, "manifest").strip():  # low-risk AST path: judge lead's folder on original with no preflight advisor
-        state = ws.approve_low_risk(identity)
-        action = state["nextAction"]
-    if action in ("tdd", "final-review") and state.get("approval"):
+    elif state.get("approval"):
         # a failing probe the look left is the lead's: it is not judged again before the lead's edit
         state, details = _advance(identity) if not chained or (state.get("judged") or {}).get("green") else (state, {})
         if state["nextAction"] != "final-review" or chained and ws.fresh_look(state) is None:
             _emit_json(ws.reply(identity, state, **details))
             return 0
-    elif action == "preflight" and folder_text(identity, "contract.md").strip():
+    elif folder_text(identity, "contract.md").strip():
         return state
     state = bound_state(identity)
     if state["nextAction"] == "final-review" or state["nextAction"] == "preflight" and folder_text(identity, "contract.md").strip():
@@ -408,8 +397,6 @@ def main(argv: list[str] | None = None, *, evidence_file: bool = False, from_too
                     state = _sync_lead_turns(identity, bound_state(identity))
                     if not state.get("approval"):
                         raise WorkflowError(f"nothing is approved yet to dispute: {ws._sentence(identity, state)}")
-                    if not state.get("final") and (state.get("approval") or {}).get("route") == "low":
-                        raise WorkflowError("low-risk approval has no preflight advisor to dispute; edit probes in place")
                     restore_floor(identity, state.get("floorFolder"))  # the author is asked about its own floor, never the lead's edit of it
                     if (prior := ws.standing_dispute(identity, state, final=bool(state.get("final")))) is not None:
                         sys.stdout.write(prior.strip() + "\n" + json.dumps(ws.reply(identity, state), sort_keys=True) + "\n")
@@ -425,9 +412,6 @@ def main(argv: list[str] | None = None, *, evidence_file: bool = False, from_too
                         return _dispatch(args, evidence_file=evidence_file)
                     identity = resolve_repo_identity(args.repo)
                     state = ws.begin(identity, args.slug, _intent(args))
-                    if state["nextAction"] == "edit":
-                        _emit_json(ws.reply(identity, state))
-                        return 0
                     if args.repo != "." and os.getcwd() != identity.root:
                         identity = resolve_repo_identity(".")
                     state = _next(identity, [])
