@@ -63,12 +63,17 @@ class RetentionApplyResult:
 def _canonical(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 def _logical_id(prefix: str, workflow_id: str, kind: str, document: object) -> str:
-    return f"{prefix}-{hashlib.sha256('\0'.join((workflow_id, kind, _canonical(document))).encode('utf-8')).hexdigest()[:32]}"
+    return _encoded_id(prefix, workflow_id, kind, _canonical(document))
+def _encoded_id(prefix: str, workflow_id: str, kind: str, text: str) -> str:
+    return f"{prefix}-{hashlib.sha256('\0'.join((workflow_id, kind, text)).encode('utf-8')).hexdigest()[:32]}"
 def _ledger_write(prefix: str, workflow_id: str, kind: str, document: object, *, schema_version: int = 1, recorded_at: str | None = None) -> _LedgerWrite:
     return _LedgerWrite(_logical_id(prefix, workflow_id, kind, document), workflow_id, kind, schema_version, recorded_at or utc_timestamp(), document)
 evidence_write = partial(_ledger_write, "evidence")
 def _store_exists(identity: RepoIdentity) -> bool:
-    return (state_root(create=False) / identity.key / DATABASE_NAME).exists()
+    try:
+        return (state_root(create=False) / identity.key / DATABASE_NAME).stat().st_size > 0
+    except FileNotFoundError:
+        return False
 def _private_sidecars(path: Path) -> None:
     for suffix in ("", "-journal", "-wal", "-shm"):
         try:
@@ -87,11 +92,9 @@ def _open_connection(path: Path, *, read_only: bool) -> sqlite3.Connection:
         target, uri=True, timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None
     )
     connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    connection.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
     if not read_only:
-        connection.execute("PRAGMA journal_mode = DELETE")
-        connection.execute("PRAGMA synchronous = FULL")
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA synchronous = NORMAL")
     return connection
 @contextlib.contextmanager
 def _path_connection(path: Path, *, read_only: bool) -> Iterator[sqlite3.Connection]:
@@ -108,19 +111,24 @@ def _path_connection(path: Path, *, read_only: bool) -> Iterator[sqlite3.Connect
             os.umask(previous_umask)
             _private_sidecars(path)
 @contextlib.contextmanager
-def _connection(identity: RepoIdentity) -> Iterator[sqlite3.Connection]:
+def _connection(identity: RepoIdentity, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
     try:
-        path = repo_state_dir(identity) / DATABASE_NAME
-        descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-        os.close(descriptor)
-        path.chmod(0o600)
+        path = state_root(create=False) / identity.key / DATABASE_NAME
+        if not read_only:
+            path = repo_state_dir(identity) / DATABASE_NAME
+            if not path.exists():
+                path.touch(mode=0o600)
+            elif path.stat().st_mode & 0o077:
+                path.chmod(0o600)
+        with _path_connection(path, read_only=read_only) as connection:
+            if not read_only and not connection.execute("SELECT 1 FROM sqlite_master WHERE name='ledger_metadata'").fetchone():
+                connection.execute("PRAGMA page_size = 1024")
+                connection.execute("PRAGMA journal_mode = WAL")
+                _schema(connection)
+            _ensure_authority(connection, identity, read_only=read_only)
+            yield connection
     except OSError as exc:
         raise LedgerError(f"workflow database failure: {exc}") from exc
-    try:
-        with _path_connection(path, read_only=False) as connection:
-            _schema(connection)
-            _ensure_authority(connection, identity)
-            yield connection
     except sqlite3.OperationalError as exc:
         _raise_operational(exc)
     except sqlite3.DatabaseError as exc:
@@ -165,6 +173,7 @@ def _schema(connection: sqlite3.Connection) -> None:
             evidence_id TEXT NOT NULL REFERENCES evidence(evidence_id) ON DELETE RESTRICT,
             PRIMARY KEY(event_id, evidence_id)
         );
+        CREATE INDEX IF NOT EXISTS workflow_activations ON workflow_events(event_id) WHERE activates_workflow = 1;
         CREATE INDEX IF NOT EXISTS workflow_events_by_workflow
             ON workflow_events(workflow_id, event_id);
         CREATE INDEX IF NOT EXISTS evidence_by_workflow
@@ -184,17 +193,22 @@ def _metadata(connection: sqlite3.Connection, key: str) -> str | None:
 def _validate_state_identity(identity: RepoIdentity, state: JsonObject) -> None:
     if state.get("repo") != identity.as_dict():
         raise LedgerError("canonical workflow state repository identity does not match this checkout")
-def _ensure_authority(connection: sqlite3.Connection, identity: RepoIdentity) -> None:
-    """Stamp a new ledger with its format and repository identity, or check an existing one's; only stamping writes."""
-    if _metadata(connection, "format") is None:
+def _ensure_authority(connection: sqlite3.Connection, identity: RepoIdentity, *, read_only: bool) -> None:
+    """Read the immutable ownership stamp in one query. Only writers can initialize it."""
+    meta = dict(connection.execute("SELECT key, value FROM ledger_metadata"))
+    if not read_only and "format" not in meta:
         _begin_write(connection)
-        if _metadata(connection, "format") is None:  # a racing opener may have stamped it
+        if _metadata(connection, "format") is None:
             connection.executemany("INSERT INTO ledger_metadata(key, value) VALUES (?, ?)", (
                 ("repo_key", identity.key), ("repo_root", str(identity.root)), ("authority", AUTHORITY), ("format", LEDGER_FORMAT)))
         connection.commit()
-    if (stamped := _metadata(connection, "format")) != LEDGER_FORMAT:
+        meta = dict(connection.execute("SELECT key, value FROM ledger_metadata"))
+    if "format" not in meta and meta.keys() & {"repo_root", "repo_key", "authority"}:
+        # Preserve the existing duplicate-stamp diagnostic without attempting a write on read.
+        raise LedgerError("workflow database failure: UNIQUE constraint failed: ledger_metadata.key")
+    if (stamped := meta.get("format")) != LEDGER_FORMAT:
         raise LedgerError(f"workflow ledger format v{stamped} belongs to the workflow that wrote it; this workflow reads v{LEDGER_FORMAT}")
-    if (_metadata(connection, "repo_key"), _metadata(connection, "repo_root")) != (identity.key, str(identity.root)):
+    if (meta.get("repo_key"), meta.get("repo_root")) != (identity.key, str(identity.root)):
         raise LedgerError("workflow database repository identity does not match this checkout")
 def _insert_workflow(connection: sqlite3.Connection, identity: RepoIdentity, state: JsonObject) -> None:
     _validate_state_identity(identity, state)
@@ -216,11 +230,13 @@ def _part_holders(document: JsonObject) -> Iterator[tuple[JsonObject, str]]:
             yield holder, path[-1]
 def _insert_evidence(connection: sqlite3.Connection, writes: Sequence[EvidenceWrite]) -> None:
     for write in writes:
-        stored = json.loads(_canonical(write.document))
-        for holder, key in _part_holders(stored):
+        if connection.execute("SELECT 1 FROM evidence WHERE evidence_id=?", (write.evidence_id,)).fetchone():
+            continue
+        stored = write.document.copy() if isinstance(write.document, dict) else write.document
+        for holder, key in _part_holders(stored) if isinstance(stored, dict) else ():
             if not isinstance(holder[key], list):
                 continue
-            parts = [(_logical_id("part", write.workflow_id, "part", value), _canonical(value)) for value in holder[key]]
+            parts = [(_encoded_id("part", write.workflow_id, "part", text), text) for text in map(_canonical, holder[key])]
             connection.executemany(
                 """INSERT INTO evidence_parts(part_id, workflow_id, part_json) VALUES (?, ?, ?)
                    ON CONFLICT(part_id) DO NOTHING""",
@@ -348,14 +364,14 @@ def mutation(
 def read_active(identity: RepoIdentity) -> JsonObject | None:
     if not _store_exists(identity):
         return None
-    with _connection(identity) as connection:
+    with _connection(identity, read_only=True) as connection:
         state = _active(connection)
         if state is not None:
             _validate_state_identity(identity, state)
         return state
 def read_evidence(identity: RepoIdentity, evidence_id: str) -> JsonObject | None:
     if _store_exists(identity):
-        with _connection(identity) as connection:
+        with _connection(identity, read_only=True) as connection:
             row = connection.execute(
                 """SELECT evidence_id, workflow_id, kind, schema_version, recorded_at, document_json
                    FROM evidence WHERE evidence_id = ?""",
@@ -376,17 +392,21 @@ def read_evidence(identity: RepoIdentity, evidence_id: str) -> JsonObject | None
 def history(identity: RepoIdentity, workflow_id: str | None = None) -> JsonObject:
     if not _store_exists(identity):
         return {"events": []}
-    with _connection(identity) as connection:
+    with _connection(identity, read_only=True) as connection:
         where = "WHERE workflow_id = ?" if workflow_id else ""
         params: tuple[object, ...] = (workflow_id,) if workflow_id else ()
         events = []
         for row in connection.execute(
             f"""SELECT event_id, workflow_id, kind, recorded_at, state_schema_version,
-                       policy_version, activates_workflow
-                FROM workflow_events {where} ORDER BY event_id""",
+                       policy_version, activates_workflow, evidence_id
+                FROM workflow_events LEFT JOIN event_evidence USING (event_id)
+                {where} ORDER BY event_id, evidence_id""",
             params,
-        ).fetchall():
+        ):
             event_id = int(row["event_id"])
+            if events and events[-1]["eventId"] == event_id:
+                events[-1]["evidenceIds"].append(row["evidence_id"])
+                continue
             events.append({
                 "eventId": event_id,
                 "workflowId": str(row["workflow_id"]),
@@ -395,8 +415,7 @@ def history(identity: RepoIdentity, workflow_id: str | None = None) -> JsonObjec
                 "stateSchemaVersion": int(row["state_schema_version"]),
                 "policyVersion": int(row["policy_version"]),
                 "activatesWorkflow": bool(row["activates_workflow"]),
-                "evidenceIds": [str(item[0]) for item in connection.execute(
-                    "SELECT evidence_id FROM event_evidence WHERE event_id = ? ORDER BY evidence_id", (event_id,))],
+                "evidenceIds": [] if row["evidence_id"] is None else [row["evidence_id"]],
             })
         return {"events": events}
 def _retention_inventory_connection(
