@@ -5,6 +5,7 @@ import contextlib
 from contextvars import ContextVar
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -19,6 +20,7 @@ from . import codex_home as codex_home, secure_dir, state_root  # codex_home: re
 
 DOC_SUFFIXES = {".md", ".markdown", ".rst", ".adoc"}
 SCRATCH_PARTS = {"scratchpad", ".scratch", ".gitnexus"}
+_STAT_FLAGS = ("-c", "core.trustctime=true", "-c", "core.checkStat=default")
 _EXECUTION = ContextVar("comparison_execution", default=None)
 
 
@@ -167,30 +169,68 @@ def read_blobs(repo: Path, objects: list[str]) -> dict[str, str | None]:
                 for oid in dict.fromkeys(objects)}
 
 
+def _save_scratch_index(source: Path, target: Path) -> None:
+    """Atomically publish the stat-carrying scratch index without fsync overhead; readers see a whole file or nothing."""
+    try:
+        secure_dir(target.parent)
+        descriptor, name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
+        temporary = Path(name)
+        try:
+            os.fchmod(descriptor, 0o600)
+            st = source.stat()
+            with os.fdopen(descriptor, "wb") as dst, source.open("rb") as src:
+                shutil.copyfileobj(src, dst, 65536)
+            os.utime(temporary, ns=(st.st_atime_ns, st.st_mtime_ns))
+            os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _write_candidate_tree(identity: RepoIdentity) -> str:
     handle = tempfile.NamedTemporaryFile(prefix="workflow-candidate-index-", delete=False)
     handle.close()
+    index_path = Path(handle.name)
     scope = _EXECUTION.get()
     if scope is not None:
-        scope["resources"].callback(Path(handle.name).unlink, missing_ok=True)
+        scope["resources"].callback(index_path.unlink, missing_ok=True)
+    cached = repo_state_dir(identity) / "scratch-index"
+    seeded = False
+    try:
+        if cached.is_file() and cached.stat().st_size > 0:
+            shutil.copy2(cached, index_path)
+            seeded = True
+    except OSError:
+        index_path.unlink(missing_ok=True)
     env = {"GIT_INDEX_FILE": handle.name}
     step = "read-tree"
     try:
-        try:
-            _git(identity, "read-tree", "HEAD", env=env)
-        except RuntimeError:
-            # Normal HEAD needs no existence probe. Preserve the empty seed
-            # fallback for unresolvable HEAD; a valid HEAD's seed failure refuses.
+        if seeded:
             try:
-                _git(identity, "rev-parse", "--verify", "HEAD^{commit}")
+                # -m keeps cached stat entries for files unchanged from HEAD while dropping non-HEAD paths
+                # (so changed .gitignore rules drop newly ignored untracked files cleanly).
+                _git(identity, *_STAT_FLAGS, "read-tree", "-m", "HEAD", env=env)
             except RuntimeError:
-                _git(identity, "read-tree", "--empty", env=env)
-            else:
-                raise
+                index_path.unlink(missing_ok=True)
+                seeded = False
+        if not seeded:
+            try:
+                _git(identity, "read-tree", "HEAD", env=env)
+            except RuntimeError:
+                # Normal HEAD needs no existence probe. Preserve the empty seed
+                # fallback for unresolvable HEAD; a valid HEAD's seed failure refuses.
+                try:
+                    _git(identity, "rev-parse", "--verify", "HEAD^{commit}")
+                except RuntimeError:
+                    _git(identity, "read-tree", "--empty", env=env)
+                else:
+                    raise
         step = "add"
-        _git(identity, "add", "-A", ".", env=env)
+        _git(identity, *_STAT_FLAGS, "add", "-A", ".", env=env)
         step = "write-tree"
         tree = _git(identity, "write-tree", env=env).decode("utf-8").strip()
+        _save_scratch_index(index_path, cached)
         if scope is not None:
             scope.setdefault("indices", {})[identity.root] = handle.name
         return tree
@@ -198,7 +238,7 @@ def _write_candidate_tree(identity: RepoIdentity) -> str:
         raise OSError(f"candidate capture failed at git {step}: {exc}") from exc
     finally:
         if scope is None:
-            Path(handle.name).unlink(missing_ok=True)
+            index_path.unlink(missing_ok=True)
 
 
 @comparison_scope()
@@ -224,7 +264,7 @@ def _candidate_matches(identity: RepoIdentity, expected: str) -> bool:
     if scope["candidates"][identity.root] != expected:
         return False
     env = {**os.environ, "GIT_INDEX_FILE": scope["indices"][identity.root]}
-    checked = subprocess.run(["git", "-C", str(identity.root), "diff", "--quiet", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty"],
+    checked = subprocess.run(["git", "-C", str(identity.root), *_STAT_FLAGS, "diff", "--quiet", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty"],
                              env=env, capture_output=True, check=False)
     if checked.returncode not in {0, 1}:
         raise OSError(checked.stderr.decode("utf-8", "replace"))
