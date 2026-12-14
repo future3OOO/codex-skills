@@ -299,7 +299,17 @@ def _consult(identity: RepoIdentity, state: JsonObject, final: bool, dispute: st
     return subprocess.run(command + ([] if dispute is None else [f"--dispute={dispute}"]), check=False).returncode
 
 
-def _next(identity: RepoIdentity, values: list[str], *, chained: bool = False) -> int | JsonObject:
+def _begin_with_rubric(identity: RepoIdentity, args: argparse.Namespace) -> tuple[JsonObject, JsonObject]:
+    """Start or resume a pass, attaching the single compact installed code-quality rubric once on a new workflowId."""
+    before = read_workflow(identity) or {}
+    state = ws.begin(identity, args.slug, _intent(args))
+    if before.get("workflowId") == state.get("workflowId"):
+        return state, {}
+    rubric = (ws.SKILLS / "code-quality" / "SKILL.md").read_text(encoding="utf-8").split("---\n", 2)[-1].strip()
+    return state, {"rubric": rubric}
+
+
+def _next(identity: RepoIdentity, values: list[str], *, chained: bool = False, extra: JsonObject | None = None) -> int | JsonObject:
     """The pass's next step, to its end: the context bootstrap, the judgment of every probe with the quality gate
     once it is green, or the state a consult starts from. After `--`, the user's later instructions, each line
     verbatim after `> `, are kept for every consult. `chained`, after a final consult, it takes the step that consult
@@ -316,7 +326,7 @@ def _next(identity: RepoIdentity, values: list[str], *, chained: bool = False) -
         state = bound_state(identity)
     action = state["nextAction"]
     if action == "edit":  # empty diff: defer Forge and preflight until a real diff exists
-        _emit_json(ws.reply(identity, state))
+        _emit_json(ws.reply(identity, state, **(extra or {})))
         return 0
     if action == "repo-context-forge":  # full-risk bootstrap prints the packet; the pass's next step follows it
         if code := subprocess.run(ws.context_command(identity, state), check=False).returncode:
@@ -328,14 +338,14 @@ def _next(identity: RepoIdentity, values: list[str], *, chained: bool = False) -
         # a failing probe the look left is the lead's: it is not judged again before the lead's edit
         state, details = _advance(identity) if not chained or (state.get("judged") or {}).get("green") else (state, {})
         if state["nextAction"] != "final-review" or chained and ws.fresh_look(state) is None:
-            _emit_json(ws.reply(identity, state, **details))
+            _emit_json(ws.reply(identity, state, **(extra or {}), **details))
             return 0
     elif action == "preflight" and folder_text(identity, "contract.md").strip():
         return state
     state = bound_state(identity)
     if state["nextAction"] == "final-review" or state["nextAction"] == "preflight" and folder_text(identity, "contract.md").strip():
         return state
-    _emit_json(ws.reply(identity, state))
+    _emit_json(ws.reply(identity, state, **(extra or {})))
     return 0
 
 
@@ -355,7 +365,8 @@ def _dispatch(args: argparse.Namespace, *, evidence_file: bool = False) -> int:
     identity = resolve_repo_identity(args.repo)
     fields = set(" ".join(args.fields).replace(",", " ").split()) if getattr(args, "fields", None) else None
     if args.command == "begin":
-        _emit_json(ws.reply(identity, ws.begin(identity, args.slug, _intent(args))))
+        state, extra = _begin_with_rubric(identity, args)
+        _emit_json(ws.reply(identity, state, **extra))
     elif args.command == "status":
         state = _require_state(read_workflow(identity))
         ws._require_instance(state, args.slug, args.workflow_id)
@@ -424,13 +435,13 @@ def main(argv: list[str] | None = None, *, evidence_file: bool = False, from_too
                     if not (from_tool and args.command == "begin"):
                         return _dispatch(args, evidence_file=evidence_file)
                     identity = resolve_repo_identity(args.repo)
-                    state = ws.begin(identity, args.slug, _intent(args))
+                    state, extra = _begin_with_rubric(identity, args)
                     if state["nextAction"] == "edit":
-                        _emit_json(ws.reply(identity, state))
+                        _emit_json(ws.reply(identity, state, **extra))
                         return 0
                     if args.repo != "." and os.getcwd() != identity.root:
                         identity = resolve_repo_identity(".")
-                    state = _next(identity, [])
+                    state = _next(identity, [], extra=extra)
             if isinstance(state, int):
                 return state
             final = bool(state.get("final")) or dispute is None and state.get("nextAction") == "final-review"

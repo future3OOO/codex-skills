@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import select
 import shlex
 import signal
 import subprocess
@@ -110,19 +112,37 @@ def run(
 
 
 def _group_exits_by(process: subprocess.Popen[bytes], deadline: float, cancel: threading.Event | None = None) -> bool:
-    """Reap the leader, then wait for its whole group, bounded by the deadline."""
-    while True:
-        if cancel is not None and cancel.is_set():
-            return False
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return False
-        try:
-            process.wait(timeout=min(remaining, GROUP_POLL_SECONDS) if cancel is not None else remaining)
-            break
-        except subprocess.TimeoutExpired:
-            if cancel is None:
+    """Reap the leader once the kernel reports its exit, then wait for its whole group, bounded by the deadline."""
+    descriptor = None
+    try:
+        while True:
+            if cancel is not None and cancel.is_set():
                 return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if process.returncode is not None:
+                break
+            span = min(remaining, GROUP_POLL_SECONDS) if cancel is not None else remaining
+            if descriptor is None:
+                exited = select.poll()
+                try:
+                    descriptor = os.pidfd_open(process.pid)
+                except (AttributeError, OSError):
+                    try:
+                        process.wait(timeout=span)
+                    except subprocess.TimeoutExpired:
+                        if cancel is None:
+                            return False
+                        continue
+                    break
+                exited.register(descriptor, select.POLLIN)
+            if exited.poll(None if span == math.inf else min(span * 1000, 2**31 - 1)):
+                process.wait()
+                break
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
     step = 0
     while os.name == "posix":
         try:

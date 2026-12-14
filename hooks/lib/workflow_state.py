@@ -688,6 +688,8 @@ def package(identity: RepoIdentity, role: str, directory: str, *, dispute: str |
                                 | {"open": entry in opened} for entry in state.get("findings", ())])
     elif dispute is not None:
         values["diff"] = _folder_diff(identity, approved, folder)
+        if (judged := state.get("judged") or {}).get("failing"):
+            values["probes"] = {"probes": judged["failing"], "cost": judged.get("cost")}
     result["channels"] = []
     Path(directory).mkdir(parents=True, exist_ok=True)
     for position, (name, description) in enumerate(CHANNELS):
@@ -775,9 +777,9 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
                           "question(s) are asked: give the repair, or record fix-before-commit")
         if word == "fix-before-commit" and not (failing or asks):
             errors.append(f"{word} names what is unmet: a probe that fails on the reviewed tree or a decision question")
-        if word == "fix-before-commit" and failing and repair is None and not asks:
-            errors.append(f"{len(failing)} probe(s) fail on the reviewed tree with no repair: give one cumulative diff that makes every probe pass, "
-                          "or ask a decision question when a concrete blocker needs the user's decision or cannot be repaired safely")
+        if word == "fix-before-commit" and failing and repair is None:  # a question never waives a failing probe's repair
+            errors.append(f"{len(failing)} probe(s) fail on the reviewed tree with no repair: give one cumulative diff that makes every probe pass; "
+                          "a decision question is for a blocker no recorded probe shows, and does not stand in for this repair")
         if errors:
             raise ValueError("; ".join(dict.fromkeys(errors)))
         listed = {command for _, command in manifest_lines(identity)[0]}

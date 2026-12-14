@@ -36,7 +36,8 @@ OUTPUT_KEPT = 4000  # characters of a run's output a judgment keeps; a failing r
 NAMES_NONE = f"names no file in {FOLDER}/: a change probe runs the same probe code on both versions"
 _MANIFEST = re.compile(r"(change|kept|floor):\s*(\S.*)")
 _COST_VALUE = re.compile(rb"([^\s]+)(?:\s+([A-Za-z][A-Za-z0-9_/-]*))?")
-_TIME_UNITS = frozenset({"s", "sec", "secs", "second", "seconds", "ms", "msec", "us", "usec", "ns", "nsec"})
+_SIZE_UNITS = frozenset({"b", "byte", "bytes", "kb", "kib", "mb", "mib", "gb", "gib", "stdoutbytes", "stderrbytes", "outputbytes"})
+_DIAGNOSTIC_UNITS = frozenset({"s", "sec", "secs", "second", "seconds", "ms", "msec", "us", "usec", "ns", "nsec"})
 
 
 class Unstartable(WorkflowError):
@@ -427,10 +428,10 @@ def _after(previous, identity, state, command, timeout, environment, cancel, mem
             _EXECUTION.reset(token)
 
 
-_CPU_SUPERVISOR = '''import ctypes,json,os,re,signal,sys,time
+_CPU_SUPERVISOR = '''import _signal as signal,ctypes,os,sys,time
 if ctypes.CDLL(None,use_errno=True).prctl(36,1,0,0,0):
     raise OSError(ctypes.get_errno(),"cannot supervise case descendants")
-ctrl=int(sys.argv[1]);share=int(sys.argv[2]);over=0;session=re.compile(sys.argv[3])
+ctrl=int(sys.argv[1]);share=int(sys.argv[2]);over=0;session=sys.argv[3]
 pid=os.fork()
 if pid==0:
     os.close(ctrl)
@@ -457,22 +458,33 @@ def charged(pids,*sources):
             except (FileNotFoundError,ProcessLookupError): pass
             break
     return total*1024
-def logging(pids):
+def check_session(pids,started):
+    global session
     for child in pids:
         try: descriptors=os.listdir(f"/proc/{child}/fd")
         except OSError: continue
         for descriptor in descriptors:
+            try: path=os.readlink(f"/proc/{child}/fd/{descriptor}")
+            except OSError: continue
+            if "/sessions/" not in path: continue
+            if isinstance(session,str):
+                before=time.monotonic()
+                import re
+                session=re.compile(session)
+                started+=time.monotonic()-before
+            if not session.search(path): continue
             try:
-                if session.search(os.readlink(f"/proc/{child}/fd/{descriptor}")):
-                    with open(f"/proc/{child}/fdinfo/{descriptor}") as handle: flags=int(handle.read().split("flags:",1)[1].split()[0],8)
-                    if flags&os.O_ACCMODE!=os.O_RDONLY: return True
+                with open(f"/proc/{child}/fdinfo/{descriptor}") as handle: flags=int(handle.read().split("flags:",1)[1].split()[0],8)
             except (OSError,IndexError,ValueError): continue
+            if flags&os.O_ACCMODE!=os.O_RDONLY:
+                os.write(ctrl,b"S\\n");session=None
+                return started
+    return started
 def check(signum,frame):
-    global over,session
+    global over
     started=time.monotonic()
     pids=owned()
-    if session and logging(pids):
-        os.write(ctrl,b"S\\n");session=None
+    if session: started=check_session(pids,started)
     if not over and charged(pids,cheap)>share and (used:=charged(pids,("smaps_rollup",("Pss_Anon:","SwapPss:")),cheap))>share: over=used
     for child in pids if over else ():
         try: os.kill(child,signal.SIGKILL)
@@ -487,7 +499,7 @@ while True:
     cpu+=usage.ru_utime+usage.ru_stime
     if child==pid: status=os.waitstatus_to_exitcode(result)
 signal.setitimer(signal.ITIMER_REAL,0)
-os.write(ctrl,json.dumps([cpu,over]).encode()+b"\\n")
+os.write(ctrl,b"[%r,%d]\\n"%(cpu,over))
 os.close(ctrl)
 if status<0:
     if status!=-signal.SIGKILL: signal.signal(-status,signal.SIG_DFL)
@@ -809,24 +821,15 @@ def verdict(kind: str, original: JsonObject, tree: JsonObject) -> JsonObject:
                 + ("original" if "result" in original else "candidate") + ": print what both versions keep before asserting what changes"}
     if "result" in original and (found := _difference(original["result"], tree["result"])):
         return {"verdict": "fail", "version": "candidate", "why": "WORKFLOW_RESULT differs at " + found}
+    if (kind == "floor" and "cost" in original and "cost" in tree
+            and str(original.get("costUnit") or "").lower() != str(tree.get("costUnit") or "").lower()):
+        return {"verdict": "fail", "version": "candidate", "why": "WORKFLOW_COST unit changed between original and candidate"}
     return {"verdict": "pass"}
 
 
 def _format_count(value: float, unit: str = "") -> str:
     shown = f"{int(value):,}" if value.is_integer() else f"{value:.4g}"
     return f"{shown} {unit}" if unit else shown
-
-
-def _timing_locked(held: JsonObject | None) -> bool:
-    return (
-        bool(held)
-        and held.get("outcome") == "failed"
-        and isinstance(held.get("exitCode"), int)
-        and 0 < held["exitCode"] < 128
-        and not held.get("timedOut")
-        and not held.get("protocolError")
-        and str(held.get("costUnit") or "").lower() in _TIME_UNITS
-    )
 
 
 def _cost(rows: list[JsonObject]) -> JsonObject:
@@ -838,7 +841,16 @@ def _cost(rows: list[JsonObject]) -> JsonObject:
         arms = row["arms"]
         pair = tuple(arm["cost"] for arm in arms)
         units = tuple(str(arm.get("costUnit") or "") for arm in arms)
-        summary = f"original {_format_count(pair[0], units[0])}, now {_format_count(pair[1], units[1])}" + (f" ({pair[0] / pair[1]:.3g}x)" if pair[1] else "")
+        low_units = tuple(u.lower() for u in units)
+        if low_units[0] != low_units[1]:
+            suffix = ""
+        elif low_units[0] in _SIZE_UNITS or low_units[0].endswith("bytes"):
+            suffix = " (size, not speed)"
+        elif low_units[0] in _DIAGNOSTIC_UNITS:
+            suffix = " (diagnostic)"
+        else:
+            suffix = f" ({pair[0] / pair[1]:.3g}x work)" if pair[1] else ""
+        summary = f"original {_format_count(pair[0], units[0])}, now {_format_count(pair[1], units[1])}" + suffix
         return f"{row['command']}: {summary}" if len(measured) > 1 else summary
     return {"line": "; ".join(map(format_row, measured))}
 
@@ -860,8 +872,7 @@ def _keep_finished(path: Path, pending: dict, folder: str, returned: list) -> No
 def _reusable(identity: RepoIdentity, held: JsonObject | None, version: str, original: str,
               folder: str, probes: dict[str, tuple[str, str]], words: list[str]) -> bool:
     if not held or not (held["outcome"] == "passed" or held["outcome"] == "failed" and version == original):
-        if not _timing_locked(held):
-            return False
+        return False
     prev_folder = held.get("folder")
     if prev_folder == folder or not isinstance(prev_folder, str):
         return prev_folder == folder

@@ -296,8 +296,9 @@ _FINAL_BASE = (
     "Enforce the `code-quality` rubric's cost and dispute rules: reject surviving waste, benchmark-only or unsafe shortcuts, "
     f"and any weakened probe in the {FOLDER}/ diff.\n"
     "Group failures by root cause and repair in the owning module (codebase-design). " + _FOLDER +
-    "Write probes there (manifest lines added for you). For actionable, in-scope defects supply a failing probe and one cumulative verified repair diff "
-    "outside the checkout; return to the lead only with a decision question, when a concrete blocker requires a user decision or cannot be repaired safely. "
+    "Write probes there (manifest lines added for you). For actionable, in-scope defects supply a failing probe and one cumulative compatibility-preserving repair diff "
+    "outside the checkout that passes every probe and retains hard floors; if a preflight floor is provably contradicted or prescribes an inferior mechanism, replace only that disproven proxy with real caller evidence inside the same verified repair (never loosen thresholds to pass). "
+    "A question never waives repair of actionable failures—reserve decision questions strictly for genuine unresolved user authority or unsafe blockers. "
     "Record once below: claims with probe command or decision question, and the repair. "
     "Failing probes stay open; passing probes are coverage; repairs must pass all probes and apply to the checkout. "
     "Keep probes under 1 minute. `commit-ready` only with nothing open; `context-mismatch` only for identity mismatch. "
