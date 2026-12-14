@@ -275,7 +275,7 @@ def _parse_cli(raw_argv: list[str]) -> tuple[argparse.Namespace, str | None]:
     p.add_argument("--phase", choices=("", "preflight-advice", "final-review"), default="")
     p.add_argument("--budget", type=budget_int, default=600)
     p.add_argument("--provider", choices=("codex", "claude"), default=os.environ.get("CODEX_ADVISOR_PROVIDER") or os.environ.get("ADVISOR_PROVIDER") or "codex")
-    p.add_argument("--codex-model", default=os.environ.get("CODEX_ADVISOR_MODEL", "gpt-6.2-astra"))
+    p.add_argument("--codex-model", default=os.environ.get("CODEX_ADVISOR_MODEL", "gpt-6.3-astra"))
     p.add_argument("--codex-effort", default=os.environ.get("CODEX_ADVISOR_EFFORT", "xhigh"))
     p.add_argument("--cwd", default=os.getcwd())
     p.add_argument("--slug", default="")
