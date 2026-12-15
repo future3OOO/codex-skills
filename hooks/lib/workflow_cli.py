@@ -275,12 +275,12 @@ def _gate(identity: RepoIdentity, state: JsonObject) -> tuple[JsonObject, JsonOb
     return state, {"gate": recorded.get("bindingError") or "the quality gate failed: its report follows"}
 
 
-def _advance(identity: RepoIdentity) -> tuple[JsonObject, JsonObject]:
+def _advance(identity: RepoIdentity, state: JsonObject) -> tuple[JsonObject, JsonObject]:
     """Judge every probe on the candidate, then run the quality gate once that is green and no gate result describes this code."""
-    state = ws.advance(identity)
+    state = ws.advance(identity, state=state)
     judged, gate, candidate = state.get("judged") or {}, state.get("gate") or {}, active_candidate_tree(identity)
     if (state.get("nextAction") == "tdd" and judged.get("green") and judged.get("tree") == candidate
-            and judged.get("folder") == folder_tree(identity) and not (gate.get("valid") and gate.get("tree") == candidate)):
+            and not (gate.get("valid") and gate.get("tree") == candidate) and judged.get("folder") == folder_tree(identity)):
         return _gate(identity, state)
     return state, {}
 
@@ -301,51 +301,56 @@ def _consult(identity: RepoIdentity, state: JsonObject, final: bool, dispute: st
 
 def _begin_with_rubric(identity: RepoIdentity, args: argparse.Namespace) -> tuple[JsonObject, JsonObject]:
     """Start or resume a pass, attaching the single compact installed code-quality rubric once on a new workflowId."""
-    before = read_workflow(identity) or {}
-    state = ws.begin(identity, args.slug, _intent(args))
-    if before.get("workflowId") == state.get("workflowId"):
+    state, created = ws.begin_or_resume(identity, args.slug, _intent(args))
+    if not created:
         return state, {}
     rubric = (ws.SKILLS / "code-quality" / "SKILL.md").read_text(encoding="utf-8").split("---\n", 2)[-1].strip()
     return state, {"rubric": rubric}
 
 
-def _next(identity: RepoIdentity, values: list[str], *, chained: bool = False, extra: JsonObject | None = None) -> int | JsonObject:
-    """The pass's next step, to its end: the context bootstrap, the judgment of every probe with the quality gate
-    once it is green, or the state a consult starts from. After `--`, the user's later instructions, each line
-    verbatim after `> `, are kept for every consult. `chained`, after a final consult, it takes the step that consult
-    left when no decision is in it: the gate on an applied repair, and a look that starts in a new session."""
+def _next_lines(values: list[str]) -> list[str]:
     lines = [line for value in values[1:] for line in value.splitlines() if line.strip()]
     if values[:1] not in ([], ["--"]) or not all(re.match(r">(?: |$)", line) for line in lines):
         raise WorkflowError("the next step takes no options: args [] run it; after \"--\", only the user's instructions given after begin, "
                             "each line verbatim after \"> \"")
-    state = bound_state(identity)
+    return lines
+
+
+def _next(identity: RepoIdentity, lines: list[str], *, chained: bool = False, extra: JsonObject | None = None,
+          state: JsonObject | None = None, before_evidence: object = None,
+          allow_observations: bool = True) -> int | JsonObject:
+    """The pass's next step, to its end: the context bootstrap, the judgment of every probe with the quality gate
+    once it is green, or the state a consult starts from. After `--`, the user's later instructions, each line
+    verbatim after `> `, are kept for every consult. `chained`, after a final consult, it takes the step that consult
+    left when no decision is in it: the gate on an applied repair, and a look that starts in a new session."""
+    if state is None:
+        state = bound_state(identity)
+        before_evidence = (state.get("judged") or {}).get("evidence")
     if not chained:
         state = _sync_lead_turns(identity, state)
     if lines:
         ws.add_user_lines(identity, lines)
         state = bound_state(identity)
     action = state["nextAction"]
-    if action == "edit":  # empty diff: defer Forge and preflight until a real diff exists
-        _emit_json(ws.reply(identity, state, **(extra or {})))
-        return 0
+    details = {}
     if action == "repo-context-forge":  # full-risk bootstrap prints the packet; the pass's next step follows it
         if code := subprocess.run(ws.context_command(identity, state), check=False).returncode:
             return code
+        state = bound_state(identity)
     elif action == "approve" and folder_text(identity, "manifest").strip():  # low-risk AST path: judge lead's folder on original with no preflight advisor
         state = ws.approve_low_risk(identity)
         action = state["nextAction"]
     if action in ("tdd", "final-review") and state.get("approval"):
         # a failing probe the look left is the lead's: it is not judged again before the lead's edit
-        state, details = _advance(identity) if not chained or (state.get("judged") or {}).get("green") else (state, {})
-        if state["nextAction"] != "final-review" or chained and ws.fresh_look(state) is None:
-            _emit_json(ws.reply(identity, state, **(extra or {}), **details))
-            return 0
-    elif action == "preflight" and folder_text(identity, "contract.md").strip():
+        if not chained or (state.get("judged") or {}).get("green"):
+            state, details = _advance(identity, state)
+        if state["nextAction"] == "final-review" and (not chained or ws.fresh_look(state) is not None):
+            return state
+    elif state["nextAction"] == "final-review" or state["nextAction"] == "preflight" and folder_text(identity, "contract.md").strip():
         return state
-    state = bound_state(identity)
-    if state["nextAction"] == "final-review" or state["nextAction"] == "preflight" and folder_text(identity, "contract.md").strip():
-        return state
-    _emit_json(ws.reply(identity, state, **(extra or {})))
+    after_evidence = (state.get("judged") or {}).get("evidence")
+    fresh = allow_observations and bool(after_evidence and after_evidence != before_evidence)
+    _emit_json(ws.reply(identity, state, observations=fresh, just_bound=True, **(extra or {}), **details))
     return 0
 
 
@@ -366,7 +371,7 @@ def _dispatch(args: argparse.Namespace, *, evidence_file: bool = False) -> int:
     fields = set(" ".join(args.fields).replace(",", " ").split()) if getattr(args, "fields", None) else None
     if args.command == "begin":
         state, extra = _begin_with_rubric(identity, args)
-        _emit_json(ws.reply(identity, state, **extra))
+        _emit_json(ws.reply(identity, state, just_bound=True, **extra))
     elif args.command == "status":
         state = _require_state(read_workflow(identity))
         ws._require_instance(state, args.slug, args.workflow_id)
@@ -397,7 +402,7 @@ def _dispatch(args: argparse.Namespace, *, evidence_file: bool = False) -> int:
         ws.abandon(identity, None)
     elif args.command == "record":
         result = ws.record_verdict(identity, args.verdict, wd.findings_document(args.input))
-        _emit_json(ws.reply(identity, result.pop("state"), **result))
+        _emit_json(ws.reply(identity, result.pop("state"), just_bound=True, **result))
     return 0
 
 
@@ -411,14 +416,17 @@ def main(argv: list[str] | None = None, *, evidence_file: bool = False, from_too
         if first in ENTRY:
             return subprocess.run([*ENTRY[first], *values[1:]], check=False).returncode
         dispute = " ".join(values[1:]) if first == "dispute" else None
-        chained = False
+        chained, start_evidence = False, None
+        # Compare across the entire call, including any final consults it reaches.
+        allow_observations = first != "begin"
         while True:
             with interruptible(), comparison_scope():
                 identity = resolve_repo_identity(".") if dispute is not None or first == "next" or first.startswith("-") else None
                 if dispute is not None:
                     state = _sync_lead_turns(identity, bound_state(identity))
+                    start_evidence = (state.get("judged") or {}).get("evidence")
                     if not state.get("approval"):
-                        raise WorkflowError(f"nothing is approved yet to dispute: {ws._sentence(identity, state)}")
+                        raise WorkflowError(f"nothing is approved yet to dispute: {ws.reply(identity, state)['next']}")
                     if not state.get("final") and (state.get("approval") or {}).get("route") == "low":
                         raise WorkflowError("low-risk approval has no preflight advisor to dispute; edit probes in place")
                     ws.restore_active_floor(identity, state)  # the author is asked about its own floor, never the lead's edit of it
@@ -426,7 +434,12 @@ def main(argv: list[str] | None = None, *, evidence_file: bool = False, from_too
                         sys.stdout.write(prior.strip() + "\n" + json.dumps(ws.reply(identity, state), sort_keys=True) + "\n")
                         return 0
                 elif identity is not None:
-                    state = _next(identity, values[first == "next":], chained=chained)
+                    lines = _next_lines(values[first == "next":])
+                    current = bound_state(identity)
+                    if not chained:
+                        start_evidence = (current.get("judged") or {}).get("evidence")
+                    state = _next(identity, lines, chained=chained, state=current,
+                                  before_evidence=start_evidence, allow_observations=allow_observations)
                 else:
                     commands = parser()
                     if first not in next(action.choices for action in commands._actions if isinstance(action, argparse._SubParsersAction)):
@@ -441,7 +454,8 @@ def main(argv: list[str] | None = None, *, evidence_file: bool = False, from_too
                         return 0
                     if args.repo != "." and os.getcwd() != identity.root:
                         identity = resolve_repo_identity(".")
-                    state = _next(identity, [], extra=extra)
+                        state = None  # the step runs on the cwd pass, not the --repo pass
+                    state = _next(identity, [], extra=extra, state=state, allow_observations=False)
             if isinstance(state, int):
                 return state
             final = bool(state.get("final")) or dispute is None and state.get("nextAction") == "final-review"

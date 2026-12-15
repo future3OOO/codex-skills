@@ -195,6 +195,11 @@ def next_action(identity: RepoIdentity, state: JsonObject, candidate: str, folde
 
 
 def begin(identity: RepoIdentity, slug: str, intent: str = "") -> JsonObject:
+    return begin_or_resume(identity, slug, intent)[0]
+
+
+def begin_or_resume(identity: RepoIdentity, slug: str, intent: str = "") -> tuple[JsonObject, bool]:
+    """Return the live pass and whether this transaction started it."""
     normalized = safe_slug(slug)
     if normalized == "unnamed-workflow":
         raise ValueError("workflow requires a non-empty slug")
@@ -210,16 +215,16 @@ def begin(identity: RepoIdentity, slug: str, intent: str = "") -> JsonObject:
         if current.get("slug") == normalized and current.get("phase") not in ENDED and instance_id(current):
             # The same task continues: its request, approval and folder stand; a restated request joins its later lines.
             if not intent.strip() or intent in (current.get("intent"), *current.get("userLines", ())):
-                return _live(identity, current)
+                return _live(identity, current), False
             current["userLines"] = [*current.get("userLines", []), intent]
-            return _live(identity, _commit(transaction, current, "user-instructions"))
+            return _live(identity, _commit(transaction, current, "user-instructions")), False
         previous = instance_id(current)
         transaction.append(state, "begin", activate=True)
     if previous:
         _discard_execution_tree(identity, previous)
     new_folder(identity, previous)  # the folder belongs to one pass: an earlier one is stored with the pass that wrote it
     _EXECUTION.get()["candidates"].pop(identity.root, None)
-    return _live(identity, state)
+    return _live(identity, state), True
 
 
 def _commit_oid(identity: RepoIdentity, ref: str = "HEAD") -> str | None:
@@ -504,10 +509,12 @@ def restore_active_floor(identity: RepoIdentity, state: JsonObject) -> None:
 
 
 @comparison_scope()
-def advance(identity: RepoIdentity) -> JsonObject:
+def advance(identity: RepoIdentity, *, state: JsonObject | None = None) -> JsonObject:
     """The lead's run: judge the folder on the candidate and hold the result. A judgment already green on this code
-    and folder stands; any other is made again, taking each run it can from the last."""
-    state = bound_state(identity)
+    and folder stands; any other is made again, taking each run it can from the last. The CLI supplies the state
+    it just bound for this checkout in the same comparison scope."""
+    if state is None:
+        state = bound_state(identity)
     restore_active_floor(identity, state)
     candidate, judged = active_candidate_tree(identity), state.get("judged") or {}
     if not state.get("approval") or judged.get("green") and judged.get("tree") == candidate and judged.get("folder") == folder_tree(identity):
@@ -904,7 +911,7 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
             "coverage": [command for command in dict.fromkeys(probes) if rows[command]["verdict"] == "pass"]}
 
 
-def _sentence(identity: RepoIdentity, state: JsonObject) -> str:
+def _sentence(identity: RepoIdentity, state: JsonObject, *, current: bool) -> str:
     """The lead's next step in one sentence. It never names a call that would change nothing."""
     action, judged = state.get("nextAction"), state.get("judged") or {}
     again = "call the workflow tool with args []"
@@ -933,7 +940,7 @@ def _sentence(identity: RepoIdentity, state: JsonObject) -> str:
         if failing_floor and (judged.get("tree") == candidate
                               or (disputes := state.get("disputes")) and disputes[-1].get("stands") and disputes[-1].get("tree") == candidate):
             return f"The floor is unchanged — the pass is not blocked; the code must change to meet it, then {again}."
-        if judged.get("tree") == candidate and judged.get("folder") == folder_tree(identity):
+        if current:
             if not judged.get("green"):
                 return f"Edit the code or the probes in {FOLDER}/, then {again}."
             if gate.get("valid") is False and _same_code(identity, gate.get("tree"), candidate):
@@ -944,13 +951,20 @@ def _sentence(identity: RepoIdentity, state: JsonObject) -> str:
     return "Nothing is left to call: the pass is complete while this code and folder stand."
 
 
-def reply(identity: RepoIdentity, state: JsonObject, **details: object) -> JsonObject:
+def reply(identity: RepoIdentity, state: JsonObject, *, observations: bool = False, just_bound: bool = False, **details: object) -> JsonObject:
     """What a lead acts on after an operation: the next step, the probes that do not pass with the version and last
     output line of each, the cost line, the open findings."""
     judged, action = state.get("judged") or {}, state.get("nextAction")
-    result = {"nextAction": action, "next": _sentence(identity, state)}
     candidate = active_candidate_tree(identity)
-    current = judged and judged["tree"] == candidate and judged["folder"] == folder_tree(identity)
+    same_tree = bool(judged and judged["tree"] == candidate)
+    # next_action already checked both trees for a just-bound completion. Standalone replies
+    # and disputes after restoration must inspect the folder as it stands now.
+    if just_bound and action == "complete":
+        folder = judged["folder"]
+    else:
+        folder = folder_tree(identity) if same_tree or action == "complete" else None
+    current = same_tree and judged["folder"] == folder
+    result = {"nextAction": action, "next": _sentence(identity, state, current=current)}
     if current:
         result.update({key: judged[key] for key in ("probes", "cost") if key in judged})
         result.update({name: judged[key] for name, key in (("folder", "errors"), ("failing", "failing")) if judged.get(key)})
@@ -960,7 +974,7 @@ def reply(identity: RepoIdentity, state: JsonObject, **details: object) -> JsonO
     if findings := open_findings(state):
         result["findings"] = [{key: entry[key] for key in ("id", "claim", "probe", "decision") if key in entry} for entry in findings]
     if action == "complete":  # the reply that reads complete opens the lead's final report
-        approved, folder = state["approval"]["folder"], folder_tree(identity)
+        approved = state["approval"]["folder"]
         changed = [os.fsdecode(name) for name in _git(identity, "diff", "--name-only", "-z", approved, folder).split(b"\0") if name] if folder else []
         opening = [*(f"disputed: {entry['text']} Answer: {entry.get('answer', '')}"[:600] for entry in state.get("disputes", ())),
                    *([f"cost: {judged['cost']}"] if judged.get("cost") else []),
@@ -968,7 +982,7 @@ def reply(identity: RepoIdentity, state: JsonObject, **details: object) -> JsonO
         if opening:
             result["finalReportBeginsWith"] = opening
     # The resuming lead reads a bounded prefix: keep actions and open findings ahead of the evidence.
-    if current and (rows := (evidence_document(identity, judged.get("evidence")) or {}).get("rows")):
+    if observations and current and (rows := (evidence_document(identity, judged.get("evidence")) or {}).get("rows")):
         result["observations"] = _probe_views(rows)
     return {**result, **details}
 
@@ -991,7 +1005,7 @@ def summary(identity: RepoIdentity, slug=None, workflow_id=None) -> str:
     if state is None:
         return "Workflow state unavailable; do not infer that any workflow step passed."
     _require_instance(state, slug, workflow_id)
-    lines = reply(identity, state)
+    lines = reply(identity, state, just_bound=True)
     text = (f"Active workflow: slug={state.get('slug')} workflowId={state.get('workflowId')} next={state.get('nextAction') or state.get('phase')}.\n"
             + "".join(f"{key}: {value if isinstance(value, str) else json.dumps(value)}\n" for key, value in lines.items() if key != "nextAction")
             + "Missing state is pending, never success.")

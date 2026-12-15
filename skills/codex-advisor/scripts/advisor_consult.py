@@ -270,8 +270,10 @@ _PREFLIGHT = (
     "Bind kept outputs through the printed `WORKFLOW_RESULT=<JSON>` the engine compares, with no stored copy of original outputs. "
     "In a `change:` probe assert only what changes; keep every other check where the original runs it at approval. "
     "For every guard, branch or value the design deletes or stops reading, bind in a `kept:` probe each other outcome it decides in the original.\n"
-    "Apply the `code-quality` rubric: observe the real enclosing production entry once on actual or representative dense project data with production-owned state transitions, "
-    "reusing that single behavior command's outputs and native counts (no synthetic generated stand-ins, no profiler framework; state missing attribution explicitly). "
+    "Apply the `code-quality` rubric: run the approved real-entry behavior check once on actual or representative dense project data "
+    "with production-owned state transitions (no synthetic generated stand-ins), under the runtime's own profiler or counter directly on the real entry process itself "
+    "(never an outer subprocess wrapper that only profiles waitpid), printing totals, largest owners, and process starts where the runtime gives them—or `attribution unavailable` and why. "
+    "The lead removes the largest avoidable owner or states against that observation why it is necessary work. "
     "Stay brief: verify once and reply with design, dominant observed owners, and explicit user limits."
 )
 _DISPUTE = (
@@ -297,6 +299,7 @@ _FINAL_BASE = (
     "A question never waives repair of actionable failures—reserve decision questions strictly for genuine unresolved user authority or unsafe blockers. "
     "Record once below: claims with probe command or decision question, and the repair. "
     "Failing probes stay open; passing probes are coverage; repairs must pass all probes and apply to the checkout. "
+    "A review that finds cost `not established` (unmeasured without a valid attribution-unavailable reason) has an open finding, not `commit-ready`. "
     "Keep probes under 1 minute. `commit-ready` only with nothing open; `context-mismatch` only for identity mismatch. "
     "Reply briefly."
 )
@@ -614,9 +617,9 @@ def main(argv: list[str] | None = None) -> int:
                         hdr = f"{_FINAL_BASE}\nRecording call, which returns its result: {call}\nFINDINGS.json: {FINDINGS_SHAPE}\n\n=== This consult: " + (
                             "a return review\nJudge what changed since you last judged, open findings and any dispute. Reuse the shared real-caller observations and current proof; keep unresolved actionable findings open with a targeted probe or verified repair."
                             if cp["return"] else "Judge the whole change.")
-                        hdr += ("\nLook 1. Start from cost, reach, and real-caller observations: verify the measured command exercises the real production entry, state transitions, and changed/removed branches, and challenge dominant avoidable work."
+                        hdr += ("\nLook 1. Start from cost, reach, and real-caller observations: verify the measured command exercises the real production entry, state transitions, and changed/removed branches, and challenge dominant observed owners."
                                 if cp["look"] == 1 else
-                                "\nLook 2. Start from full request compliance, preservation, boundary cases, teardown, and every earlier repair.")
+                                "\nLook 2. Start from full request compliance, preservation, boundary cases, teardown, earlier repairs, and observed owner attribution.")
                         hdr += " Both looks keep full independent blocking authority on any correctness or cost defect; reuse `probes` observations without rewriting bespoke cost scripts."
                     parts = [
                         f"=== {hdr}\n\n=== Advisor checkpoint binding\nworkflowId: {active_wid}\nphase: {phase}\nnextAction: {cp.get('nextAction')}\npassStartOid: {cp.get('passStartOid')}\nactiveCandidateTree: {cp.get('activeCandidateTree')}\n",
