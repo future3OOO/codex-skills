@@ -52,14 +52,14 @@ is edited in place, and each review's diff covers the folder like code.
   project's own test runner. A probe's path is its own: no existing file's.
 - `manifest`: one line per probe. `change: COMMAND` fails on the original and passes
   on the candidate; it names a probe file or its directory. `kept: COMMAND` passes on
-  both and may run tracked tests. `floor: COMMAND` must pass on the candidate
-  (original may pass or fail) and belongs to its author.
+  both and may run tracked tests. Retire live standalone `floor:` authoring (legacy
+  `floor: COMMAND` in saved passes remains compatible at the read boundary).
 
 A probe prints `WORKFLOW_RESULT=<JSON>` for what both versions keep, before asserting
-what changes: the two values must be equal. A floor probe prints one
-`WORKFLOW_COST=<count>` (with an optional unit word); nothing is timed. An approved
-`floor:` is mandatory implementation work for the lead, never a report line, never waived
-on functional-only requests, and never repaired by the preflight advisor. A
+what changes: the two values must be equal. A real-caller behavior probe may also print
+existing native counts and an optional `WORKFLOW_COST=<count>` (with an optional unit
+word); the engine captures per-command resource observations and shares them once across
+lead and both review looks so reviewers reuse them without bespoke cost scripts. A
 run that times out (30 s; 300 s for one that writes a real model session log) or is
 killed for memory decides nothing.
 
@@ -87,9 +87,10 @@ AGENTS.md's GitNexus checks on what the packet's rows leave unanswered.
 
 Write `.workflow-probes/contract.md` with `production-preflight`, then call `[]`.
 The preflight advisor investigates the same operation with full access, writes the
-probes (including `floor:` probes) and replies with its design and settled readings.
+real-caller behavior probes (carrying reusable observations) and replies with its design
+and settled readings.
 The workflow judges the folder on the original and approves a manifest of probes in
-order there, whatever the reply says. The lead builds to the approved folder and its floor.
+order there, whatever the reply says. The lead builds to the approved folder and its observations.
 
 ### 5. Implement and compare
 

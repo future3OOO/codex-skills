@@ -17,7 +17,7 @@ from typing import Sequence
 from ._workflow_db import EvidenceWrite, LedgerError, LedgerMutation, WorkflowError, evidence_write, mutation as _ledger_mutation, read_active, read_evidence
 from .case_runner import (
     FOLDER, _MANIFEST, _indexed, _tree_entries, folder_text, folder_tree, judge, manifest_lines, new_folder, remove_execution_tree, restore_floor,
-    scratch_path as scratch_path, store_folder,
+    CaseOwners, case_owners, native_output, scratch_path as scratch_path, store_folder,
 )
 from .repo_identity import RepoIdentity
 from .workflow_documents import validate_advisor_projection, validate_design_declaration
@@ -443,9 +443,12 @@ def _hold(state: JsonObject, document: JsonObject) -> EvidenceWrite:
     rows = document["rows"]
     failing = [row for row in rows if row["verdict"] != "pass"]
     cost_line = (document.get("cost") or {}).get("line")
+    previous = state.get("judged") or {}
+    last_runs = previous.get("lastRuns", previous.get("evidence"))
     state["judged"] = {"tree": document["tree"], "folder": document["folder"], "green": document["green"], "evidence": write.evidence_id,
                        "probes": "not judged" if errors else f"{len(rows) - len(failing)} of {len(rows)} pass", **({"cost": cost_line} if cost_line else {}),
-                       "open": (state.get("judged") or {}).get("open", []) if errors else [row["command"] for row in failing],
+                       "open": previous.get("open", []) if errors else [row["command"] for row in failing],
+                       **({"lastRuns": last_runs} if errors and last_runs else {}),
                        **({"errors": errors} if errors else {}),
                        "failing": [{"probe": f"{row['kind'] or 'probe'}: {row['command']}", "version": row["version"], "why": row["why"], **_last(row)}
                                    for row in failing[:12]]}
@@ -456,37 +459,51 @@ def _hold(state: JsonObject, document: JsonObject) -> EvidenceWrite:
 
 
 def _judge(identity: RepoIdentity, state: JsonObject, tree: str, previous=None, **options) -> JsonObject:
-    options.setdefault("floor_folder", state.get("floorFolder") if state.get("approval") else None)
-    return judge(identity, original_tree(identity, state), tree,
-                 (evidence_document(identity, (state.get("judged") or {}).get("evidence")) or {}).get("rows", []) if previous is None else previous,
+    options.setdefault("floor_folder", _approved_cases(identity, state))
+    if previous is None:
+        judged = state.get("judged") or {}
+        # A folder error executes nothing. Keep the last runs available to the judge, not in the error reply.
+        previous = (evidence_document(identity, judged.get("lastRuns", judged.get("evidence"))) or {}).get("rows", [])
+    return judge(identity, original_tree(identity, state), tree, previous,
                  cache=repo_state_dir(identity) / "execution-trees" / state["workflowId"], **options)
 
 
-def _floors(identity: RepoIdentity, folder: str) -> set[str]:
-    return {cmd for kind, cmd in manifest_lines(identity, folder)[0] if kind == "floor"}
+def _approved_cases(identity: RepoIdentity, state: JsonObject) -> CaseOwners:
+    if not (approval := state.get("approval")):
+        return {}
+    owners = case_owners(identity, state.get("floorFolder") or approval.get("folder"))
+    for kind, command, folder in state.get("replacedCases", ()):
+        owners[kind, command] = folder
+    return owners
 
 
 def _review_folder(state: JsonObject) -> str | None:
     final = state.get("final") or {}
+    if final.get("repairError"):
+        return state["handed"]["folder"]  # the replacement never reached the checkout
     # Starting Look 2 resets final. Its handoff already reflects the preceding restoration.
     accepted = final.get("judged") or (state.get("handed") if final.get("look", 1) > 1 else None)
     return accepted and accepted["folder"]
 
 
-def _retired_floors(identity: RepoIdentity, state: JsonObject, accepted: str | None) -> set[str]:
+def _retired_cases(identity: RepoIdentity, state: JsonObject, owners: CaseOwners, accepted: str | None) -> set[str]:
     statuses = {item["probe"]: item["status"] for item in state.get("findings", ()) if "probe" in item}
     retired = {cmd for cmd, status in statuses.items() if status == "withdrawn"}
-    if accepted and state.get("floorFolder"):
-        retired.update(_floors(identity, state["floorFolder"]) - _floors(identity, accepted))
+    if accepted and owners:
+        retired.update(cmd for _, cmd in owners.keys() - case_owners(identity, accepted).keys())
     return retired
 
 
 @comparison_scope()
 def restore_active_floor(identity: RepoIdentity, state: JsonObject) -> None:
+    if state.get("floorFolder") and not state.get("replacedCases") and state["floorFolder"] == folder_tree(identity):
+        return
     accepted = _review_folder(state)
-    restore_floor(identity, state.get("floorFolder"), withdrawn=_retired_floors(identity, state, accepted), reviewed=accepted)
+    owners = _approved_cases(identity, state)
+    restore_floor(identity, owners, withdrawn=_retired_cases(identity, state, owners, accepted), reviewed=accepted)
 
 
+@comparison_scope()
 def advance(identity: RepoIdentity) -> JsonObject:
     """The lead's run: judge the folder on the candidate and hold the result. A judgment already green on this code
     and folder stands; any other is made again, taking each run it can from the last."""
@@ -581,6 +598,7 @@ def record_approval(identity: RepoIdentity, answer: str, *, design: JsonObject |
             state["approval"] = {"folder": folder, "evidence": writes[0].evidence_id, "findings": answer.strip()[:6000],
                                  **({"route": route} if route else {})}
             state["floorFolder"] = folder
+            state.pop("replacedCases", None)
             state["advisorPreflight"] = {"status": "approved"}
         if dispute is not None:
             _disputed(state, text=dispute, to="preflight", answer=answer.strip()[:2000], tree=candidate, folder=folder, **({"stands": True} if stands else {}))
@@ -622,12 +640,30 @@ CHANNELS = (
     ("intent", "original request, then the user's instructions after begin: the completeness oracle this pass answers to"),
     ("advisor-projection", "advisor projection (schemaVersion 1)"),
     ("contract", f"{FOLDER}/contract.md as it stands"),
-    ("probes", "each probe's verdict; for one that does not pass, its run on both versions with cost, CPU seconds and output; for one "
-               "that passes, its cost and output path; then the cost line"),
+    ("probes", "each probe's verdict and both versions' per-command observations (cost, unit, CPU seconds, elapsed seconds, native output and log); "
+               "failing probes also include outcome, exitCode, result, error and output tail; then the cost line"),
     ("findings", "finding ledger: every recorded claim with its probe or question, its status (a withdrawal with its reason), and whether it is open"),
     ("diff", "the pass's diff of the code (passStartOid^{tree} -> candidate; a deleted file is its header and line count), then of "
              f"{FOLDER}/ since approval"),
 )
+
+
+def _arm_observation(arm: JsonObject, passed: bool) -> JsonObject:
+    """Existing per-command observation from one executed arm, shared across lead, looks and disputes without re-running."""
+    view = {key: arm[key] for key in ("cost", "costUnit", "cpuSeconds", "seconds", "log") if arm.get(key) is not None}
+    native = arm["observation"] if "observation" in arm else native_output((arm.get("output") or "").encode("utf-8"))
+    if native:
+        view["observation"] = native
+    if not passed:
+        view.update({key: arm[key] for key in ("outcome", "exitCode", "result", "error") if arm.get(key) is not None})
+        view.update({"output": arm["output"][-800:]} if arm["outcome"] != "passed" else _last_line(arm))
+    return view
+
+
+def _probe_views(rows: list[JsonObject]) -> list[JsonObject]:
+    return [{"probe": f"{row['kind']}: {row['command']}", **{key: row[key] for key in ("verdict", "version", "why") if key in row},
+             **{side: _arm_observation(arm, row["verdict"] == "pass")
+                for side, arm in zip(("original", "candidate"), row.get("arms", ()))}} for row in rows]
 
 
 def _pass_diff(identity: RepoIdentity, base_tree: str, candidate_tree: str) -> bytes:
@@ -692,29 +728,25 @@ def package(identity: RepoIdentity, role: str, directory: str, *, dispute: str |
     # the contract is read once: a return and a dispute read its changes in the folder's diff
     values = {"intent": request or None, "advisor-projection": projection,
               "contract": None if last or dispute is not None else folder_text(identity, "contract.md") or None}
-    if final:
+    probes = []
+    if final or dispute is not None:
         rows = (evidence_document(identity, (state.get("judged") or {}).get("evidence")) or {}).get("rows", ())
-        def run(arm, passed):  # a probe that passes is its verdict; one that does not shows each run, its last line too
-            if passed:
-                return {key: arm[key] for key in ("cost", "log") if arm.get(key) is not None}
-            failed = arm["outcome"] != "passed"
-            return {key: arm[key] for key in ("outcome", "exitCode", "cost", "cpuSeconds", "seconds", "result", "error", *(("log",) if failed else ()))
-                    if arm.get(key) is not None} | ({"output": arm["output"][-800:]} if failed else _last_line(arm))
-        probes = [{"probe": f"{row['kind']}: {row['command']}", **{key: row[key] for key in ("verdict", "version", "why") if key in row},
-                   **{side: run(arm, row["verdict"] == "pass")
-                      for side, arm in zip(("original", "candidate"), row.get("arms", ()))}} for row in rows]
+        probes = _probe_views(rows)
+        if probes:
+            values["probes"] = {"probes": probes, "cost": (state.get("judged") or {}).get("cost")}
+    if final:
         original, opened = original_tree(identity, state), open_findings(state)
         if last:
             diff = (_git(identity, "diff", "--numstat", original, candidate) + _folder_diff(identity, approved, folder, "--numstat")
                     + (_pass_diff(identity, last["tree"], candidate) + _folder_diff(identity, last["folder"], folder) or b"no change since what you last judged\n"))
         else:
             diff = _pass_diff(identity, original, candidate) + _folder_diff(identity, approved, folder)
-        values.update(probes={"probes": probes, "cost": (state.get("judged") or {}).get("cost")} if probes else None, diff=diff,
+        values.update(diff=diff,
                       findings=[{key: entry[key] for key in ("id", "status", "claim", "probe", "decision", "withdrawnReason") if key in entry}
                                 | {"open": entry in opened} for entry in state.get("findings", ())])
     elif dispute is not None:
         values["diff"] = _folder_diff(identity, approved, folder)
-        if (judged := state.get("judged") or {}).get("failing"):
+        if not probes and (judged := state.get("judged") or {}).get("failing"):
             values["probes"] = {"probes": judged["failing"], "cost": judged.get("cost")}
     result["channels"] = []
     Path(directory).mkdir(parents=True, exist_ok=True)
@@ -767,29 +799,34 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
             errors.append(f"the repair is no diff file outside the checkout: {document['repair']}")
     if errors:
         raise ValueError("; ".join(errors))
-    extra_kinds = {}
     for item in document["findings"]:  # a probe given as its manifest line is its command
         if found := _MANIFEST.fullmatch(item.get("probe", "")):
             item["probe"] = found[2].strip()
-            if found[1] == "floor":
-                extra_kinds[item["probe"]] = "floor"
     probes = [item["probe"] for item in document["findings"] if "probe" in item]
     gone = {entry["probe"] for entry in mine if entry["id"] in withdrawn and "probe" in entry}
     manifest, saved = Path(identity.root) / FOLDER / "manifest", folder_text(identity, "manifest")
-    kept = [line for line in saved.splitlines() if not ((found := _MANIFEST.fullmatch(line.strip())) and found[2].strip() in gone)]
-    lines = [f"floor: {found[2].strip()}" if (found := _MANIFEST.fullmatch(line.strip())) and found[1] != "floor" and found[2].strip() in extra_kinds else line for line in kept]
-    if state.get("floorFolder"):
-        approved = _floors(identity, state["floorFolder"])
-        listed = {found[2].strip(): found[1] for line in lines if (found := _MANIFEST.fullmatch(line.strip()))}
-        live = {cmd for cmd, kind in listed.items() if kind == "floor"} | set(extra_kinds)
-        missing = approved - _retired_floors(identity, state, _review_folder(state)) - gone - live
-        if missing and (repair is None or missing.intersection(listed.keys() | set(probes)) or not live - approved - _floors(identity, handed["folder"])):
-            raise ValueError("approved floor removal requires a verified repair and replacement floor: " + "; ".join(sorted(missing)))
+    lines = [line for line in saved.splitlines() if not ((found := _MANIFEST.fullmatch(line.strip())) and found[2].strip() in gone)]
+    missing = set()
+    if owners := _approved_cases(identity, state):
+        approved = owners.keys()
+        retired = _retired_cases(identity, state, owners, _review_folder(state))
+        listed = {(found[1], found[2].strip()) for line in lines if (found := _MANIFEST.fullmatch(line.strip()))}
+        missing = {(kind, cmd) for kind, cmd in approved - listed if cmd not in retired}
+        if missing:
+            removal = "approved case removal requires a verified repair and replacement: " + "; ".join(sorted(cmd for _, cmd in missing))
+            if repair is None or {cmd for _, cmd in missing} & ({cmd for _, cmd in listed} | set(probes)):
+                raise ValueError(removal)
     try:
-        if gone or lines != kept:  # a withdrawn or floor-upgraded probe updates the manifest; a rejected call puts it back
+        if gone:  # a rejected withdrawal puts the manifest back
             manifest.write_text("".join(line + "\n" for line in lines))
-        extra = [(extra_kinds.get(cmd), cmd) for cmd in dict.fromkeys(probes)]
+        extra = list(dict.fromkeys(probes))
         reviewed = after = _judge(identity, state, candidate, extra=extra)
+        if missing:
+            # Unlisted findings get their kind from the original run, never a label in the finding.
+            added = {(r["kind"], r["command"]) for r in reviewed["rows"]} - approved - case_owners(identity, handed["folder"]).keys()
+            needed = {kind for kind, _ in missing if kind != "floor"}
+            if not added or not needed <= {kind for kind, _ in added}:
+                raise ValueError(removal)
         rows = {row["command"]: row for row in reviewed["rows"]}
         check_rows = reviewed["rows"] if word == "commit-ready" or repair is not None else [
             rows[cmd] for cmd in dict.fromkeys(probes) if cmd in rows]
@@ -831,11 +868,15 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
                 applied = f"not applied: {exc}"
         tree = active_candidate_tree(identity)
         repaired = applied == "applied to the checkout"
+        # A withdrawal of an approved command depends on its replacement reaching the checkout.
+        protected = {cmd for _, cmd in missing} if not repaired else set()
         left = {**(after if repaired else reviewed), "folder": folder_tree(identity)}  # what this call leaves was judged above
         pair = {"tree": tree, "folder": left["folder"]}
         with _change(identity, "record-final", tree=tree) as (state, writes):
             findings = state.setdefault("findings", [])
             for entry in findings:  # a later record replaces the advisor's earlier questions
+                if entry.get("probe") in protected:
+                    continue
                 if entry["status"] == "live" and ("decision" in entry or entry["id"] in withdrawn):
                     entry.update({"status": "withdrawn", "withdrawnReason": withdrawn[entry["id"]]} if entry["id"] in withdrawn else {"status": "replaced"})
             number = len(findings)
@@ -850,6 +891,10 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
             repair_err = {"repairError": applied} if applied and not repaired else {}
             state["final"] = {"look": state["final"].get("look", 1), "recorded": recorded, "verdict": word, "judged": pair, **repair_err,
                               **({"repair": pair} if repaired else {"clean": pair} if word == "commit-ready" and repair is None else {})}
+            if missing and repaired:  # pin only the verified replacement without disturbing untouched approved siblings
+                state.setdefault("replacedCases", []).extend(
+                    [row["kind"], row["command"], left["folder"]] for row in reviewed["rows"]
+                    if (row["kind"], row["command"]) in added)
             state.pop("settled", None)
         saved = None
     finally:
@@ -905,7 +950,8 @@ def reply(identity: RepoIdentity, state: JsonObject, **details: object) -> JsonO
     judged, action = state.get("judged") or {}, state.get("nextAction")
     result = {"nextAction": action, "next": _sentence(identity, state)}
     candidate = active_candidate_tree(identity)
-    if judged and judged["tree"] == candidate and judged["folder"] == folder_tree(identity):
+    current = judged and judged["tree"] == candidate and judged["folder"] == folder_tree(identity)
+    if current:
         result.update({key: judged[key] for key in ("probes", "cost") if key in judged})
         result.update({name: judged[key] for name, key in (("folder", "errors"), ("failing", "failing")) if judged.get(key)})
     final = state.get("final") or {}
@@ -921,6 +967,9 @@ def reply(identity: RepoIdentity, state: JsonObject, **details: object) -> JsonO
                    *([f"changed in {FOLDER}/ since approval: " + ", ".join(changed)] if changed else [])]
         if opening:
             result["finalReportBeginsWith"] = opening
+    # The resuming lead reads a bounded prefix: keep actions and open findings ahead of the evidence.
+    if current and (rows := (evidence_document(identity, judged.get("evidence")) or {}).get("rows")):
+        result["observations"] = _probe_views(rows)
     return {**result, **details}
 
 

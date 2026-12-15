@@ -16,7 +16,7 @@ checking preservation against executed original results and challenging change e
 
 The advisor has full access and writes the probes. It derives required work and outcomes
 using the proposed owners and reuse paths as inputs, writes each probe and its manifest line
-into the folder, among them the floor probes that count the whole operation's work, and
+into the folder, sharing the real behavior command's observations and native counts, and
 replies with its design and settled readings. The workflow judges the folder on the
 original and approves a manifest of probes in order there, whatever the reply says: one that
 is out of order goes back once in the same call, and the next call resumes
@@ -76,4 +76,4 @@ If transport is genuinely unavailable, record the preflight result as
 review. No nonce, skip file, stamp, attestation, or audited exception authorizes
 completion.
 
-A finding closes when its probe passes; cost findings are failing `floor:` probes.
+A finding closes when its probe passes; reuse shared real-caller observations before writing new probes, and keep unresolved actionable findings open with a targeted behavior probe or verified repair.
