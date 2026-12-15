@@ -16,8 +16,8 @@ from typing import Sequence
 
 from ._workflow_db import EvidenceWrite, LedgerError, LedgerMutation, WorkflowError, evidence_write, mutation as _ledger_mutation, read_active, read_evidence
 from .case_runner import (
-    FOLDER, _MANIFEST, _indexed, _tree_entries, folder_text, folder_tree, judge, manifest_lines, new_folder, remove_execution_tree, restore_floor,
-    CaseOwners, case_owners, native_output, scratch_path as scratch_path, store_folder,
+    FOLDER, _MANIFEST, _indexed, _tree_entries, folder_text, folder_tree, judge, new_folder, remove_execution_tree, restore_floor,
+    CaseOwners, case_owners, native_output, probe_slot, scratch_path as scratch_path, store_folder,
 )
 from .repo_identity import RepoIdentity
 from .workflow_documents import validate_advisor_projection, validate_design_declaration
@@ -595,8 +595,12 @@ def record_approval(identity: RepoIdentity, answer: str, *, design: JsonObject |
     stands = dispute is not None and _runnable_unchanged(identity, state.get("floorFolder") or (state.get("approval") or {}).get("folder"), folder)
     if not stands:
         document = _judge(identity, {**state, "approval": None}, original_tree(identity, state))
-        if not (document["rows"] and document["approvable"]):
-            raise ValueError("the folder is not in order on the original: " + "; ".join(judgment_lines(document, approval=True) or ["its manifest lists no probe"]))
+        missing_observe = route != "low" and not document["errors"] and not any(row.get("kind") == "observe" for row in document["rows"])
+        if not (document["rows"] and document["approvable"]) or missing_observe:
+            reasons = judgment_lines(document, approval=True) or ([] if document["rows"] else ["its manifest lists no probe"])
+            if missing_observe:
+                reasons.append("full-risk approval requires at least one observe: COMMAND row")
+            raise ValueError("the folder is not in order on the original: " + "; ".join(reasons))
         folder = document["folder"]
     candidate = active_candidate_tree(identity) if dispute is not None else None
     with _change(identity, "advisor-dispute" if stands else "approval") as (state, writes):
@@ -655,11 +659,12 @@ CHANNELS = (
 )
 
 
-def _arm_observation(arm: JsonObject, passed: bool) -> JsonObject:
+def _arm_observation(arm: JsonObject, passed: bool, *, observe: bool = False) -> JsonObject:
     """Existing per-command observation from one executed arm, shared across lead, looks and disputes without re-running."""
-    view = {key: arm[key] for key in ("cost", "costUnit", "cpuSeconds", "seconds", "log") if arm.get(key) is not None}
+    keys = ("cost", "costUnit", "cpuSeconds", "seconds", "log", *(("exitCode",) if observe else ()))
+    view = {key: arm[key] for key in keys if arm.get(key) is not None}
     native = arm["observation"] if "observation" in arm else native_output((arm.get("output") or "").encode("utf-8"))
-    if native:
+    if native or observe:
         view["observation"] = native
     if not passed:
         view.update({key: arm[key] for key in ("outcome", "exitCode", "result", "error") if arm.get(key) is not None})
@@ -669,7 +674,7 @@ def _arm_observation(arm: JsonObject, passed: bool) -> JsonObject:
 
 def _probe_views(rows: list[JsonObject]) -> list[JsonObject]:
     return [{"probe": f"{row['kind']}: {row['command']}", **{key: row[key] for key in ("verdict", "version", "why") if key in row},
-             **{side: _arm_observation(arm, row["verdict"] == "pass")
+             **{side: _arm_observation(arm, row["verdict"] == "pass", observe=row.get("kind") == "observe")
                 for side, arm in zip(("original", "candidate"), row.get("arms", ()))}} for row in rows]
 
 
@@ -779,7 +784,7 @@ def package(identity: RepoIdentity, role: str, directory: str, *, dispute: str |
 def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> JsonObject:
     """The final advisor's one recording call: every claim with its probe's command or its decision question, a
     withdrawal of its earlier finding, kept with its claim as the reason, and one repair. The folder is
-    judged as it stands by the judge every probe has. A probe not in the manifest takes its kind from its result on
+    judged as it stands by the judge every probe has. An unlisted check takes its kind from its result on
     the original; one that fails on the reviewed tree is a finding, one that passes is coverage. A repair makes
     every probe pass on the reviewed tree plus its diff, and is then applied to the checkout: the advisor gives one
     with a failing probe, or asks its decision question. A rejected call records nothing."""
@@ -806,37 +811,44 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
             errors.append(f"the repair is no diff file outside the checkout: {document['repair']}")
     if errors:
         raise ValueError("; ".join(errors))
-    for item in document["findings"]:  # a probe given as its manifest line is its command
-        if found := _MANIFEST.fullmatch(item.get("probe", "")):
-            item["probe"] = found[2].strip()
-    probes = [item["probe"] for item in document["findings"] if "probe" in item]
     gone = {entry["probe"] for entry in mine if entry["id"] in withdrawn and "probe" in entry}
     manifest, saved = Path(identity.root) / FOLDER / "manifest", folder_text(identity, "manifest")
     lines = [line for line in saved.splitlines() if not ((found := _MANIFEST.fullmatch(line.strip())) and found[2].strip() in gone)]
+    listed = {(found[1], found[2].strip()) for line in lines if (found := _MANIFEST.fullmatch(line.strip()))}
+    present = {probe_slot(*entry) for entry in listed}
+    references = {}
+    for index, item in enumerate(document["findings"]):
+        if found := _MANIFEST.fullmatch(item.get("probe", "")):
+            item["probe"] = found[2].strip()
+            references[index] = probe_slot(found[1], item["probe"])
+        elif "probe" in item:
+            command = item["probe"]
+            profile = (None, command) not in present and ("observe", command) in present
+            references[index] = ("observe" if profile else None, command)
+    probes = dict.fromkeys(references.values())
     missing = set()
     if owners := _approved_cases(identity, state):
         approved = owners.keys()
         retired = _retired_cases(identity, state, owners, _review_folder(state))
-        listed = {(found[1], found[2].strip()) for line in lines if (found := _MANIFEST.fullmatch(line.strip()))}
         missing = {(kind, cmd) for kind, cmd in approved - listed if cmd not in retired}
         if missing:
             removal = "approved case removal requires a verified repair and replacement: " + "; ".join(sorted(cmd for _, cmd in missing))
-            if repair is None or {cmd for _, cmd in missing} & ({cmd for _, cmd in listed} | set(probes)):
+            if repair is None or {cmd for _, cmd in missing} & ({cmd for _, cmd in listed} | {cmd for _, cmd in probes}):
                 raise ValueError(removal)
     try:
         if gone:  # a rejected withdrawal puts the manifest back
             manifest.write_text("".join(line + "\n" for line in lines))
-        extra = list(dict.fromkeys(probes))
+        extra = [slot for slot in probes if slot not in present]
         reviewed = after = _judge(identity, state, candidate, extra=extra)
         if missing:
-            # Unlisted findings get their kind from the original run, never a label in the finding.
+            # Unlisted checks get their kind from the original run, never a label in the finding.
             added = {(r["kind"], r["command"]) for r in reviewed["rows"]} - approved - case_owners(identity, handed["folder"]).keys()
             needed = {kind for kind, _ in missing if kind != "floor"}
             if not added or not needed <= {kind for kind, _ in added}:
                 raise ValueError(removal)
-        rows = {row["command"]: row for row in reviewed["rows"]}
+        rows = {probe_slot(row["kind"], row["command"]): row for row in reviewed["rows"]}
         check_rows = reviewed["rows"] if word == "commit-ready" or repair is not None else [
-            rows[cmd] for cmd in dict.fromkeys(probes) if cmd in rows]
+            rows[slot] for slot in probes if slot in rows]
         errors += [*reviewed["errors"], *(f"{row['command']}: {row['why']}" for row in check_rows
                                           if row["verdict"] == "incomplete" or row["verdict"] == "fail" and row["version"] == "original")]
         failing = [row for row in reviewed["rows"] if row["verdict"] != "pass"]
@@ -859,9 +871,8 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
                           "a decision question is for a blocker no recorded probe shows, and does not stand in for this repair")
         if errors:
             raise ValueError("; ".join(dict.fromkeys(errors)))
-        listed = {command for _, command in manifest_lines(identity)[0]}
-        new = [f"{rows[command]['kind']}: {command}" for command in dict.fromkeys(probes) if command not in listed]
-        if new:  # accepted: each new probe joins the manifest with the kind its result on the original gives it
+        new = [f"{rows[slot]['kind']}: {slot[1]}" for slot in extra]
+        if new:
             manifest.write_text("".join(line + "\n" for line in [*lines, *new]))
         applied = None
         if repair is not None:
@@ -887,10 +898,10 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
                 if entry["status"] == "live" and ("decision" in entry or entry["id"] in withdrawn):
                     entry.update({"status": "withdrawn", "withdrawnReason": withdrawn[entry["id"]]} if entry["id"] in withdrawn else {"status": "replaced"})
             number = len(findings)
-            for item in document["findings"]:
+            for index, item in enumerate(document["findings"]):
                 if "withdraws" not in item:
                     number += 1
-                    found = "decision" in item or "probe" in item and rows[item["probe"]]["verdict"] != "pass"
+                    found = "decision" in item or index in references and rows[references[index]]["verdict"] != "pass"
                     findings.append({"id": f"F{number}", **item, "status": "live" if found else "note"})
             writes += [_hold(state, left), evidence_write(state["workflowId"], "findings-final", {
                 "verdict": word, "findings": document["findings"], "reviewed": handed, "left": pair,
@@ -908,7 +919,7 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
         if saved is not None and manifest.is_file() and folder_text(identity, "manifest") != saved:
             manifest.write_text(saved)
     return {"state": _live(identity, state), "recorded": word, **({"repair": applied} if applied else {}),
-            "coverage": [command for command in dict.fromkeys(probes) if rows[command]["verdict"] == "pass"]}
+            "coverage": list(dict.fromkeys(slot[1] for slot in probes if rows[slot]["verdict"] == "pass"))}
 
 
 def _sentence(identity: RepoIdentity, state: JsonObject, *, current: bool) -> str:

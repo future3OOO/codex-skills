@@ -36,7 +36,7 @@ FOLDER = ".workflow-probes"
 CONTROL = (".gitignore", "contract.md", "manifest")  # the folder's own files, never laid over a version
 OUTPUT_KEPT = 4000  # characters of a run's output a judgment keeps; a failing run's whole output is its log
 NAMES_NONE = f"names no file in {FOLDER}/: a change probe runs the same probe code on both versions"
-_MANIFEST = re.compile(r"(change|kept|floor):\s*(\S.*)")
+_MANIFEST = re.compile(r"(change|kept|floor|observe):\s*(\S.*)")
 _COST_VALUE = re.compile(rb"([^\s]+)(?:\s+([A-Za-z][A-Za-z0-9_/-]*))?")
 _SIZE_UNITS = frozenset({"b", "byte", "bytes", "kb", "kib", "mb", "mib", "gb", "gib", "stdoutbytes", "stderrbytes", "outputbytes"})
 _DIAGNOSTIC_UNITS = frozenset({"s", "sec", "secs", "second", "seconds", "ms", "msec", "us", "usec", "ns", "nsec"})
@@ -393,7 +393,7 @@ def _restore_case(state, before):
     clean(root)
 
 
-def _after(previous, identity, state, command, timeout, environment, cancel, memory, objects, *, first=False, scope=None):
+def _after(previous, identity, state, command, timeout, environment, cancel, memory, objects, *, first=False, scope=None, head=False):
     """One run on a prepared tree: the first of a tree whose runs wait for it runs in the tree itself, which is
     restored afterwards and keeps what it built; every other run gets an overlay of its own."""
     if previous is not None:
@@ -416,7 +416,7 @@ def _after(previous, identity, state, command, timeout, environment, cancel, mem
             before = {name: _stamp(private["root"] / name) for name in [*state["managed"], *state["metadata"]]} if restore else {}
             try:
                 result = _execute_case(identity, private["root"], command, timeout, environment, cancel, memory, objects,
-                                       overlay=private if private.get("lower") else None)
+                                       overlay=private if private.get("lower") else None, head=head)
                 if restore:
                     private["result"] = result
                 if state["measure"] and not result["timedOut"]:
@@ -595,7 +595,7 @@ def native_output(output: bytes) -> str:
 
 
 def _execute_case(identity: RepoIdentity, root: Path, command: list[str], timeout: float, environment: dict[str, str],
-                  cancel, memory: int, objects, *, overlay=None) -> JsonObject:
+                  cancel, memory: int, objects, *, overlay=None, head: bool = False) -> JsonObject:
     with ExitStack() as resources:
         base = overlay["scratch"] if overlay else Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="workflow-proof-", dir="/tmp")))
         private_tmp = base / "tmp"
@@ -662,14 +662,16 @@ def _execute_case(identity: RepoIdentity, root: Path, command: list[str], timeou
         outcome = "incomplete" if timed_out or cpu[1] else "passed" if code == 0 else "failed"
         output = join_streams(raw, err)
         arm = {"outcome": outcome, "exitCode": code, "timedOut": timed_out, "seconds": round(time.perf_counter() - started, 3),
-               "cpuSeconds": cpu[0], "output": _tail(output)[-OUTPUT_KEPT:], **_protocol(raw, err)}
-        if len(output) > OUTPUT_KEPT:  # the retained tail can omit project counts
+               "cpuSeconds": cpu[0], "output": _tail(output)[-OUTPUT_KEPT:], **({} if head else _protocol(raw, err))}
+        if head:
+            arm["observation"] = output[:1600].decode("utf-8", "replace")
+        elif len(output) > OUTPUT_KEPT:  # the retained tail can omit project counts
             arm["observation"] = native_output(output)
         if cpu[1]:
             arm["error"] = f"memory: the run held {cpu[1] >> 20} MB over its {memory >> 20} MB share"
         if saw_session:
             arm["session"] = True
-        if output and (cache_root := (_EXECUTION.get() or {}).get("cache_root")) is not None:  # a compact package names it
+        if (output or head) and (cache_root := (_EXECUTION.get() or {}).get("cache_root")) is not None:  # a compact package names it
             kept = secure_dir(cache_root / "output") / f"{hashlib.sha256(output).hexdigest()[:16]}.txt"
             if not kept.exists():
                 kept.write_bytes(output)
@@ -767,7 +769,12 @@ def case_owners(identity: RepoIdentity, source: str | CaseOwners | None) -> Case
 
 def _approved_units(identity: RepoIdentity, owners: CaseOwners, manifest, live: str):
     return {f: _sample_input(("approved", identity.root, f), partial(_folder_probes, identity, f))
-            for f in {owners[entry] for entry in manifest if entry in owners} if f != live}
+            for f in {owners[entry] for entry in manifest if entry[0] != "observe" and entry in owners} if f != live}
+
+
+def probe_slot(kind: str | None, command: str) -> tuple[str | None, str]:
+    """A profile runs independently. An unlisted check gets its kind from the original, never a finding's label."""
+    return ("observe" if kind == "observe" else None, command)
 
 
 def read_folder(identity: RepoIdentity, versions: tuple[str, ...], floor_folder: str | CaseOwners | None = None, *, extra=()):
@@ -785,14 +792,17 @@ def read_folder(identity: RepoIdentity, versions: tuple[str, ...], floor_folder:
     if folder_text(identity, ".gitignore").strip() != "*":
         errors.append(f"{FOLDER}/.gitignore must hold only `*`, which keeps the folder out of Git")
     manifest, others = manifest_lines(identity)
-    errors += [f"manifest line is no probe (change: COMMAND or kept: COMMAND): {line}" for line in others]
-    listed = {line for _, line in manifest}
-    for item in extra:
-        kind, command = item if isinstance(item, tuple) else (None, item)
-        if command not in listed:
-            listed.add(command)
-            manifest.append((kind, command))
-    unit_probes = _approved_units(identity, case_owners(identity, floor_folder), manifest, folder)
+    approved_owners = case_owners(identity, floor_folder)
+    errors += [f"manifest line is no probe (change: COMMAND, kept: COMMAND, or observe: COMMAND): {line}" for line in others]
+    if extra:
+        listed = {probe_slot(*entry) for entry in manifest}
+        for item in extra:
+            kind, command = item if isinstance(item, tuple) else (None, item)
+            key = probe_slot(kind, command)
+            if key not in listed:
+                listed.add(key)
+                manifest.append((kind, command))
+    unit_probes = _approved_units(identity, approved_owners, manifest, folder)
     checked = (probes, *(files for files in unit_probes.values() if files and files != probes))
     names = set().union(*checked)
     parents = {str(path) for name in names for path in PurePosixPath(name).parents} - {"."}
@@ -841,9 +851,11 @@ def restore_floor(identity: RepoIdentity, author_folder: str | CaseOwners | None
     folder_root = Path(identity.root) / FOLDER
     owners = {entry: f for entry, f in case_owners(identity, author_folder).items()
               if not withdrawn or entry[1] not in withdrawn}
-    folders = dict.fromkeys(owners.values())
-    if not folders or not (live_tree := folder_tree(identity)) or folders.keys() == {live_tree}:
+    if not owners or not (live_tree := folder_tree(identity)) or all(f == live_tree for f in owners.values()):
         return
+    # A profile owns a manifest line, never check files, even for the same command.
+    checks = {entry: f for entry, f in owners.items() if entry[0] != "observe"}
+    folders = dict.fromkeys(checks.values())
     live = _tree_entries(identity, live_tree)
     probes_by_folder = {folder: _folder_probes(identity, folder) for folder in folders}
     # A new live review command can extend the same script an approved probe names.
@@ -851,20 +863,20 @@ def restore_floor(identity: RepoIdentity, author_folder: str | CaseOwners | None
     skip = set()
     if reviewed and reviewed not in folders:
         for kind, command in manifest_lines(identity, reviewed)[0]:
-            if (kind, command) not in owners:
+            if kind != "observe" and (kind, command) not in owners:
                 words, _ = probe_command(identity, command)
                 for author_probes in probes_by_folder.values():
                     skip.update(name for name in _named_probes(identity, words, author_probes)
                                 if _tree_entries(identity, reviewed).get(name) != author_probes[name])
     current = folder_text(identity, "manifest")
-    approved_commands = {cmd for _, cmd in owners}
+    approved_commands = {cmd for _, cmd in checks}
     # A live addition can also import a shared script indirectly; preserve the live copy while the approved command stays isolated.
-    additions = any(cmd not in approved_commands for _, cmd in _parse_manifest(current)[0])
+    additions = any(kind != "observe" and cmd not in approved_commands for kind, cmd in _parse_manifest(current)[0])
     # A replacement can import a shared script without naming it. Restore the newest verified copy on disk;
     # the judge still executes each command on its own approved snapshot.
     on_disk = ChainMap(*reversed(probes_by_folder.values()))
-    for kind, command in owners:
-        author_probes = probes_by_folder[owners[(kind, command)]]
+    for (kind, command), folder in checks.items():
+        author_probes = probes_by_folder[folder]
         try:
             words, _ = probe_command(identity, command)
         except ValueError:
@@ -878,14 +890,16 @@ def restore_floor(identity: RepoIdentity, author_folder: str | CaseOwners | None
                 _write_entry(folder_root, name, mode, _reader(identity)(oid))
     remaining, kept_lines = set(owners), []
     for line in current.splitlines():
-        if (found := _MANIFEST.fullmatch(line.strip())) and (cmd := found[2].strip()) in approved_commands:
-            entry = (found[1], cmd)
+        if found := _MANIFEST.fullmatch(line.strip()):
+            kind, cmd = found[1], found[2].strip()
+            entry = (kind, cmd)
             if entry in owners:
-                if entry[0] == "floor" and entry not in remaining:
+                if kind == "floor" and entry not in remaining:
                     continue
                 remaining.discard(entry)
-            else:
-                replace = next(((k, c) for k, c in owners if c == cmd and (k, c) in remaining), None)
+            elif kind in ("change", "kept") and cmd in approved_commands:
+                # Restore a relabeled check, leaving new floor lines for read_folder to reject.
+                replace = next((case for case in checks if case[1] == cmd and case in remaining), None)
                 if replace is None:
                     continue
                 remaining.remove(replace)
@@ -898,19 +912,21 @@ def restore_floor(identity: RepoIdentity, author_folder: str | CaseOwners | None
 
 def verdict(kind: str, original: JsonObject, tree: JsonObject) -> JsonObject:
     """The one rule. A `change` probe fails on the original and passes on the tree; a `kept` probe passes on both;
-    a `floor` probe passes on the tree (original decides nothing); a printed WORKFLOW_RESULT is the same on both;
-    a run that timed out or was killed for memory decides nothing.
+    an `observe` (or legacy `floor`) row passes on the tree (original decides nothing); a printed WORKFLOW_RESULT is
+    the same on both; a run that timed out or was killed for memory decides nothing.
     `version` names the side a verdict other than pass comes from: the original's makes a probe unfit for approval."""
     for version, arm in (("original", original), ("candidate", tree)):
         if arm["outcome"] == "incomplete":
             return {"verdict": "incomplete", "version": version, "why": "did not finish: " + str(arm.get("error") or "it ran past its limit")}
         if arm.get("protocolError"):
             return {"verdict": "fail", "version": version, "why": "prints an " + arm["protocolError"]}
-    if kind != "floor" and (original["outcome"] == "passed") == (kind == "change"):
+    if kind not in ("floor", "observe") and (original["outcome"] == "passed") == (kind == "change"):
         return {"verdict": "fail", "version": "original", "why": "passes on the original: a change probe fails there" if kind == "change"
                 else "fails on the original: a kept probe passes on both versions"}
     if tree["outcome"] != "passed":
         return {"verdict": "fail", "version": "candidate", "why": "fails on the candidate"}
+    if kind == "observe":
+        return {"verdict": "pass"}
     if ("result" in original) != ("result" in tree):
         return {"verdict": "fail", "version": "candidate", "why": "WORKFLOW_RESULT is printed on one version only, the "
                 + ("original" if "result" in original else "candidate") + ": print what both versions keep before asserting what changes"}
@@ -984,8 +1000,8 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
     """The one judgment, for approval (the tree is the original), the lead's run, a finding and a repair.
 
     Every probe of the manifest, and every command of `extra` with its kind taken from its result on the original,
-    runs as written on the original and on `tree`, each with the folder's probe files beside it at their
-    repo-relative paths and in the folder itself, and gets its `verdict`. A run is taken from `previous` while its
+    runs as written on the original and on `tree` and gets its `verdict`. All except `observe` receive the probe
+    files at their repo-relative paths and in the folder itself. A run is taken from `previous` while its
     version, command, dependencies and every prior probe file are unchanged (an added file reruns only commands that
     name it or name no probe file)."""
     scope, versions = _EXECUTION.get(), tuple(dict.fromkeys((original, tree)))
@@ -1002,6 +1018,8 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
         return {version: hashlib.sha256(json.dumps([version, items]).encode()).hexdigest() for version in versions}
 
     laid = layouts(probes)
+    # Even an empty check layout can inherit ignored build products from earlier checks.
+    profile_laid = {version: "observe:" + version for version in versions}
     unit_probes = _approved_units(identity, approved_owners, manifest, folder)
     unit_laid = {f: (laid if files == probes else layouts(files)) for f, files in unit_probes.items()}
     pinned_folders = set(approved_owners.values())
@@ -1009,7 +1027,8 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
         scope["resources"].enter_context(_flock(secure_dir(cache).with_suffix(".lock")))
         scope.update(cache_root=cache, finish=_finish_kept_trees, kept={})
     known = {arm["key"]: arm for row in previous for arm in row.get("arms", ())}
-    previous_commands, previous_layouts = {row["command"]: row for row in previous if "command" in row}, {}
+    previous_commands = {row["command"]: row for row in previous if "command" in row and row.get("kind") != "observe"}
+    previous_layouts = {}
     kept_runs = cache / "interrupted.json" if cache is not None else None
     # Finished runs of a judgment stopped before it returned: taken only where the last judgment's own run is not.
     interrupted = {arm["key"]: arm for arm in json.loads(kept_runs.read_bytes())} if kept_runs is not None and kept_runs.is_file() else {}
@@ -1018,14 +1037,18 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
     if kept_runs is not None:
         scope["resources"].callback(_keep_finished, kept_runs, pending, pending_folders, returned)
     for row in rows:
-        owner_folder = approved_owners.get((row["kind"], row["command"]))
-        isolated = owner_folder is not None and owner_folder in unit_probes
-        row_folder = owner_folder if isolated else folder
-        row_probes = unit_probes[owner_folder] if isolated else probes
-        row_laid = unit_laid[owner_folder] if isolated else laid
+        is_observe = row["kind"] == "observe"
+        if is_observe:
+            row_folder, row_probes, row_laid = "", {}, profile_laid
+        else:
+            owner_folder = approved_owners.get((row["kind"], row["command"]))
+            isolated = owner_folder is not None and owner_folder in unit_probes
+            row_folder = owner_folder if isolated else folder
+            row_probes = unit_probes[owner_folder] if isolated else probes
+            row_laid = unit_laid[owner_folder] if isolated else laid
         try:
             words, environment = probe_command(identity, row["command"])
-            row["named"] = bool(_named_probes(identity, words, row_probes))
+            row["named"] = not is_observe and bool(_named_probes(identity, words, row_probes))
             if row["kind"] == "change" and not row["named"]:
                 raise Unstartable(NAMES_NONE)
             rests = _rests_on(identity, words, environment, row_probes)
@@ -1038,13 +1061,13 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
         for key, version in zip(row["keys"], (original, tree)):
             if key in pending:
                 continue
-            legacy = arm_key(version)
+            legacy = key if is_observe else arm_key(version)
             candidates = (known.get(key), interrupted.get(key), known.get(legacy), interrupted.get(legacy))
             reuse = next((arm for arm in candidates if _reusable(identity, arm, version, original, row_folder, row_probes, words)
                           and (arm["key"] == key or arm["folder"] == row_folder or _folder_probes(identity, arm["folder"]) == row_probes)), None)
             # Only a continuing live command can carry over across unrelated file additions; a new argv spelling sees its own layout.
             prior = previous_commands.get(row["command"])
-            if reuse is None and tree != original and row_folder not in pinned_folders and row["kind"] != "floor":
+            if reuse is None and tree != original and row_folder not in pinned_folders and row["kind"] not in ("floor", "observe"):
                 for arm in [*(prior.get("arms", ()) if prior else ()), *interrupted.values()]:
                     pf = arm.get("folder")
                     if not pf or pf == row_folder or pf in pinned_folders:
@@ -1058,8 +1081,8 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
             if reuse is not None:
                 known[key] = reuse
                 continue
-            # Reserve each kept tree for the first layout that actually needs to execute.
-            if cache is not None:
+            # Only check layouts can take or prime an incremental check build.
+            if cache is not None and not is_observe:
                 slot = cache / ("original" if version == original else "candidate")
                 if slot not in scope["kept"].values():
                     scope["kept"][row_laid[version]] = slot
@@ -1071,7 +1094,8 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
                 scope["memory"] = _memory_available() // min(len(cpus), 8)
             _require_overlay(_executable(identity, "bwrap", environment))
             alone[key] = partial(_after, scope["first"].get(row_laid[version]) if state["wait"] else None, identity, state, words,
-                                 MAX_CASE_SECONDS, environment, scope["cancel"], first=row_laid[version] not in scope["first"], scope=scope)
+                                 MAX_CASE_SECONDS, environment, scope["cancel"], first=row_laid[version] not in scope["first"],
+                                 scope=scope, head=is_observe)
             pending[key] = scope["pool"].submit(alone[key], scope["memory"], tuple(scope["objects"].items()))
             pending_folders[key] = row_folder
             if state["wait"]:

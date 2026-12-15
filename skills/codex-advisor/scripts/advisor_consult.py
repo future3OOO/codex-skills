@@ -252,12 +252,13 @@ def estate_main(argv: list[str] | None = None) -> int:
     os.execvpe(argv_cmd[0], argv_cmd, environment)
 _FOLDER = (
     f"Probes in {FOLDER}/ at repo-relative paths, one `manifest` line each: "
-    "`change: COMMAND` fails original, passes candidate; `kept: COMMAND` passes both "
-    "(legacy `floor: COMMAND` in saved passes stays compatible; do not author new standalone `floor:` scripts). "
+    "`change: COMMAND` fails original, passes candidate; `kept: COMMAND` passes both; "
+    "`observe: COMMAND` runs a project command under the runtime's own profiler or counter with no check files laid into the checkout "
+    "(at least one required on full-risk passes, one per paid phase; product output sent elsewhere e.g. /tmp; candidate must pass, original decides nothing; "
+    "raw output head up to 1,600 B, exit codes and log path forwarded). "
     "Print WORKFLOW_RESULT=<JSON> for kept outputs only (no counts/timings) before asserts; `change` names a probe file or directory. "
-    "Each command runs from the root of a clean checkout of tracked files with the probes laid in (of untracked files only dependencies "
-    "installed at the root remain; /tmp is private); its per-command resource observations, optional `WORKFLOW_COST=<count> [unit]`, "
-    "and native printed counts are captured once and shared across lead and both review looks. "
+    "Behavior probes run from the root of a clean checkout of tracked files with the probes laid in (of untracked files only dependencies "
+    "installed at the root remain; /tmp is private); per-command observations are captured once per judgment and shared across lead and both review looks. "
 )
 _PREFLIGHT = (
     "Checkpoint Interface: preflight-advice\n"
@@ -268,10 +269,11 @@ _PREFLIGHT = (
     "Bind kept outputs through the printed `WORKFLOW_RESULT=<JSON>` the engine compares, with no stored copy of original outputs. "
     "In a `change:` probe assert only what changes; keep every other check where the original runs it at approval. "
     "For every guard, branch or value the design deletes or stops reading, bind in a `kept:` probe each other outcome it decides in the original.\n"
-    "Apply the `code-quality` rubric: run the approved real-entry behavior check once on actual or representative dense project data "
-    "with production-owned state transitions (no synthetic generated stand-ins), under the runtime's own profiler or counter directly on the real entry process itself "
-    "(never an outer subprocess wrapper that only profiles waitpid), printing totals, largest owners, and process starts where the runtime gives them—or `attribution unavailable` and why. "
-    "The lead removes the largest avoidable owner or states against that observation why it is necessary work. "
+    "Apply the `code-quality` rubric: add one or more `observe: COMMAND` rows (one per paid phase) running the real project entry command "
+    "on actual or representative dense project data with production-owned state transitions (no synthetic generated stand-ins), under the runtime's own profiler or counter "
+    "directly on the real entry process itself (never a check file, never an outer subprocess wrapper that only profiles waitpid, never an inner helper with build/setup outside the profiled call), "
+    "with product output redirected elsewhere, printing totals, largest owners, and process starts where the runtime gives them—or `attribution unavailable` and why. "
+    "Cut-and-repeat loop: read the candidate's `observe:` head, remove the largest avoidable owner, re-judge, and repeat until what remains is necessary work. "
     "Stay brief: verify once and reply with design, dominant observed owners, and explicit user limits."
 )
 _DISPUTE = (
@@ -297,7 +299,8 @@ _FINAL_BASE = (
     "A question never waives repair of actionable failures—reserve decision questions strictly for genuine unresolved user authority or unsafe blockers. "
     "Record once below: claims with probe command or decision question, and the repair. "
     "Failing probes stay open; passing probes are coverage; repairs must pass all probes and apply to the checkout. "
-    "A review that finds cost `not established` (unmeasured without a valid attribution-unavailable reason) has an open finding, not `commit-ready`. "
+    "Cut-and-repeat loop: read the candidate's `observe:` output, remove the largest avoidable owner, and repeat until what remains is necessary work. "
+    "Return `commit-ready` only after naming the candidate's largest remaining observed owners and why each is necessary work or outside the requested operation. "
     "Keep probes under 1 minute. `commit-ready` only with nothing open; `context-mismatch` only for identity mismatch. "
     "Reply briefly."
 )
@@ -601,9 +604,10 @@ def main(argv: list[str] | None = None) -> int:
                         hdr = f"{_FINAL_BASE}\nRecording call, which returns its result: {call}\nFINDINGS.json: {FINDINGS_SHAPE}\n\n=== This consult: " + (
                             "a return review\nJudge what changed since you last judged, open findings and any dispute. Reuse the shared real-caller observations and current proof; keep unresolved actionable findings open with a targeted probe or verified repair."
                             if cp["return"] else "Judge the whole change.")
-                        hdr += ("\nLook 1. Start from cost, reach, and real-caller observations: verify the measured command exercises the real production entry, state transitions, and changed/removed branches, and challenge dominant observed owners."
+                        hdr += ("\nLook 1. Start from cost, reach, and `observe:` observations: read each `observe:` command line itself to verify it runs the real project entry command for each paid phase (no inner-helper or build-outside-profile shortcut) "
+                                "and exercises the production state transitions and changed/removed branches. Challenge the candidate's largest remaining observed owners and drive the cut-and-repeat loop."
                                 if cp["look"] == 1 else
-                                "\nLook 2. Start from full request compliance, preservation, boundary cases, teardown, earlier repairs, and observed owner attribution.")
+                                "\nLook 2. Start from full request compliance, preservation, boundary cases, teardown, earlier repairs, and naming the candidate's largest remaining observed owners with why each is necessary work or outside the requested operation.")
                         hdr += " Both looks keep full independent blocking authority on any correctness or cost defect; reuse `probes` observations without rewriting bespoke cost scripts."
                     parts = [
                         f"=== {hdr}\n\n=== Advisor checkpoint binding\nworkflowId: {active_wid}\nphase: {phase}\nnextAction: {cp.get('nextAction')}\npassStartOid: {cp.get('passStartOid')}\nactiveCandidateTree: {cp.get('activeCandidateTree')}\n",

@@ -52,8 +52,15 @@ is edited in place, and each review's diff covers the folder like code.
   project's own test runner. A probe's path is its own: no existing file's.
 - `manifest`: one line per probe. `change: COMMAND` fails on the original and passes
   on the candidate; it names a probe file or its directory. `kept: COMMAND` passes on
-  both and may run tracked tests. Retire live standalone `floor:` authoring (legacy
-  `floor: COMMAND` in saved passes remains compatible at the read boundary).
+  both and may run tracked tests. `observe: COMMAND` runs a project command under the
+  runtime's profiler or counter with no check files laid into the checkout (at least one
+  required on full-risk passes, one per paid phase; product output sent elsewhere; raw
+  output head, exit codes and log path forwarded; candidate must pass while original
+  decides nothing). Cut-and-repeat loop: read the candidate's `observe:` output, remove
+  the largest avoidable owner, and repeat until what remains is necessary work; Look 1
+  reads each `observe:` command line itself to verify the real project entry command,
+  and reviews return `commit-ready` only after naming the candidate's largest remaining
+  owners and why each is necessary work or outside the requested operation.
 
 A probe prints `WORKFLOW_RESULT=<JSON>` for what both versions keep, before asserting
 what changes: the two values must be equal. A real-caller behavior probe may also print
