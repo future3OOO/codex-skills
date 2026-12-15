@@ -251,58 +251,33 @@ def estate_main(argv: list[str] | None = None) -> int:
     argv_cmd, environment = launch_spec(provider, arguments)
     os.execvpe(argv_cmd[0], argv_cmd, environment)
 _FOLDER = (
-    f"Probes in {FOLDER}/ at repo-relative paths, one `manifest` line each: "
-    "`change: COMMAND` fails original, passes candidate; `kept: COMMAND` passes both; "
-    "`observe: COMMAND` runs a project command under the runtime's own profiler or counter with no check files laid into the checkout "
-    "(at least one required on full-risk passes, one per paid phase; product output sent elsewhere e.g. /tmp; candidate must pass, original decides nothing; "
-    "raw output head up to 1,600 B, exit codes and log path forwarded). "
+    f"Probes in {FOLDER}/ at repo-relative paths, one `manifest` line each: `change: COMMAND` fails original, passes candidate; `kept: COMMAND` passes both; "
+    "`observe: COMMAND` runs a project shell command under the runtime's profiler/counter with no check files laid in (>=1 required on full-risk passes, one per paid phase; product output sent elsewhere; candidate passes, original ignored; 1,600 B head, exit codes and log forwarded). "
     "Print WORKFLOW_RESULT=<JSON> for kept outputs only (no counts/timings) before asserts; `change` names a probe file or directory. "
-    "Behavior probes run from the root of a clean checkout of tracked files with the probes laid in (of untracked files only dependencies "
-    "installed at the root remain; /tmp is private); per-command observations are captured once per judgment and shared across lead and both review looks. "
+    "Behavior probes run from a clean tracked checkout with probes laid in (root dependencies remain; /tmp is private); observations are shared across lead and reviews. "
 )
 _PREFLIGHT = (
-    "Checkpoint Interface: preflight-advice\n"
-    "Design the solution and write compact probes covering the requested change, kept behaviour at affected original decision sites, and the real caller observation. "
-    + _FOLDER +
-    "Record in your reply: settled readings, deletion scope and reuse verified against the original's deciding source. "
-    "Bind kept behaviour to exact original results, apparent defects included (report them); never write competing production code.\n"
-    "Bind kept outputs through the printed `WORKFLOW_RESULT=<JSON>` the engine compares, with no stored copy of original outputs. "
-    "In a `change:` probe assert only what changes; keep every other check where the original runs it at approval. "
-    "For every guard, branch or value the design deletes or stops reading, bind in a `kept:` probe each other outcome it decides in the original.\n"
-    "Apply the `code-quality` rubric: add one or more `observe: COMMAND` rows (one per paid phase) running the real project entry command "
-    "on actual or representative dense project data with production-owned state transitions (no synthetic generated stand-ins), under the runtime's own profiler or counter "
-    "directly on the real entry process itself (never a check file, never an outer subprocess wrapper that only profiles waitpid, never an inner helper with build/setup outside the profiled call), "
-    "with product output redirected elsewhere, printing totals, largest owners, and process starts where the runtime gives them—or `attribution unavailable` and why. "
-    "Cut-and-repeat loop: read the candidate's `observe:` head, remove the largest avoidable owner, re-judge, and repeat until what remains is necessary work. "
+    "Checkpoint Interface: preflight-advice\nDesign the solution and write compact probes covering the requested change, kept behaviour at affected original decision sites, and the real caller observation. " + _FOLDER +
+    "Record in your reply: settled readings, deletion scope and reuse verified against the original's deciding source. Bind kept behaviour to exact original results, apparent defects included (report them); never write competing production code.\n"
+    "Bind kept outputs through the printed `WORKFLOW_RESULT=<JSON>` the engine compares, with no stored copy of original outputs. In a `change:` probe assert only what changes; keep every other check where the original runs it at approval. For every guard, branch or value the design deletes or stops reading, bind in a `kept:` probe each other outcome it decides in the original.\n"
+    "Apply `code-quality`: check and correct any existing `observe:` row, and write one only when missing (real project entry on dense project data with production-owned state transitions (no synthetic stand-ins) under the runtime profiler/counter, never a wrapper or inner helper, printing totals, largest owners, and process starts—or `attribution unavailable` and why). "
     "Stay brief: verify once and reply with design, dominant observed owners, and explicit user limits."
 )
 _DISPUTE = (
-    "Checkpoint Interface: the lead's dispute\n"
-    f"The lead disputes your ruling; its text and any {FOLDER}/ diff follow. "
-    "Reuse the held caller observations; apply the `code-quality` rubric's dispute rules. "
-    f"Write any one-off diagnostic scripts in the scratch directory, never in {FOLDER}/. "
-    "Edit contract or probes in place only when justified: unchanged probes keep your ruling. Reply briefly with reasons."
+    f"Checkpoint Interface: the lead's dispute\nThe lead disputes your ruling; its text and any {FOLDER}/ diff follow. Reuse the held caller observations; apply the `code-quality` rubric's dispute rules. "
+    f"Write any one-off diagnostic scripts in the scratch directory, never in {FOLDER}/. Edit contract or probes in place only when justified: unchanged probes keep your ruling. Reply briefly with reasons."
 )
 _FINAL_BASE = (
-    "Checkpoint Interface: final-review\n"
-    "Start from probe results and diff against the request; inspect the original overlay wherever the diff deletes or rewrites a decision. "
-    "Audit every condition, branch or guard the diff deletes against the original and the request — never trusting contract.md or existing probes alone — "
-    "and record any outcome that changes unasked as a failing `kept:` probe (apparent defects included). "
-    "Probe uncovered paths, regressions and surviving outcomes at original decision sites beyond existing fixtures: "
-    "spec-grammar boundaries, resource teardown on every exit (close, return, finally, cancellation), state-transition order around removed items. "
-    "Enforce the `code-quality` rubric's cost and dispute rules: reject surviving waste, benchmark-only or unsafe shortcuts, "
-    f"and any weakened probe in the {FOLDER}/ diff.\n"
+    "Checkpoint Interface: final-review\nStart from probe results and diff against the request; inspect the original overlay wherever the diff deletes or rewrites a decision. "
+    "Audit every condition, branch or guard the diff deletes against the original and the request — never trusting contract.md or existing probes alone — and record any outcome that changes unasked as a failing `kept:` probe (apparent defects included). "
+    "Probe uncovered paths, regressions and surviving outcomes at original decision sites beyond existing fixtures: spec-grammar boundaries, resource teardown on every exit (close, return, finally, cancellation), state-transition order around removed items. "
+    f"Enforce the `code-quality` rubric's cost and dispute rules: reject surviving waste, benchmark-only or unsafe shortcuts, and any weakened probe in the {FOLDER}/ diff.\n"
     "Group failures by root cause and repair in the owning module (codebase-design). " + _FOLDER +
-    "Write probes there (manifest lines added for you). For actionable, in-scope defects supply a failing probe and one cumulative compatibility-preserving repair diff "
-    "outside the checkout that passes every probe and preserves approved cases; reuse the shared real-caller observations in `probes` instead of writing duplicate bespoke cost scripts or profilers unless a concrete gap or contradiction requires a targeted behavior probe. "
+    "Write probes there (manifest lines added for you). For actionable, in-scope defects supply a failing probe and one cumulative compatibility-preserving repair diff outside the checkout that passes every probe and preserves approved cases; reuse the shared real-caller observations in `probes` instead of writing duplicate bespoke cost scripts or profilers unless a concrete gap or contradiction requires a targeted behavior probe. "
     "If an approved case is provably contradicted or prescribes an inferior mechanism, replace it with real caller evidence inside the same verified repair (never weaken behavior or explicit user limits). "
-    "A question never waives repair of actionable failures—reserve decision questions strictly for genuine unresolved user authority or unsafe blockers. "
-    "Record once below: claims with probe command or decision question, and the repair. "
-    "Failing probes stay open; passing probes are coverage; repairs must pass all probes and apply to the checkout. "
-    "Cut-and-repeat loop: read the candidate's `observe:` output, remove the largest avoidable owner, and repeat until what remains is necessary work. "
-    "Return `commit-ready` only after naming the candidate's largest remaining observed owners and why each is necessary work or outside the requested operation. "
-    "Keep probes under 1 minute. `commit-ready` only with nothing open; `context-mismatch` only for identity mismatch. "
-    "Reply briefly."
+    "A question never waives repair of actionable failures—reserve decision questions strictly for genuine unresolved user authority or unsafe blockers. Record once below: claims with probe command or decision question, and the repair. Failing probes stay open; passing probes are coverage; repairs must pass all probes and apply to the checkout. "
+    "Return `commit-ready` only after naming the candidate's largest remaining observed owners and why each is necessary per `code-quality`; repair any `observe:` row printing no totals or owners in place. "
+    "Keep probes under 1 minute. `commit-ready` only with nothing open; `context-mismatch` only for identity mismatch. Reply briefly."
 )
 
 
@@ -604,10 +579,9 @@ def main(argv: list[str] | None = None) -> int:
                         hdr = f"{_FINAL_BASE}\nRecording call, which returns its result: {call}\nFINDINGS.json: {FINDINGS_SHAPE}\n\n=== This consult: " + (
                             "a return review\nJudge what changed since you last judged, open findings and any dispute. Reuse the shared real-caller observations and current proof; keep unresolved actionable findings open with a targeted probe or verified repair."
                             if cp["return"] else "Judge the whole change.")
-                        hdr += ("\nLook 1. Start from cost, reach, and `observe:` observations: read each `observe:` command line itself to verify it runs the real project entry command for each paid phase (no inner-helper or build-outside-profile shortcut) "
-                                "and exercises the production state transitions and changed/removed branches. Challenge the candidate's largest remaining observed owners and drive the cut-and-repeat loop."
+                        hdr += ("\nLook 1. Start from cost, reach, and `observe:` observations: read each `observe:` command line to verify it runs the real project entry for each paid phase (no inner-helper or build-outside-profile shortcut) and exercises production state transitions and changed/removed branches; challenge the candidate's largest remaining owners per `code-quality`."
                                 if cp["look"] == 1 else
-                                "\nLook 2. Start from full request compliance, preservation, boundary cases, teardown, earlier repairs, and naming the candidate's largest remaining observed owners with why each is necessary work or outside the requested operation.")
+                                "\nLook 2. Start from full request compliance, preservation, boundary cases, teardown, earlier repairs, and verifying the candidate's largest remaining observed owners are necessary per `code-quality`.")
                         hdr += " Both looks keep full independent blocking authority on any correctness or cost defect; reuse `probes` observations without rewriting bespoke cost scripts."
                     parts = [
                         f"=== {hdr}\n\n=== Advisor checkpoint binding\nworkflowId: {active_wid}\nphase: {phase}\nnextAction: {cp.get('nextAction')}\npassStartOid: {cp.get('passStartOid')}\nactiveCandidateTree: {cp.get('activeCandidateTree')}\n",
@@ -635,27 +609,28 @@ def main(argv: list[str] | None = None) -> int:
                         record_note(identity, "unavailable", reason=str(exc))
                     raise
                 atomic_write_bytes(held_file, json.dumps(held_map).encode("utf-8"))
+                answers = [answer.strip()]
                 for attempt in (0, 1):  # an answer the workflow cannot use goes back once, in the same session
+                    combined = "\n\n".join(filter(None, answers))
                     try:
                         with comparison_scope():
                             if not final:
-                                state = record_approval(identity, answer, design=decl, dispute=args.dispute)
+                                state = record_approval(identity, combined, design=decl, dispute=args.dispute)
                             elif (state := read_workflow(identity))["final"].get("recorded", 0) == cp["recorded"]:
                                 raise ValueError("you ended without recording a verdict: record it with the recording call, then reply")
                             elif args.dispute is not None:
-                                state = record_note(identity, "dispute", text=args.dispute, to="final", answer=answer.strip()[:2000])
+                                state = record_note(identity, "dispute", text=args.dispute, to="final", answer=combined[:2000])
                         break
                     except (WorkflowError, LedgerError, RepoIdentityError, ValueError, OSError) as exc:
                         if attempt:
                             if not final and args.dispute is None:  # its next consult opens with what was wrong
                                 record_note(identity, "returned", returned=str(exc)[:4000])
                             raise _ConsultError(str(exc), 2, final_answerless=final) from exc
-                        answer = runner.ask(f"The workflow could not use your answer:\nerror: {exc}\nCorrect it in place and answer again.\n", out_file)
+                        answers.append(runner.ask(f"The workflow could not use your answer:\nerror: {exc}\nCorrect it in place and answer again.\n", out_file).strip())
                 if final and state.get("nextAction") == "complete":
                     shutil.rmtree(orig_dir.parent, ignore_errors=True)
-                with comparison_scope():
-                    # a final consult's reply is the next step's, which the same workflow call takes
-                    sys.stdout.write(answer.strip() + "\n" + ("" if final else json.dumps(reply(identity, state), sort_keys=True) + "\n"))
+                with comparison_scope():  # a final consult's reply is the next step's, which the same workflow call takes
+                    sys.stdout.write(combined + "\n" + ("" if final else json.dumps(reply(identity, state, observations="observe"), sort_keys=True) + "\n"))
                 sys.stdout.flush()
         log(f"codex_advisor_complete status=0 provider={provider}\n")
         return 0

@@ -12,7 +12,7 @@ import subprocess
 import sys
 import uuid
 from pathlib import Path
-from typing import Sequence
+from typing import Literal, Sequence
 
 from ._workflow_db import EvidenceWrite, LedgerError, LedgerMutation, WorkflowError, evidence_write, mutation as _ledger_mutation, read_active, read_evidence
 from .case_runner import (
@@ -929,7 +929,8 @@ def _sentence(identity: RepoIdentity, state: JsonObject, *, current: bool) -> st
     if state.get("phase") in ENDED:
         return "This pass was abandoned: begin --slug NAME starts another."
     if action == "edit":
-        return f"Make the change, then {again}: its context and review are chosen from the actual diff."
+        return (f"Run the command the user runs under the runtime's profiler on this clean tree, write it as the `observe:` row in {FOLDER}/manifest "
+                f"and write {FOLDER}/contract.md from what it shows, then make the change and {again}: its context and review are chosen from the actual diff.")
     if action == "approve":
         return (f"This change is low risk ({diff_risk(identity, state, active_candidate_tree(identity))[1]}). Write its probes in "
                 f"{FOLDER}/ (manifest and probe files), then {again} to approve them on the original.")
@@ -962,7 +963,7 @@ def _sentence(identity: RepoIdentity, state: JsonObject, *, current: bool) -> st
     return "Nothing is left to call: the pass is complete while this code and folder stand."
 
 
-def reply(identity: RepoIdentity, state: JsonObject, *, observations: bool = False, just_bound: bool = False, **details: object) -> JsonObject:
+def reply(identity: RepoIdentity, state: JsonObject, *, observations: bool | Literal["observe"] = False, just_bound: bool = False, **details: object) -> JsonObject:
     """What a lead acts on after an operation: the next step, the probes that do not pass with the version and last
     output line of each, the cost line, the open findings."""
     judged, action = state.get("judged") or {}, state.get("nextAction")
@@ -992,8 +993,11 @@ def reply(identity: RepoIdentity, state: JsonObject, *, observations: bool = Fal
                    *([f"changed in {FOLDER}/ since approval: " + ", ".join(changed)] if changed else [])]
         if opening:
             result["finalReportBeginsWith"] = opening
-    # The resuming lead reads a bounded prefix: keep actions and open findings ahead of the evidence.
-    if observations and current and (rows := (evidence_document(identity, judged.get("evidence")) or {}).get("rows")):
+    if observations == "observe":
+        rows = [{**r, "arms": r["arms"][:1]} for r in (evidence_document(identity, (state.get("approval") or {}).get("evidence")) or {}).get("rows") or () if r.get("kind") == "observe"]
+    else:
+        rows = (evidence_document(identity, judged.get("evidence")) or {}).get("rows") if observations and current else None
+    if rows:  # keep actions and open findings ahead of the evidence
         result["observations"] = _probe_views(rows)
     return {**result, **details}
 

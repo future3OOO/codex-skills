@@ -41,17 +41,20 @@ def base_environment() -> dict[str, str]:
             "SHLVL": "0", "PYTHONDONTWRITEBYTECODE": ""}
 
 
-def probe_command(identity: RepoIdentity, text: str) -> tuple[list[str], dict[str, str]]:
-    """A probe's words after its leading NAME=VALUE assignments, and the environment it runs in: the caller's without
-    what the workflow owns, then the assignments, the checkout first on the import path. No shell reads the words."""
-    words = shlex.split(text)
+def split_assignments(words: list[str]) -> tuple[list[str], dict[str, str]]:
     leading = next((index for index, word in enumerate(words) if not _ASSIGN_RE.match(word)), len(words))
     if leading == len(words):
         raise ValueError("a probe command names an executable")
-    environment = base_environment() | dict(word.split("=", 1) for word in words[:leading])
+    return words[leading:], dict(word.split("=", 1) for word in words[:leading])
+
+
+def probe_command(identity: RepoIdentity, text: str | list[str]) -> tuple[list[str], dict[str, str]]:
+    """Direct words and environment, with leading assignments and the checkout first on the import path."""
+    words, assignments = split_assignments(shlex.split(text) if isinstance(text, str) else text)
+    environment = base_environment() | assignments
     environment["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(
         os.path.normpath(os.path.join(identity.root, entry)) for entry in (identity.root, *environment.get("PYTHONPATH", "").split(os.pathsep))))
-    return words[leading:], environment
+    return words, environment
 
 
 @contextmanager

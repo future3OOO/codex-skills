@@ -3,15 +3,17 @@ from __future__ import annotations
 
 from collections import ChainMap
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from functools import lru_cache, partial
 import hashlib
+from itertools import groupby
 from io import BytesIO
 import json
 import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import shutil
 import stat
 from statistics import median
@@ -24,7 +26,7 @@ from typing import Callable, TypeVar
 
 from . import SESSION_LOG, secure_dir
 from ._workflow_db import WorkflowError, read_active
-from .command_runner import _tail, join_streams, probe_command, run as _run
+from .command_runner import _tail, join_streams, probe_command, run as _run, split_assignments
 from .repo_identity import CanonicalRoot, RepoIdentity
 from .state_store import _EXECUTION, _flock, _git, atomic_write_bytes, blob_reader, comparison_scope, repo_state_dir
 
@@ -122,29 +124,43 @@ def _node_inputs(root: Path) -> list[tuple]:
     return metadata
 
 
-def _rests_on(identity: RepoIdentity, words: list[str], environment: dict[str, str], probes: dict) -> str:
-    """What a run rests on beyond its tree and its command: the environment, the programs the command names and
-    their package folders. A recorded run is taken again only while this is unchanged. The programs are the
-    executable and each following word found on the search path, up to the first that is not: an option, an
-    assignment, a number, a probe file and a path of the checkout are passed over unlooked, because a word the
-    search path does not hold costs 40 ms on one of 80 folders."""
+def _rests_on(identity: RepoIdentity, words: list[str], environment: dict[str, str], probes: dict, observe: bool) -> tuple[str, tuple[str, ...] | None]:
+    """Fingerprint the real environment, named tools and packages. Stop at the first non-program
+    argument (one PATH miss may cost 40 ms). Shell token groups only hint at dependencies, never argv."""
+    inputs = sorted(environment.items())
     def digest():
-        search = os.pathsep.join(os.path.join(identity.root, entry) for entry in os.get_exec_path(environment))
-        programs = [_executable(identity, words[0], environment)]
-        for word in words[1:]:
-            if (os.sep in word or word[:1] in ("", *"-0123456789") or "=" in word or word.partition("::")[0] in probes
-                    or os.path.lexists(os.path.join(identity.root, word))):
-                continue
-            found = _sample_input(("which", word, search), lambda word=word: shutil.which(word, path=search))
-            if found is None:
-                break
-            programs.append(found)
+        programs = []
+        def collect(words, environment):
+            name = _executable(identity, words[0], environment)
+            if observe and os.sep in words[0] and not os.access(name, os.X_OK):
+                return
+            programs.append(name)
+            for word in words[1:]:
+                if (os.sep in word or word[:1] in ("", *"-0123456789") or "=" in word or word.partition("::")[0] in probes
+                        or os.path.lexists(os.path.join(identity.root, word))):
+                    continue
+                try:
+                    programs.append(_executable(identity, word, environment))
+                except Unstartable:
+                    break
+        if observe:
+            programs.append(words[0])
+            lex = shlex.shlex(words[2], posix=True, punctuation_chars="();&|")
+            lex.whitespace_split = True
+            with suppress(ValueError):  # leave syntax diagnostics to the shell
+                for op, group in groupby(lex, lambda word: bool(word) and not word.strip(lex.punctuation_chars)):
+                    if not op:
+                        with suppress(ValueError, Unstartable):  # assignments, builtins or dynamic commands
+                            names, overrides = split_assignments(list(group))
+                            collect(names, environment | overrides if overrides else environment)
+        else:
+            collect(words, environment)
         tools = [_tool_input(name) for name in programs]
         roots = {root.parent.parent for name, target, _ in tools for root in (Path(name), Path(target))}
         packages = sorted({(str(path), path.stat().st_mtime_ns) for root in roots for path in root.glob("lib/python*/*-packages")})
         nodes = _sample_input(("node-packages", identity.root), lambda: _node_inputs(Path(identity.root)))
-        return hashlib.sha256(json.dumps([sorted(environment.items()), tools, packages, nodes]).encode()).hexdigest()
-    return _sample_input(("rests", identity.root, *words, *sorted(environment.items())), digest)
+        return hashlib.sha256(json.dumps([inputs, tools, packages, nodes]).encode()).hexdigest(), tuple(programs) if observe else None
+    return _sample_input(("rests", identity.root, observe, *words, *inputs), digest)
 
 
 def _stamp(path: Path | str):
@@ -393,7 +409,7 @@ def _restore_case(state, before):
     clean(root)
 
 
-def _after(previous, identity, state, command, timeout, environment, cancel, memory, objects, *, first=False, scope=None, head=False):
+def _after(previous, identity, state, command, timeout, environment, cancel, memory, objects, *, first=False, scope=None, profile_tools=None):
     """One run on a prepared tree: the first of a tree whose runs wait for it runs in the tree itself, which is
     restored afterwards and keeps what it built; every other run gets an overlay of its own."""
     if previous is not None:
@@ -416,7 +432,7 @@ def _after(previous, identity, state, command, timeout, environment, cancel, mem
             before = {name: _stamp(private["root"] / name) for name in [*state["managed"], *state["metadata"]]} if restore else {}
             try:
                 result = _execute_case(identity, private["root"], command, timeout, environment, cancel, memory, objects,
-                                       overlay=private if private.get("lower") else None, head=head)
+                                       overlay=private if private.get("lower") else None, profile_tools=profile_tools)
                 if restore:
                     private["result"] = result
                 if state["measure"] and not result["timedOut"]:
@@ -595,7 +611,8 @@ def native_output(output: bytes) -> str:
 
 
 def _execute_case(identity: RepoIdentity, root: Path, command: list[str], timeout: float, environment: dict[str, str],
-                  cancel, memory: int, objects, *, overlay=None, head: bool = False) -> JsonObject:
+                  cancel, memory: int, objects, *, overlay=None, profile_tools: tuple[str, ...] | None = None) -> JsonObject:
+    head = profile_tools is not None
     with ExitStack() as resources:
         base = overlay["scratch"] if overlay else Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="workflow-proof-", dir="/tmp")))
         private_tmp = base / "tmp"
@@ -615,9 +632,9 @@ def _execute_case(identity: RepoIdentity, root: Path, command: list[str], timeou
         binding.extend(arg for key, value in env.items() if runner_env.get(key) != value for arg in ("--setenv", key, value))
         dependencies = Path(identity.root) / "node_modules"
         runtimes = [dependencies] if dependencies.is_dir() else []
-        runtime = Path(actual[0]).parent.parent
-        if runtime.is_relative_to(identity.root) and (runtime / "pyvenv.cfg").is_file():
-            runtimes.append(runtime)
+        for runtime in dict.fromkeys(Path(name).parent.parent for name in profile_tools or actual[:1]):
+            if runtime.is_relative_to(identity.root) and (runtime / "pyvenv.cfg").is_file():
+                runtimes.append(runtime)
         for index, runtime in enumerate(runtimes):
             runtime_upper = base / f"runtime-{index}"
             runtime_work = base / f"runtime-work-{index}"
@@ -1049,11 +1066,11 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
             row_probes = unit_probes[owner_folder] if isolated else probes
             row_laid = unit_laid[owner_folder] if isolated else laid
         try:
-            words, environment = probe_command(identity, row["command"])
+            words, environment = probe_command(identity, ["/bin/sh", "-c", row["command"]] if is_observe else row["command"])
             row["named"] = not is_observe and bool(_named_probes(identity, words, row_probes))
             if row["kind"] == "change" and not row["named"]:
                 raise Unstartable(NAMES_NONE)
-            rests = _rests_on(identity, words, environment, row_probes)
+            rests, profile_tools = _rests_on(identity, words, environment, row_probes, is_observe)
         except (ValueError, Unstartable) as exc:
             row.update(verdict="fail", version="original", why=str(exc))
             continue
@@ -1097,7 +1114,7 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
             _require_overlay(_executable(identity, "bwrap", environment))
             alone[key] = partial(_after, scope["first"].get(row_laid[version]) if state["wait"] else None, identity, state, words,
                                  MAX_CASE_SECONDS, environment, scope["cancel"], first=row_laid[version] not in scope["first"],
-                                 scope=scope, head=is_observe)
+                                 scope=scope, profile_tools=profile_tools)
             pending[key] = scope["pool"].submit(alone[key], scope["memory"], tuple(scope["objects"].items()))
             pending_folders[key] = row_folder
             if state["wait"]:
