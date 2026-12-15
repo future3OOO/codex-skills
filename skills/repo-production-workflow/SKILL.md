@@ -60,7 +60,8 @@ is edited in place, and each review's diff covers the folder like code.
   the largest avoidable owner, and repeat until what remains is necessary work; Look 1
   reads each `observe:` command line itself to verify the real project entry command,
   and reviews return `commit-ready` only after naming the candidate's largest remaining
-  owners and why each is necessary work or outside the requested operation.
+  owners and why each is necessary work or outside the requested operation. New
+  manifests refuse `floor:`.
 
 A probe prints `WORKFLOW_RESULT=<JSON>` for what both versions keep, before asserting
 what changes: the two values must be equal. A real-caller behavior probe may also print

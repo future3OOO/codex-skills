@@ -802,6 +802,8 @@ def read_folder(identity: RepoIdentity, versions: tuple[str, ...], floor_folder:
             if key not in listed:
                 listed.add(key)
                 manifest.append((kind, command))
+    errors += [f"floor: is retired; use observe: COMMAND instead: {cmd}" for kind, cmd in manifest
+               if kind == "floor" and (kind, cmd) not in approved_owners]
     unit_probes = _approved_units(identity, approved_owners, manifest, folder)
     checked = (probes, *(files for files in unit_probes.values() if files and files != probes))
     names = set().union(*checked)
