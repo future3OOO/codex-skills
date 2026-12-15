@@ -20,13 +20,13 @@ jump from Repo Context Forge straight to edits.
 `$tdd` owns the original/candidate comparison. Use `$diagnose` only when a
 repair or a raised issue stays unresolved.
 
-Docs-only work creates no workflow or slug. Verify checkout/branch, inspect files
-directly, edit minimally, clean up, run diff checks, and after any required review,
-commit, then push and open/update the PR when a remote exists, following
-`$HOME/.codex/skills/repo-production-workflow/PR-DELIVERY.md`. Skip Repo Context Forge
-and GitNexus. Governance docs that change agent behavior (`AGENTS.md`,
-`CLAUDE.md`, `docs/agents/`) also require independent `$code-review` before
-handoff.
+On production passes both advisor looks review the entire change, including agent docs.
+Do not add a separate reviewer.
+
+Docs-only work skips workflow, slug, Repo Context Forge and GitNexus. Verify checkout and branch,
+inspect directly, edit minimally, clean up and check the diff. In docs-only work, require independent
+`$code-review` before commit if `AGENTS.md`, `CLAUDE.md` or `docs/agents/` changes agent behavior.
+Commit, then push and open/update the PR if a remote exists, per `$HOME/.codex/skills/repo-production-workflow/PR-DELIVERY.md`.
 
 - Escalate to `$repo-large-implementation` before coding when work needs a new
   tracked plan, branch strategy, remediation map, or multi-PR coordination.
@@ -41,37 +41,36 @@ For codex-skills installation, follow
 
 ## Think Before Coding
 
-- State assumptions before implementing; surface materially different readings
-  of the request and simpler approaches. Code is truth: wording about behavior the
-  request keeps summarizes the original code, so the original's result stands.
-  When an instruction file or doc disagrees with the code, trace the code to the
-  real owner and follow it; the doc alone never justifies changing code. Fix a
-  stale doc in the change's scope, report any other mismatch, and name each in
-  your final reply. The request, its governing artifact and these rules still bind.
-  For new behavior, the code or engine that already defines a term is its
-  authority: probe the new code against that owner's result.
-  Replacements and bypasses must preserve the owner's supported protocol behavior,
-  including custom implementations. A type check proves no semantic equivalence.
-- Decide a material unknown from the code, the request and the recorded evidence,
-  record the decision in one line, and continue; stop only before a destructive,
-  irreversible or outside-the-worktree action.
+- Before design, trace the user's request through caller to owner. Profile
+  the original at the caller's entry. Identify dominant avoidable work by
+  request, state transition and frequency.
+- State assumptions, materially different readings and simpler approaches.
+  For preserved behavior, match original results. For new terms, probe
+  against their owner. Replacements and bypasses must preserve supported
+  protocols including custom implementations. Types alone prove no equivalence.
+- Where docs or instructions misstate behavior, follow the owning code.
+  Fix stale docs in scope and report every mismatch at handoff. A mismatch
+  alone never warrants a code change. The request, governing artifact and
+  these rules still bind.
+- Resolve material unknowns from code, request and recorded evidence.
+  Record one line and continue. Stop only before destructive, irreversible
+  or outside-the-worktree actions.
 
 ## Minimal Whole-System Cost
 
 - Performance is a requirement: the objective is the minimal whole-system cost for the required behavior. Ask what the change costs the person using it: they demand bare-metal performance with no regressions. A measured or obvious cost in code the change touches or its operation runs through, including behavior intersecting it, is part of the change. Include every optimization whose measured cost is less than what it saves, in `$delivery-governance` size, in work on every operation it touches and in stored data. A cost stays only with a measurement showing its cheapest removal costs more.
-- Assume your first implementation is bloated. Find the best justified whole-system design for the objective, including production code,
-  tests, scripts, documentation, maintenance and execution; keep only what it needs while preserving required behavior and proof. Retain real
-  attack probes; cut redundant scaffolding and mocked unit-test bloat from this change.
-- Every change must remove unnecessary workflow ceremony. Reviewer-requested
-  follow-up commits must reduce `$delivery-governance` size unless a demonstrated lower whole-system cost at the same required behavior justifies necessary growth.
-- Preserve required behavior and proof. Every changed line must serve the request; lowering the whole-system cost of code the change touches serves it.
-- Patch size, verification effort and the kind of change (a cache, a stored field, a schema version, a wider edit) are not measurements.
+- Challenge the first design. Keep only code, tests, scripts and docs that serve
+  the request or reduce total cost, including maintenance. Keep real attack probes.
+  Cut redundant scaffolding, mocks and workflow ceremony.
+- Reviewer-requested follow-ups must reduce `$delivery-governance` size unless
+  measured savings at equal behavior justify growth. Patch size, verification
+  effort and the kind of change (cache, stored field, schema version, wider
+  edit) are not measurements.
 
 ## Root-Cause Changes
 
-- Match existing style. Code the change edits or its requested operation runs
-  through is in scope: refactor or optimize inefficient, duplicated or dead code
-  there, with recorded cases proving preserved behavior. Outside that scope, report it.
+- Match existing style. Remove waste, duplication and dead code on the edited
+  and requested paths. Prove preservation on recorded cases. Report issues elsewhere.
 - Remove code, tests, docs and artifacts made obsolete by this change.
 - Do not leave TODO, FIXME, HACK, placeholders, dummy adapters, temporary
   bypasses, broad catch/pass, blanket suppressions, fake-green code,

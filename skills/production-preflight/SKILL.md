@@ -24,18 +24,16 @@ invariants and proof surface; an unnamed material part blocks recording.
 
 ## What To Produce
 
-One file: `.workflow-probes/contract.md`, concise prose for the advisor and reviewers who read it.
-The preflight advisor writes the probes that falsify it into the same folder and records its
-settled readings in its reply; a plan may reference the contract but owns no copy. Record required
-outcomes, not provisional implementation choices. Keep design reasoning in the
-existing advisor context. Keep ordinary local work short; transaction-sensitive
-work names the full surrounding surface.
+Write only `.workflow-probes/contract.md`. Plans link to it. The advisor writes
+probes alongside it and returns settled readings. Keep design reasoning in the consult.
 
 ### The contract
 
-State required outcomes, preservation obligations, applicable constraints and their sources.
-Keep unresolved predictions visible. Preserve required outcomes rather than a proposed mechanism's intermediate
-state. TDD revisits those responsibilities against the actual diff.
+Pin representative requests, data and starting state independently of the edited
+source. Bind the caller's entry and arguments to observable results, effects,
+legitimate failures and dominant cost. State what must change and stay, constraints
+and sources. Distinguish predictions from measurements. Leave implementation open.
+TDD checks these obligations against the diff.
 
 Before choosing an implementation or writing tests, investigate each behavioral
 predicate that decides an outcome:
