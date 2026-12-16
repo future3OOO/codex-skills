@@ -200,6 +200,21 @@ def _conversion_paths(identity: RepoIdentity) -> tuple[list[Path], list[Path]]:
     return config_paths, attr_paths
 
 
+def _directory_feeds_index(identity: RepoIdentity, directory: Path) -> bool:
+    """Git status cannot see new ignore rules for staged additions or conversions on stat-clean files."""
+    configs, attrs = _conversion_paths(identity)
+    info, user, *_ = attrs
+    paths = [*configs, *attrs, info.with_name("exclude"), user.with_name("ignore")]
+    data = _git(identity, "config", "--null", "--show-origin", "--path", "--get-regexp",
+                r"^core\.(attributesfile|excludesfile)$", accepted=(0, 1)).split(b"\0")
+    root = Path(identity.root)
+    for origin, setting in zip(data[::2], data[1::2]):
+        paths.append(root / os.fsdecode(setting.partition(b"\n")[2]))
+        if origin.startswith(b"file:"):
+            paths.append(root / os.fsdecode(origin[5:]))
+    return any(path.is_relative_to(directory) or Path(os.path.realpath(path)).is_relative_to(directory) for path in paths)
+
+
 def _conversion_stat_stamp(identity: RepoIdentity) -> tuple[str | None, list[Path]]:
     """Stat-only fingerprint of Git config/attribute inputs (zero file opens on cache hit)."""
     if os.environ.get("GIT_ATTR_SOURCE"):
@@ -354,14 +369,33 @@ def _candidate_matches(identity: RepoIdentity, expected: str) -> bool:
         return active_candidate_tree(identity) == expected
     if scope["candidates"][identity.root] != expected:
         return False
-    env = {**os.environ, "GIT_INDEX_FILE": scope["indices"][identity.root]}
+    return _staged_changes(identity) is not None
+
+
+def _staged_changes(identity: RepoIdentity) -> list[bytes] | None:
+    """Status against the captured index, or None on worktree drift."""
+    env = {**os.environ, "GIT_INDEX_FILE": _EXECUTION.get()["indices"][identity.root]}
     checked = subprocess.run(
         ["git", "-C", str(identity.root), *_STAT_FLAGS, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal", "--ignore-submodules=dirty"],
         env=env, capture_output=True, check=False,
     )
     if checked.returncode != 0:
         raise OSError(checked.stderr.decode("utf-8", "replace"))
-    return all(entry[1:2] == b" " for entry in checked.stdout.split(b"\0") if entry)
+    entries = checked.stdout.split(b"\0")
+    return entries if all(entry[1:2] == b" " for entry in entries if entry) else None
+
+
+@contextlib.contextmanager
+def replacing_ignored_directory(identity: RepoIdentity, directory: Path):
+    """Reuse the capture unless replacing a self-ignoring directory changes the checkout or its Git inputs."""
+    replacing = os.path.lexists(directory)
+    # Check before moving an old directory: even the configuration can disappear with it.
+    affected = replacing and _directory_feeds_index(identity, directory)
+    yield
+    # A new ignore file can only hide additions, so clean starts need no config query.
+    if affected or (changes := _staged_changes(identity)) is None or (
+            not replacing and any(row.startswith(b"A") for row in changes) and _directory_feeds_index(identity, directory)):
+        _EXECUTION.get()["candidates"].pop(identity.root)
 
 
 def _paths(identity: RepoIdentity, *args: str) -> list[str]:

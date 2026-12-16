@@ -23,7 +23,7 @@ from .repo_identity import RepoIdentity
 from .workflow_documents import validate_advisor_projection, validate_design_declaration
 from .state_store import (
     _EXECUTION, _candidate_matches, _flock, _git, active_candidate_tree, analysis_unchanged, changed_paths,
-    comparison_scope, drifted_since, is_reviewable_path, read_blobs, repo_state_dir, utc_timestamp,
+    comparison_scope, drifted_since, is_reviewable_path, read_blobs, replacing_ignored_directory, repo_state_dir, utc_timestamp,
 )
 
 JsonObject = dict[str, object]
@@ -171,7 +171,10 @@ def fresh_look(state: JsonObject) -> int | None:
 def next_action(identity: RepoIdentity, state: JsonObject, candidate: str, folder: str | None) -> str:
     approval = state.get("approval")
     if not approval and (risk := diff_risk(identity, state, candidate)[0]) != "full":
-        return "edit" if risk == "pending" else "approve"  # context and preflight wait for a change that is not low risk
+        if risk == "low":
+            return "approve"  # low-risk change made directly keeps its route
+        if folder is None or not folder_text(identity, "contract.md").strip():
+            return "edit"
     low = bool(approval) and approval.get("route") == "low"
     if low and _low_route(identity, state, candidate):
         pass  # a low-risk change proceeds without a context packet
@@ -222,8 +225,8 @@ def begin_or_resume(identity: RepoIdentity, slug: str, intent: str = "") -> tupl
         transaction.append(state, "begin", activate=True)
     if previous:
         _discard_execution_tree(identity, previous)
-    new_folder(identity, previous)  # the folder belongs to one pass: an earlier one is stored with the pass that wrote it
-    _EXECUTION.get()["candidates"].pop(identity.root, None)
+    with replacing_ignored_directory(identity, Path(identity.root) / FOLDER):
+        new_folder(identity, previous)  # an earlier folder is stored with the pass that wrote it
     return _live(identity, state), True
 
 
@@ -933,8 +936,8 @@ def _sentence(identity: RepoIdentity, state: JsonObject, *, current: bool) -> st
     if state.get("phase") in ENDED:
         return "This pass was abandoned: begin --slug NAME starts another."
     if action == "edit":
-        return (f"Run the command the user runs under the runtime's profiler on this clean tree, write it as the `observe:` row in {FOLDER}/manifest "
-                f"and write {FOLDER}/contract.md from what it shows, then make the change and {again}: its context and review are chosen from the actual diff.")
+        return (f"Write {FOLDER}/contract.md (outcomes, preserved behavior, constraints) without profiling or editing production code, then {again}: "
+                f"context and preflight run on this clean original before you implement. For a low-risk string-only edit, make the edit directly and {again}.")
     if action == "approve":
         return (f"This change is low risk ({diff_risk(identity, state, active_candidate_tree(identity))[1]}). Write its probes in "
                 f"{FOLDER}/ (manifest and probe files), then {again} to approve them on the original.")
@@ -952,6 +955,8 @@ def _sentence(identity: RepoIdentity, state: JsonObject, *, current: bool) -> st
             return (f"{questions[0]['id']} asks: {questions[0]['decision']} Edit the code and {again}, or answer it with args "
                     '["dispute", "YOUR ANSWER"].')
         candidate, gate = active_candidate_tree(identity), state.get("gate") or {}
+        if not current and candidate == original_tree(identity, state):
+            return f"Implement the approved design and floors, then {again}."
         failing_floor = not judged.get("green") and any(row.get("probe", "").startswith("floor:") for row in judged.get("failing", ()))
         if failing_floor and (judged.get("tree") == candidate
                               or (disputes := state.get("disputes")) and disputes[-1].get("stands") and disputes[-1].get("tree") == candidate):

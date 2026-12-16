@@ -21,7 +21,7 @@ Follow AGENTS.md's Production Repo Workflow section for isolation. Every call go
 through the workflow tool, runs to its end and returns the result: there is nothing
 to wait on or poll.
 
-- `["begin", "--slug", "<task>"]` starts a pass and runs the context bootstrap. In a
+- `["begin", "--slug", "<task>"]` starts a pass. In a
   fresh session it records the opening message verbatim; add `--intent-file` with the
   verbatim body of a document it names. Deep in a session, or outside Codex, pass the
   task's exact requirements, in the user's words, with `--intent-file`.
@@ -72,8 +72,11 @@ killed for memory decides nothing.
 
 ### 1. Repo Context Forge
 
-`begin` returns the context packet. Stop on packet blockers. The packet fixes the
-initial target and coverage surface.
+For a full-risk change, write `.workflow-probes/contract.md` with `production-preflight`
+without profiling or editing production code first, then call `[]`. That call runs the
+context bootstrap and preflight on the clean original. Stop on packet blockers. The
+packet fixes the initial target and coverage surface. A low-risk string-only edit made
+directly keeps its route without context or preflight.
 
 ### 2. Task contract
 
@@ -91,12 +94,12 @@ AGENTS.md's GitNexus checks on what the packet's rows leave unanswered.
 
 ### 4. Contract and preflight
 
-Write `.workflow-probes/contract.md` with `production-preflight`, then call `[]`.
-The preflight advisor investigates the same operation with full access, writes the
-real-caller behavior probes (carrying reusable observations) and replies with its design
-and settled readings.
+On that call, the preflight advisor profiles each paid phase, designs the solution,
+writes the `change:`, `kept:`, `observe:`, and failing `floor:` probes, and replies
+with its design and settled readings.
 The workflow judges the folder on the original and approves a manifest of probes in
-order there, whatever the reply says. The lead builds to the approved folder and its observations.
+order there, whatever the reply says. The lead then implements once to the approved
+design, probes, and floors.
 
 ### 5. Implement and compare
 
