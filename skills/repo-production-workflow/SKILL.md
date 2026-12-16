@@ -79,9 +79,10 @@ initial target and coverage surface.
 
 Derive verification from the user's intended production behavior using
 [Production Code's outcome verification](../production-code/SKILL.md#lowest-cost-implementation-decision).
-The lead owns correctness and performance for every task, through implementation
-and repair; the final advisor's looks challenge it. Use the packet to trace affected paths, state skipped and
-preserved surfaces, and establish review-budget fit.
+The lead owns correctness through implementation and repair. Preflight owns cost
+floors; the lead implements to them. Final-review looks verify behavior, preservation,
+teardown, and approved-floor integrity. Use the packet to trace affected paths,
+state skipped and preserved surfaces, and establish review-budget fit.
 
 ### 3. Packet-scoped GitNexus
 

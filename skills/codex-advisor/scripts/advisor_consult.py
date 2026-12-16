@@ -261,7 +261,7 @@ _PREFLIGHT = (
     "Checkpoint Interface: preflight-advice\nDesign the solution and write compact probes covering the requested change, kept behaviour at affected original decision sites, the real caller observation, and failing `floor:` cost checks. " + _FOLDER +
     "Record in your reply: settled readings, deletion scope and reuse verified against the original's deciding source. Bind kept behaviour to exact original results, apparent defects included (report them); never write competing production code.\n"
     "Bind kept outputs through the printed `WORKFLOW_RESULT=<JSON>` the engine compares, with no stored copy of original outputs. In a `change:` probe assert only what changes; keep every other check where the original runs it at approval. For every guard, branch or value the design deletes or stops reading, bind in a `kept:` probe each other outcome it decides in the original.\n"
-    "Apply `code-quality`: check/correct any `observe:` row (writing one if missing), and write failing `floor:` check(s) for each phase the profile shows the user pays. "
+    "Apply `code-quality`: preflight alone owns cost (reviews verify only and add no cost floors or cost repairs). Check/correct any `observe:` row (writing one per paid phase if missing), and write one tight failing `floor:` row per profiled phase with zero slack constants (0 for request-independent work; remaining work stated per request term or output row, growing both unused files and entries across two sizes). "
     "Stay brief: verify once and reply with design, dominant observed owners, floor ceilings, and explicit user limits."
 )
 _DISPUTE = (
@@ -269,15 +269,14 @@ _DISPUTE = (
     f"Write any one-off diagnostic scripts in the scratch directory, never in {FOLDER}/. Edit contract or probes in place only when justified: unchanged probes keep your ruling. Reply briefly with reasons."
 )
 _FINAL_BASE = (
-    "Checkpoint Interface: final-review\nStart from probe results and diff against the request; inspect the original overlay wherever the diff deletes or rewrites a decision. "
+    "Checkpoint Interface: final-review\nCheck probe results and diff against the request for behavior, preservation, boundary cases, teardown, and approved-floor integrity in the changed lines; inspect the original overlay wherever the diff deletes or rewrites a decision. "
     "Audit every condition, branch or guard the diff deletes against the original and the request — never trusting contract.md or existing probes alone — and record any outcome that changes unasked as a failing `kept:` probe (apparent defects included). "
     "Probe uncovered paths, regressions and surviving outcomes at original decision sites beyond existing fixtures: spec-grammar boundaries, resource teardown on every exit (close, return, finally, cancellation), state-transition order around removed items. "
-    f"Enforce the `code-quality` rubric's cost and dispute rules: reject surviving waste, benchmark-only or unsafe shortcuts, and any weakened probe in the {FOLDER}/ diff.\n"
+    f"Apply the `code-quality` rubric's dispute rules. Reject benchmark-only or unsafe shortcuts in required behavior and any weakened probe in the {FOLDER}/ diff. Do not open new cost fronts, add new `floor:` rows, or write product cost repairs; your only cost finding is an approved `floor:` weakened, dropped, or no longer reaching the changed code.\n"
     "Group failures by root cause and repair in the owning module (codebase-design). " + _FOLDER +
-    "Write probes there (manifest lines added for you; prefix cost findings with `floor: `). For actionable, in-scope defects supply a failing probe and one cumulative compatibility-preserving repair diff outside the checkout that passes every probe and preserves approved cases; keep any remaining avoidable cost open as a failing `floor:` row rather than a sentence, while reusing shared `observe:` outputs. "
-    "If an approved case or floor is provably contradicted or prescribes an inferior mechanism, replace it with real caller evidence inside the same verified repair (never weaken behavior, ceilings, or explicit user limits). "
+    "Write probes there (manifest lines added for you). For actionable behavior, preservation, teardown, or floor-integrity defects supply a failing probe and one cumulative compatibility-preserving repair diff outside the checkout that passes every probe and preserves approved cases. "
+    "If an approved behavior case is provably contradicted or prescribes an inferior mechanism for testing behavior, replace it with real caller evidence inside the same verified repair (never weaken behavior, approved floors, or explicit user limits). "
     "A question never waives repair of actionable failures—reserve decision questions strictly for genuine unresolved user authority or unsafe blockers. Record once below: claims with probe command or decision question, and the repair. Failing probes stay open; passing probes are coverage; repairs must pass all probes and apply to the checkout. "
-    "Return `commit-ready` only after naming the candidate's largest remaining observed owners and why each is necessary per `code-quality`; repair any `observe:` row printing no totals or owners in place. "
     "Keep probes under 1 minute. `commit-ready` only with nothing open; `context-mismatch` only for identity mismatch. Reply briefly."
 )
 
@@ -580,10 +579,10 @@ def main(argv: list[str] | None = None) -> int:
                         hdr = f"{_FINAL_BASE}\nRecording call, which returns its result: {call}\nFINDINGS.json: {FINDINGS_SHAPE}\n\n=== This consult: " + (
                             "a return review\nJudge what changed since you last judged, open findings and any dispute. Reuse the shared real-caller observations and current proof; keep unresolved actionable findings open with a targeted probe or verified repair."
                             if cp["return"] else "Judge the whole change.")
-                        hdr += ("\nLook 1. Start from cost, reach, and `observe:` observations: read each `observe:` command line to verify it runs the real project entry for each paid phase (no inner-helper or build-outside-profile shortcut) and exercises production state transitions and changed/removed branches; challenge the candidate's largest remaining owners per `code-quality`."
+                        hdr += ("\nLook 1. Verify behavior, preservation, reach, and approved-floor integrity in the changed lines: check that every approved `floor:` still runs unweakened and reaches the changed code, and that changed/removed branches preserve required behavior."
                                 if cp["look"] == 1 else
-                                "\nLook 2. Start from full request compliance, preservation, boundary cases, teardown, earlier repairs, and verifying the candidate's largest remaining observed owners are necessary per `code-quality`.")
-                        hdr += " Both looks keep full independent blocking authority on any correctness or cost defect; reuse `probes` observations without rewriting bespoke cost scripts."
+                                "\nLook 2. Verify full request compliance, preservation, boundary cases, resource teardown, earlier repairs, and that approved `floor:` checks remain intact.")
+                        hdr += " Both looks keep full independent blocking authority on correctness; reuse `probes` observations without rewriting bespoke cost scripts."
                     parts = [
                         f"=== {hdr}\n\n=== Advisor checkpoint binding\nworkflowId: {active_wid}\nphase: {phase}\nnextAction: {cp.get('nextAction')}\npassStartOid: {cp.get('passStartOid')}\nactiveCandidateTree: {cp.get('activeCandidateTree')}\n",
                         f"Scratch directory, outside the checkout, for a repair diff and FINDINGS.json: {scratch_dir}\nproseWords: {args.budget}\n" + overlay_header,

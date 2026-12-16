@@ -1000,7 +1000,7 @@ def reply(identity: RepoIdentity, state: JsonObject, *, observations: bool | Lit
     if observations == "observe":
         rows = [{**r, "arms": r["arms"][:1]} for r in (evidence_document(identity, (state.get("approval") or {}).get("evidence")) or {}).get("rows") or () if r.get("kind") == "observe"]
     else:
-        rows = (evidence_document(identity, judged.get("evidence")) or {}).get("rows") if observations and current else None
+        rows = [r for r in (evidence_document(identity, judged.get("evidence")) or {}).get("rows") or () if r.get("verdict") != "pass"] if observations and current else None
     if rows:  # keep actions and open findings ahead of the evidence
         result["observations"] = _probe_views(rows)
     return {**result, **details}
