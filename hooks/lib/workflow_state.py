@@ -603,11 +603,8 @@ def record_approval(identity: RepoIdentity, answer: str, *, design: JsonObject |
     stands = dispute is not None and _runnable_unchanged(identity, state.get("floorFolder") or (state.get("approval") or {}).get("folder"), folder)
     if not stands:
         document = _judge(identity, {**state, "approval": None}, original_tree(identity, state))
-        missing_observe = route != "low" and not document["errors"] and not any(row.get("kind") == "observe" for row in document["rows"])
-        if not (document["rows"] and document["approvable"]) or missing_observe:
+        if not (document["rows"] and document["approvable"]):
             reasons = judgment_lines(document, approval=True) or ([] if document["rows"] else ["its manifest lists no probe"])
-            if missing_observe:
-                reasons.append("full-risk approval requires at least one observe: COMMAND row")
             raise ValueError("the folder is not in order on the original: " + "; ".join(reasons))
         folder = document["folder"]
     candidate = active_candidate_tree(identity) if dispute is not None else None

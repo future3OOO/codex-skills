@@ -54,11 +54,10 @@ is edited in place, and each review's diff covers the folder like code.
   on the candidate; it names a probe file or its directory. `kept: COMMAND` passes on
   both and may run tracked tests. `floor: COMMAND` runs a cost check with probes laid
   in and passes on the candidate (original decides nothing; optional `WORKFLOW_COST=<count>`;
-  cost rules live in `code-quality`). `observe: COMMAND` runs a project shell command under the
-  runtime's profiler or counter with no check files laid into the checkout (at least one
-  required on full-risk passes, one per paid phase; product output sent elsewhere; raw
-  output head, exit codes and log path forwarded; candidate must pass while original
-  decides nothing; cost rules live in `code-quality`).
+  cost rules live in `code-quality`). Optional `observe: COMMAND` runs a project shell command
+  under the runtime's profiler or counter with no check files laid into the checkout (product
+  output sent elsewhere; raw output head, exit codes and log path forwarded; candidate must pass
+  while original decides nothing).
 
 A probe prints `WORKFLOW_RESULT=<JSON>` for what both versions keep, before asserting
 what changes: the two values must be equal. A real-caller behavior probe may also print
@@ -93,9 +92,9 @@ AGENTS.md's GitNexus checks on what the packet's rows leave unanswered.
 
 ### 4. Contract and preflight
 
-On that call, the preflight advisor profiles each paid phase, designs the solution,
-writes the `change:`, `kept:`, `observe:`, and failing `floor:` probes, and replies
-with its design and settled readings.
+On that call, the preflight advisor profiles the operation, designs the solution,
+writes the `change:`, `kept:`, and `floor:` probes, and replies with its design and
+settled readings.
 The workflow judges the folder on the original and approves a manifest of probes in
 order there, whatever the reply says. The lead then implements once to the approved
 design, probes, and floors.

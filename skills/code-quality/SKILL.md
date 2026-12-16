@@ -1,17 +1,79 @@
 ---
 name: code-quality
-description: Bare-metal quality and cost rubric for first design, verification, and review.
+description: Apply the seven quality principles when choosing the first design for production work and when reviewing or challenging a change. Production Code owns implementation and verification.
 ---
 
 # Code Quality Rubric
 
-Rank strictly: fixed required behavior > caller operational cost > simplicity. Never trade speed for style or diff size.
+This skill owns the seven quality principles below; `production-code` adds
+execution procedure without redefining them.
 
-- The original is a baseline, never the target. Attribute dominant work to its cause; removing a smaller or unrelated term never excuses leaving the dominant cost.
-- Observe the user's real entry command via `observe: COMMAND` (one per paid phase) on actual or representative dense project data with production-owned state transitions and checked results/effects under the runtime's profiler or counter directly on the real entry process (no check files laid in, never an outer wrapper profiling waitpid, product output sent elsewhere), printing totals, largest owners, and process starts—or `attribution unavailable` and why. Reuse the observation's head, per-command resource observations and native project counts across lead and reviews (no per-review cost scripts to duplicate profiling); never report output bytes as speed.
-- Enforce one failing `floor: COMMAND` check for each phase the profile shows the user pays: repeat use, first use in a new process, refresh after a one-file edit, build, and stored bytes (printing `WORKFLOW_COST=<count>` where helpful). The deciding number of each floor is the runtime's TOTAL work (all profiler calls, plus database steps where a database does the work), counted from the entry of the operation that phase repeats to its return at the responsible production Module's Interface with its real collaborators (no inner helper, stand-in path, hand-set flag, or copied file); work outside it belongs to another phase and gets its own floor, while the whole entry command stays the `observe:` profile. Measure on the project's real, fixed data with a real request (the task's own request text or one the project records, never invented words). A grown second size (growing both unused files and unused entries) may show growth—work for a fixed request must not grow when unused data grows—but never replaces the real, fixed-data total-work floor. Named counters are for attribution only. Set tight ceilings from the least total work the output needs, with build, refresh, and stored bytes tight to necessary work (never "below the original", never "unless none remains").
-- Cut-and-repeat loop: read `observe:` output and failing `floor:` rows, remove the largest avoidable owner, re-judge, and repeat until what remains is necessary work. In scope is all project code the observed command executes, whatever the request's wording; "outside" is only code the project does not own (runtime, dependency, OS), and child processes project code starts are project-owned. "Necessary" names what in the input or output requires the work, in the observation's own numbers. Both reviews keep any remaining avoidable cost open as a failing `floor:` row (with a verified repair) rather than a sentence, repair any `observe:` row printing no totals or owners in place, and return `commit-ready` only after naming the candidate's largest remaining observed owners and why each is necessary.
-- Eliminate dominant avoidable work classes at their real owners: unnecessary full rebuilds on small edits, O(|unused|) rescans, O(N^2) loops, hot-loop allocs/forks/regexes, unbatched I/O, and shifted setup/storage costs.
-- Probe real production seams without mocks; preserve compat/legacy paths, boundary cases, and resource teardown on every exit; delete obsolete code.
-- Compat-preserving implementation choices are the lead's work, not user questions; dispute only on a concrete contradiction, countermeasurement, or missing external authority.
-- Approved behavior cases, `floor:` checks, and explicit user limits stay executable and isolated. Final review must pair every failing probe with one cumulative verified repair (questions never waive repair) and may replace a provably contradicted approved case or floor only with real caller evidence inside the same verified repair—never weaken behavior, ceilings, or explicit user limits.
+Judge code the change edits or its requested operation runs through. Cite the
+diff, contract and concrete proof. The Hard Production Invariants govern proof, risk and root-cause rules.
+
+Performance is established at preflight as exact work counts, never gated on a timer. The original is a baseline, never the target. Measure the operation as its production callers run it: their entry, arguments and state, from a fresh process. Attribute the dominant work to its cause — removing a smaller or unrelated term never excuses leaving the dominant cost. On every task, the preflight advisor measures the whole operation once on real-size inputs at two scales (scaling both active input content and any unused state) using exact runtime/tooling or boundary counters (profiler calls/ops, allocations, store/content reads, storage footprint; never private helper names or banning specific library calls so any fast design passes), separating one-time setup from hot distinct-input calls after warmup (no input-keyed cache). Identify every avoidable work class — repeated store/content reads on unchanged state (allow a constant-cost freshness check), work growing with unused data (require sublinear growth with modest margin), extra full-input passes or rescans, and per-item/intermediate allocations — and unless nothing avoidable remains, set `floor:` ceilings on total work and scaling strictly below the original's waste at the minimum work/allocations the output needs (printing `WORKFLOW_COST=<count>`).
+
+A `floor:` probe passes on the candidate (and passes on the original too when no avoidable work remains). Only its author can change it; a lead cannot loosen a floor or argue it away over wording, scope, or probe style without a measurement proving that removing the work costs more. Every cost finding in review is a failing `floor:` probe, never a fraction, never a question, and never a passing probe; under dispute, keep every cost finding open — replacing any earlier question or weak probe with a failing `floor:` probe — unless shown a measurement proving that removing the work costs more. Aim for at least ten times faster by default, and a hundred times on a performance request.
+
+Rank outcomes: correct required behavior, then the caller's operational cost (work, queries, scans, latency, payload, retries), then structural simplicity, judged in review. Deleting help text, comments or annotations lowers a count, not a cost.
+
+## Seven principles
+
+### 1. Minimal whole-system cost
+
+- Does the design reach the caller's floor, leaving no avoidable work class?
+- Did it remove code it made obsolete?
+- Did it avoid one-off wrappers, pass-through modules, and speculative options?
+
+### 2. No duplicated behavior
+
+- Does equivalent behavior already have an owner to reuse or extend?
+- Is each behavior implemented once?
+- Is apparent consolidation genuinely shared rather than merely similar?
+
+### 3. Direct data and control flow
+
+- Are I/O, state transitions, and control flow explicit and traceable?
+- Did the change add avoidable hops, transforms, retries, or orchestration?
+- Are inputs validated once at their trust boundary?
+
+### 4. No fake-green escape
+
+- Does every claimed proof satisfy the canonical mock ban?
+- Did the change suppress, swallow, disable, or bypass a real failure?
+
+### 5. Cleanup discipline
+
+- Are temporary artifacts, leaked state, obsolete branches and change-created
+  dead code removed, deterministically where the change creates external state?
+- Does every acquired resource (iterator, generator, handle, subscription, lock) close on every exit (return, throw, finally, cancellation), with promised rollback and atomicity proved there?
+- Are no placeholders, broad catch/pass paths, or blanket suppressions left?
+
+### 6. Consequence coverage
+
+- Were callers, callees, adjacent consumers, no-change surfaces, and persisted
+  contracts traced where the change affects them?
+- For stateful edits, does proof cross the combined behavior surface, keep the original state-transition order around reset or removed items, and reach the spec's grammar boundaries beyond existing fixtures?
+- Are required coupled updates included in the same change?
+
+### 7. Simple implementation
+
+- Is the code readable and direct rather than ceremonial?
+- Are comments limited to non-obvious contracts and decisions?
+- Does proof use a high-signal workflow check plus sharp invariant checks?
+- Does the code use the authority that owns a semantic rule instead of reconstructing it from names, syntax, or regexes?
+
+## Language checks
+
+For Python, retain useful public-boundary types and report broad exception
+swallowing or unjustified type ignores.
+
+For TypeScript/JavaScript, narrow untrusted values, reject unsafe `any`, broad
+casts and suppressions, and make exhaustive state handling fail closed.
+
+## Review output
+
+For each finding report the principle and severity, location, violated contract
+or demonstrated consequence, smallest correction, and proof required. If there
+are no findings, name any evidence surface that was unavailable. Syntax-only
+checks do not prove consequence coverage.
