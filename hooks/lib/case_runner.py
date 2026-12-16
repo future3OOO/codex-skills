@@ -790,8 +790,8 @@ def _approved_units(identity: RepoIdentity, owners: CaseOwners, manifest, live: 
 
 
 def probe_slot(kind: str | None, command: str) -> tuple[str | None, str]:
-    """A profile runs independently. An unlisted check gets its kind from the original, never a finding's label."""
-    return ("observe" if kind == "observe" else None, command)
+    """A profile or floor keeps its kind; an unlisted check gets its kind from the original, never a finding's label."""
+    return (kind if kind in ("floor", "observe") else None, command)
 
 
 def read_folder(identity: RepoIdentity, versions: tuple[str, ...], floor_folder: str | CaseOwners | None = None, *, extra=()):
@@ -810,7 +810,7 @@ def read_folder(identity: RepoIdentity, versions: tuple[str, ...], floor_folder:
         errors.append(f"{FOLDER}/.gitignore must hold only `*`, which keeps the folder out of Git")
     manifest, others = manifest_lines(identity)
     approved_owners = case_owners(identity, floor_folder)
-    errors += [f"manifest line is no probe (change: COMMAND, kept: COMMAND, or observe: COMMAND): {line}" for line in others]
+    errors += [f"manifest line is no probe (change: COMMAND, kept: COMMAND, floor: COMMAND, or observe: COMMAND): {line}" for line in others]
     if extra:
         listed = {probe_slot(*entry) for entry in manifest}
         for item in extra:
@@ -819,8 +819,6 @@ def read_folder(identity: RepoIdentity, versions: tuple[str, ...], floor_folder:
             if key not in listed:
                 listed.add(key)
                 manifest.append((kind, command))
-    errors += [f"floor: is retired; use observe: COMMAND instead: {cmd}" for kind, cmd in manifest
-               if kind == "floor" and (kind, cmd) not in approved_owners]
     unit_probes = _approved_units(identity, approved_owners, manifest, folder)
     checked = (probes, *(files for files in unit_probes.values() if files and files != probes))
     names = set().union(*checked)
@@ -879,10 +877,15 @@ def restore_floor(identity: RepoIdentity, author_folder: str | CaseOwners | None
     probes_by_folder = {folder: _folder_probes(identity, folder) for folder in folders}
     # A new live review command can extend the same script an approved probe names.
     # Leave shared files live: the judge already isolates the approved command.
-    skip = set()
-    if reviewed and reviewed not in folders:
+    skip, reviewed_additions = set(), set()
+    if reviewed:
+        approved_slots = {probe_slot(*entry) for entry in checks}
         for kind, command in manifest_lines(identity, reviewed)[0]:
             if kind != "observe" and (kind, command) not in owners:
+                if probe_slot(kind, command) not in approved_slots:
+                    reviewed_additions.add((kind, command))
+                if reviewed in folders:  # a pinned replacement already supplies these files
+                    continue
                 words, _ = probe_command(identity, command)
                 for author_probes in probes_by_folder.values():
                     skip.update(name for name in _named_probes(identity, words, author_probes)
@@ -891,9 +894,11 @@ def restore_floor(identity: RepoIdentity, author_folder: str | CaseOwners | None
     approved_commands = {cmd for _, cmd in checks}
     # A live addition can also import a shared script indirectly; preserve the live copy while the approved command stays isolated.
     additions = any(kind != "observe" and cmd not in approved_commands for kind, cmd in _parse_manifest(current)[0])
-    # A replacement can import a shared script without naming it. Restore the newest verified copy on disk;
-    # the judge still executes each command on its own approved snapshot.
+    # A replacement or reviewed floor can import a shared script without naming it. Restore the
+    # newest verified copy on disk; each approved command still runs on its own snapshot.
     on_disk = ChainMap(*reversed(probes_by_folder.values()))
+    if reviewed and reviewed not in folders and any(kind == "floor" for kind, _ in reviewed_additions):
+        on_disk = on_disk.new_child(_folder_probes(identity, reviewed))
     for (kind, command), folder in checks.items():
         author_probes = probes_by_folder[folder]
         try:
@@ -916,8 +921,8 @@ def restore_floor(identity: RepoIdentity, author_folder: str | CaseOwners | None
                 if kind == "floor" and entry not in remaining:
                     continue
                 remaining.discard(entry)
-            elif kind in ("change", "kept") and cmd in approved_commands:
-                # Restore a relabeled check, leaving new floor lines for read_folder to reject.
+            elif kind != "observe" and cmd in approved_commands and entry not in reviewed_additions:
+                # Restore a relabel, not a distinct reviewed check sharing the command.
                 replace = next((case for case in checks if case[1] == cmd and case in remaining), None)
                 if replace is None:
                     continue
@@ -931,7 +936,7 @@ def restore_floor(identity: RepoIdentity, author_folder: str | CaseOwners | None
 
 def verdict(kind: str, original: JsonObject, tree: JsonObject) -> JsonObject:
     """The one rule. A `change` probe fails on the original and passes on the tree; a `kept` probe passes on both;
-    an `observe` (or legacy `floor`) row passes on the tree (original decides nothing); a printed WORKFLOW_RESULT is
+    an `observe` or `floor` row passes on the tree (original decides nothing); a printed WORKFLOW_RESULT is
     the same on both; a run that timed out or was killed for memory decides nothing.
     `version` names the side a verdict other than pass comes from: the original's makes a probe unfit for approval."""
     for version, arm in (("original", original), ("candidate", tree)):

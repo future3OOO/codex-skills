@@ -3,8 +3,8 @@
 - **Real-Seam proof.** Require equivalent real N/N+1 operations through
   production Interfaces with real collaborators; retained attack probes are
   primary proof. Mocks, stubs, fakes, fixture-substituted collaborators, invented
-  gateways, and test-only adapters never prove behavior, and synthetic generated
-  corpora or inner-module bypasses never prove caller cost. Capturing a Module's
+  gateways, and test-only adapters never prove behavior, and stand-in paths or
+  inner-module bypasses never prove caller cost. Capturing a Module's
   own outgoing process boundary proves only what it emits. For behavior, reuse the project's
   relevant cases, fixtures and assertions through the responsible production
   Module's Interface; for operational cost, observe the enclosing production entry

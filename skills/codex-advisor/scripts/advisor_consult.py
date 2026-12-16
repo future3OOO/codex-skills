@@ -252,16 +252,17 @@ def estate_main(argv: list[str] | None = None) -> int:
     os.execvpe(argv_cmd[0], argv_cmd, environment)
 _FOLDER = (
     f"Probes in {FOLDER}/ at repo-relative paths, one `manifest` line each: `change: COMMAND` fails original, passes candidate; `kept: COMMAND` passes both; "
+    "`floor: COMMAND` passes on candidate (original may pass or fail; optional `WORKFLOW_COST=<count>`); "
     "`observe: COMMAND` runs a project shell command under the runtime's profiler/counter with no check files laid in (>=1 required on full-risk passes, one per paid phase; product output sent elsewhere; candidate passes, original ignored; 1,600 B head, exit codes and log forwarded). "
     "Print WORKFLOW_RESULT=<JSON> for kept outputs only (no counts/timings) before asserts; `change` names a probe file or directory. "
-    "Behavior probes run from a clean tracked checkout with probes laid in (root dependencies remain; /tmp is private); observations are shared across lead and reviews. "
+    "Behavior and `floor:` probes run from a clean tracked checkout with probes laid in (root dependencies remain; /tmp is private); observations are shared across lead and reviews. "
 )
 _PREFLIGHT = (
-    "Checkpoint Interface: preflight-advice\nDesign the solution and write compact probes covering the requested change, kept behaviour at affected original decision sites, and the real caller observation. " + _FOLDER +
+    "Checkpoint Interface: preflight-advice\nDesign the solution and write compact probes covering the requested change, kept behaviour at affected original decision sites, the real caller observation, and failing `floor:` cost checks. " + _FOLDER +
     "Record in your reply: settled readings, deletion scope and reuse verified against the original's deciding source. Bind kept behaviour to exact original results, apparent defects included (report them); never write competing production code.\n"
     "Bind kept outputs through the printed `WORKFLOW_RESULT=<JSON>` the engine compares, with no stored copy of original outputs. In a `change:` probe assert only what changes; keep every other check where the original runs it at approval. For every guard, branch or value the design deletes or stops reading, bind in a `kept:` probe each other outcome it decides in the original.\n"
-    "Apply `code-quality`: check and correct any existing `observe:` row, and write one only when missing (real project entry on dense project data with production-owned state transitions (no synthetic stand-ins) under the runtime profiler/counter, never a wrapper or inner helper, printing totals, largest owners, and process starts—or `attribution unavailable` and why). "
-    "Stay brief: verify once and reply with design, dominant observed owners, and explicit user limits."
+    "Apply `code-quality`: check/correct any `observe:` row (writing one if missing), and write failing `floor:` check(s) for each phase the profile shows the user pays. "
+    "Stay brief: verify once and reply with design, dominant observed owners, floor ceilings, and explicit user limits."
 )
 _DISPUTE = (
     f"Checkpoint Interface: the lead's dispute\nThe lead disputes your ruling; its text and any {FOLDER}/ diff follow. Reuse the held caller observations; apply the `code-quality` rubric's dispute rules. "
@@ -273,8 +274,8 @@ _FINAL_BASE = (
     "Probe uncovered paths, regressions and surviving outcomes at original decision sites beyond existing fixtures: spec-grammar boundaries, resource teardown on every exit (close, return, finally, cancellation), state-transition order around removed items. "
     f"Enforce the `code-quality` rubric's cost and dispute rules: reject surviving waste, benchmark-only or unsafe shortcuts, and any weakened probe in the {FOLDER}/ diff.\n"
     "Group failures by root cause and repair in the owning module (codebase-design). " + _FOLDER +
-    "Write probes there (manifest lines added for you). For actionable, in-scope defects supply a failing probe and one cumulative compatibility-preserving repair diff outside the checkout that passes every probe and preserves approved cases; reuse the shared real-caller observations in `probes` instead of writing duplicate bespoke cost scripts or profilers unless a concrete gap or contradiction requires a targeted behavior probe. "
-    "If an approved case is provably contradicted or prescribes an inferior mechanism, replace it with real caller evidence inside the same verified repair (never weaken behavior or explicit user limits). "
+    "Write probes there (manifest lines added for you; prefix cost findings with `floor: `). For actionable, in-scope defects supply a failing probe and one cumulative compatibility-preserving repair diff outside the checkout that passes every probe and preserves approved cases; keep any remaining avoidable cost open as a failing `floor:` row rather than a sentence, while reusing shared `observe:` outputs. "
+    "If an approved case or floor is provably contradicted or prescribes an inferior mechanism, replace it with real caller evidence inside the same verified repair (never weaken behavior, ceilings, or explicit user limits). "
     "A question never waives repair of actionable failures—reserve decision questions strictly for genuine unresolved user authority or unsafe blockers. Record once below: claims with probe command or decision question, and the repair. Failing probes stay open; passing probes are coverage; repairs must pass all probes and apply to the checkout. "
     "Return `commit-ready` only after naming the candidate's largest remaining observed owners and why each is necessary per `code-quality`; repair any `observe:` row printing no totals or owners in place. "
     "Keep probes under 1 minute. `commit-ready` only with nothing open; `context-mismatch` only for identity mismatch. Reply briefly."

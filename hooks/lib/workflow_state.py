@@ -447,6 +447,11 @@ def _hold(state: JsonObject, document: JsonObject) -> EvidenceWrite:
     write = evidence_write(state["workflowId"], "judge", document)
     rows = document["rows"]
     failing = [row for row in rows if row["verdict"] != "pass"]
+    # The lead's next step depends on a failing floor even beyond the first twelve failures.
+    shown = failing[:12]
+    if len(failing) > len(shown) and not any(row["kind"] == "floor" for row in shown):
+        if floor := next((row for row in failing if row["kind"] == "floor"), None):
+            shown.append(floor)
     cost_line = (document.get("cost") or {}).get("line")
     previous = state.get("judged") or {}
     last_runs = previous.get("lastRuns", previous.get("evidence"))
@@ -456,7 +461,7 @@ def _hold(state: JsonObject, document: JsonObject) -> EvidenceWrite:
                        **({"lastRuns": last_runs} if errors and last_runs else {}),
                        **({"errors": errors} if errors else {}),
                        "failing": [{"probe": f"{row['kind'] or 'probe'}: {row['command']}", "version": row["version"], "why": row["why"], **_last(row)}
-                                   for row in failing[:12]]}
+                                   for row in shown]}
     if (before and not open_findings(state) and document["green"] and "repair" not in final
             and document["folder"] == (final.get("judged") or {}).get("folder")):
         state["settled"] = {"tree": document["tree"], "folder": document["folder"]}
@@ -823,8 +828,7 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
             references[index] = probe_slot(found[1], item["probe"])
         elif "probe" in item:
             command = item["probe"]
-            profile = (None, command) not in present and ("observe", command) in present
-            references[index] = ("observe" if profile else None, command)
+            references[index] = next(((kind, command) for kind in (None, "floor", "observe") if (kind, command) in present), (None, command))
     probes = dict.fromkeys(references.values())
     missing = set()
     if owners := _approved_cases(identity, state):
@@ -843,7 +847,7 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
         if missing:
             # Unlisted checks get their kind from the original run, never a label in the finding.
             added = {(r["kind"], r["command"]) for r in reviewed["rows"]} - approved - case_owners(identity, handed["folder"]).keys()
-            needed = {kind for kind, _ in missing if kind != "floor"}
+            needed = {kind for kind, _ in missing}
             if not added or not needed <= {kind for kind, _ in added}:
                 raise ValueError(removal)
         rows = {probe_slot(row["kind"], row["command"]): row for row in reviewed["rows"]}

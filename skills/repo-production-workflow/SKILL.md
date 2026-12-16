@@ -52,11 +52,13 @@ is edited in place, and each review's diff covers the folder like code.
   project's own test runner. A probe's path is its own: no existing file's.
 - `manifest`: one line per probe. `change: COMMAND` fails on the original and passes
   on the candidate; it names a probe file or its directory. `kept: COMMAND` passes on
-  both and may run tracked tests. `observe: COMMAND` runs a project shell command under the
+  both and may run tracked tests. `floor: COMMAND` runs a cost check with probes laid
+  in and passes on the candidate (original decides nothing; optional `WORKFLOW_COST=<count>`;
+  cost rules live in `code-quality`). `observe: COMMAND` runs a project shell command under the
   runtime's profiler or counter with no check files laid into the checkout (at least one
   required on full-risk passes, one per paid phase; product output sent elsewhere; raw
   output head, exit codes and log path forwarded; candidate must pass while original
-  decides nothing; cost rules live in `code-quality`). New manifests refuse `floor:`.
+  decides nothing; cost rules live in `code-quality`).
 
 A probe prints `WORKFLOW_RESULT=<JSON>` for what both versions keep, before asserting
 what changes: the two values must be equal. A real-caller behavior probe may also print
