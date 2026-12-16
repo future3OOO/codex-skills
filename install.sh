@@ -23,22 +23,24 @@ if [[ ! -e "$DEST/docs/agents/advisor-launch.json" ]]; then
 fi
 chmod +x "$DEST"/hooks/*.py
 
-# rsync excludes stop new copies only; remove matching artifacts already live.
-find "$DEST/skills" "$DEST/hooks" -type f \
-  \( -name 'test_*.py' -o -name 'test-*.sh' -o -name '*.pyc' -o -name '*:Zone.Identifier' \) -delete
-find "$DEST/skills" "$DEST/hooks" -type d \
-  \( -name tests -o -name __pycache__ \) -prune -exec rm -rf {} +
+# rsync filters fresh trees. Only an upgrade can leave old artifacts behind.
+if [[ -d "$BACKUP/skills" || -d "$BACKUP/hooks" ]]; then
+  find "$DEST/skills" "$DEST/hooks" -type f \
+    \( -name 'test_*.py' -o -name 'test-*.sh' -o -name '*.pyc' -o -name '*:Zone.Identifier' \) -delete
+  find "$DEST/skills" "$DEST/hooks" -type d \
+    \( -name tests -o -name __pycache__ \) -prune -exec rm -rf {} +
+fi
 
 # Merge our hook entries into the live hooks.json. A managed command replaces
 # every installed copy of itself — a command-keyed append-only merge leaves
 # stale matchers, events, and timeouts behind forever. Entries the installer
 # does not own (gitnexus and any others) survive. Commands expand $HOME. Retired
 # hooks go with their entries, files and (the poll hold's) leftover FIFOs.
-python3 - "$SRC/hooks.json" "$DEST/hooks.json" <<'PY'
+python3 - "$DEST" "$SRC/hooks.json" <<'PY'
 import json, os, shutil, sys
 from pathlib import Path
 
-live_path = Path(sys.argv[2])
+live_path = Path(sys.argv[1] + "/hooks.json")
 live = json.loads(live_path.read_text()) if live_path.exists() else {"hooks": {}}
 home = os.environ["HOME"]
 
@@ -51,7 +53,7 @@ def expand(value):
         return {k: expand(v) for k, v in value.items()}
     return value
 
-managed = expand(json.loads(Path(sys.argv[1]).read_text())["hooks"])
+managed = expand(json.loads(Path(sys.argv[2]).read_text())["hooks"])
 ours = {h.get("command") for gs in managed.values() for g in gs for h in g.get("hooks", [])}
 ours.update(f"{run} {prefix}/hooks/{script}" for prefix in (home + "/.codex", str(live_path.parent)) for run, script in (
     ("python3", "rcf-intake-gate.py"), ("python3", "code-quality-gate.py"), ("python3", "review-handoff.py"),
@@ -68,16 +70,13 @@ for script in ("rcf-intake-gate.py", "code-quality-gate.py", "review-handoff.py"
     (live_path.parent / "hooks" / script).unlink(missing_ok=True)
 for retired in ("_running", "_advisories", "_handoff"):  # sidecars of retired hooks
     shutil.rmtree(Path(os.environ.get("CODEX_WORKFLOW_STATE_ROOT") or live_path.parent / "state") / retired, ignore_errors=True)
-PY
 
 # config.toml: append the GitNexus MCP server and the workflow's blocking tool if absent: a
 # table is appended when the file still parses with it, so one the user wrote in any spelling
 # stays as it is; every other key is left untouched (model/provider/auth live there and are
 # not ours to manage). The tool is offered to every lead as a direct tool (not through tool
 # search or a code cell, which hands back at 30 s), with a timeout above the longest consult.
-python3 - "$DEST" <<'PY'
-import json, sys, tomllib
-from pathlib import Path
+import tomllib
 
 config = Path(sys.argv[1]) / "config.toml"
 config.touch()
