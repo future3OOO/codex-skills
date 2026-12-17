@@ -602,7 +602,14 @@ def main(argv: list[str] | None = None) -> int:
                         call = f"the workflow tool's run with {call}" if provider == "codex" else f"`{SCRIPT_DIR.parents[1]}/repo-production-workflow/scripts/workflow.py` with {call}"
                         hdr = f"{_FINAL_BASE}\nRecording call, which returns its result: {call}\nFINDINGS.json: {FINDINGS_SHAPE}\n\n=== This consult: " + (
                             "a return review\nJudge what changed since you last judged, open findings and any dispute. Enforce the `code-quality` rubric's dispute rule: keep each cost finding open as a failing `floor:` probe (replacing any question or diagnostic) unless a counter-measurement disproves it. Reuse current proof."
-                            if cp["return"] else "the first final review\nJudge the whole change.")
+                            if cp["return"] else (
+                                "the first final review\nJudge the whole change."
+                                if not any(ch["name"] == "advisor-projection" for ch in cp["channels"]) else (
+                                    "final review — look 1 (design, behavior and cost)\nStart from contract.md as built and the diff. Verify every requested outcome, every deleted or rewritten original decision site and preserved behavior, and the approved cost floor/dominant work; reuse passing probes."
+                                    if cp["look"] == 1 else
+                                    "final review — look 2 (repair audit, boundaries, callers and missed faults)\nStart from contract.md as built and the finding ledger; treat Look 1's passing probes as proved instead of repeating its walkthrough. Check any Look 1 repair against the original in full (including locking, teardown and state invariants), and keep independent reach on untouched code even when Look 1 recorded commit-ready: hunt missed spec-grammar/boundary edge cases, error/teardown/state-transition order around changed decisions, projection callers, and surviving waste."
+                                )
+                            ))
                     parts = [
                         f"=== {hdr}\n\n=== Advisor checkpoint binding\nworkflowId: {active_wid}\nphase: {phase}\nnextAction: {cp.get('nextAction')}\npassStartOid: {cp.get('passStartOid')}\nactiveCandidateTree: {cp.get('activeCandidateTree')}\n",
                         f"Scratch directory, outside the checkout, for a repair diff and FINDINGS.json: {scratch_dir}\nproseWords: {args.budget}\n" + overlay_header,
