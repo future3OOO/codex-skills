@@ -163,7 +163,7 @@ class Install:
         try:
             merged = _hooks(previous, self.dest, home)
             if self.obsolete:
-                referenced = self._referenced(merged, home)
+                referenced = self._referenced(merged)
         finally:
             # Even a malformed hooks.json originally failed after artifact cleanup.
             for path in self.obsolete:
@@ -172,17 +172,39 @@ class Install:
         self.generated(hooks, previous, (json.dumps(merged, indent=2) + "\n").encode(), follow=True)
         return merged
 
-    def _referenced(self, document: dict, home: Path) -> set[Path]:
+    def _referenced(self, document: dict) -> set[Path]:
         """Live user hooks can refer to test_*.py scripts and tests/ directories."""
         paths = set()
         commands = (h.get("command", "") for groups in document["hooks"].values()
                     for group in groups for h in group["hooks"])
+        prefix = str(self.dest) + os.sep
         for command in commands:
-            for word in shlex.split(command):
-                path = Path(word.replace("$HOME", str(home)).replace("$CODEX_HOME", str(self.dest)))
-                if word.startswith("~/"):
-                    path = path.expanduser()
-                if path.is_relative_to(self.dest):
+            words = shlex.shlex(command, posix=True, punctuation_chars=True)
+            words.whitespace_split = True
+            cwd = ""
+            changing = False
+            while True:
+                try:
+                    word = words.get_token()
+                except ValueError:
+                    # Leave invalid quoting to advisor preparation, after retirement.
+                    break
+                if word is None:
+                    break
+                if word == "cd":
+                    changing = True
+                    continue
+                if "$" in word:
+                    word = os.path.expandvars(word.replace("${CODEX_HOME:-$HOME/.codex}", "${CODEX_HOME}"))
+                elif word.startswith("~/"):
+                    word = os.path.expanduser(word)
+                if cwd:
+                    word = os.path.join(cwd, word)
+                if changing:
+                    cwd = word
+                    changing = False
+                if word.startswith(prefix):
+                    path = Path(word)
                     paths.add(path)
                     paths.update(path.parents)
         return paths
@@ -330,6 +352,7 @@ def main() -> None:
         copy_doc("proof-invariants.md")
     if not (dest / docs / "advisor-launch.json").exists():
         copy_doc("advisor-launch.json")
+    os.environ["CODEX_HOME"] = str(dest)
     merged = install.merge_hooks(home)
     for script in (*RETIRED, "workflow-command.py", "workflow-command.sh"):
         path = dest / "hooks" / script
@@ -342,7 +365,6 @@ def main() -> None:
     for name in ("_running", "_advisories", "_handoff"):
         # Sidecars are best effort; a read-only mount must not block the others.
         shutil.rmtree(state / name, ignore_errors=True)
-    os.environ["CODEX_HOME"] = str(dest)
     sys.path.insert(0, str(dest / "skills/codex-advisor/scripts"))
     from advisor_consult import prepare_estate
 

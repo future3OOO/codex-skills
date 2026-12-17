@@ -57,7 +57,7 @@ def user_hooks(document: dict, homes: list[Path], source: Path, target: Path) ->
                                             lambda m: shlex.quote(os.getenv("CODEX_HOME") or m[2]) + m[1], hook.get("command", "")))
                 command = tokens[1] if len(tokens) > 1 and Path(tokens[0]).name == "python3" else next(iter(tokens), "")
                 path = Path(command.replace("$HOME", home)).expanduser()
-                if path.name == "skill-discipline-rearm.py" and path.parent in directories:
+                if path.name == "skill-discipline-rearm.py" and (path.parent in directories or Path(command).parent in directories):
                     continue
                 identities[f"{source}:{event_key}:{group_index}:{hook_index}"] = f"{target}:{event_key}:{len(kept)}:{len(hooks)}"
                 hooks.append(hook)
