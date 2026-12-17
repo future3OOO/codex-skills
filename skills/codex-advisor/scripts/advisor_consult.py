@@ -268,7 +268,6 @@ _PREFLIGHT = (
     "In a `change:` probe assert only what changes; keep every other check where the original runs it at approval. "
     "For every guard, branch or value the design deletes or stops reading, bind in a `kept:` probe each other outcome it decides in the original.\n"
     "Stay brief: profile once, write compact functional and `floor:` probes, verify once. "
-    "If the repository already provides a pinned workload command (see README), run it once on the original and write `floor:` probes that only set ceilings on its phases instead of writing your own cost script or synthetic corpus, printing one compact `phase=...` line per phase with measured value, ceiling and margin before asserting. "
     "Original is a baseline, never the target. Measure the operation as its production callers run it: their entry, arguments and state, from a fresh process. "
     "Attribute the dominant work to its cause — removing a smaller or unrelated term never excuses leaving the dominant cost. "
     "Measure on the repository's own real files each phase the caller pays — first use in a fresh process including any build, the same request again, "
@@ -296,7 +295,6 @@ _FINAL_BASE = (
     "spec-grammar boundaries, resource teardown on every exit (close, return, finally, cancellation), state-transition order around removed items. "
     "Enforce the `code-quality` rubric's cost and dispute rules: reject surviving waste, benchmark-only or unsafe shortcuts, "
     f"and any weakened probe in the {FOLDER}/ diff.\n"
-    "Where the repository pins a workload, a cost finding binds only if a pinned operation executes the code at issue and the pinned operations, measured before and after the repair, show a net saving in a resource. Generated inputs may locate faults but cannot justify a cost repair or a `floor:` row.\n"
     "A behaviour finding binds only when shown through an entry the project supports (its command, a Git route, or an interface that is documented or that a production caller uses with those arguments) on input a caller can produce; a state or input only a direct internal call or a hand edit can produce is a report line, never a failing probe or a repair reason.\n"
     "Group failures by root cause and repair in the owning module (codebase-design). " + _FOLDER +
     "Write probes there (manifest lines added for you). For actionable, in-scope defects supply a failing probe and one cumulative verified repair diff "
