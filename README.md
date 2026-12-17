@@ -70,10 +70,10 @@ For a full project installation:
 ./install.sh
 ```
 
-Backs up touched paths to `~/.codex-backups/<ts>/`, rsyncs `agents/` (the
-code reviewer role), `hooks/` and `skills/` (excluding tests), copies the
-global rules, merges `hooks.json` entries,
-and appends `[mcp_servers.gitnexus]` and `[mcp_servers.workflow]` (the
+The installer uses Python and needs no rsync. It backs up replaced paths to
+`~/.codex-backups/<ts>/`, copies `agents/` (the code reviewer role), `hooks/`
+and `skills/` (excluding tests), installs the global rules, merges `hooks.json`
+entries, and adds `[mcp_servers.gitnexus]` and `[mcp_servers.workflow]` (the
 workflow's blocking tool) to `config.toml` when absent. Codex
 requires hook trust: approve the hooks once via `/hooks` in an interactive
 session, or run automation with `--dangerously-bypass-hook-trust`.
