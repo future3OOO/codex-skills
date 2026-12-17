@@ -57,7 +57,7 @@ def user_hooks(document: dict, homes: list[Path], source: Path, target: Path) ->
                                             lambda m: shlex.quote(os.getenv("CODEX_HOME") or m[2]) + m[1], hook.get("command", "")))
                 command = tokens[1] if len(tokens) > 1 and Path(tokens[0]).name == "python3" else next(iter(tokens), "")
                 path = Path(command.replace("$HOME", home)).expanduser()
-                if path.name == "skill-discipline-rearm.py" and path.parent in directories:
+                if path.name == "skill-discipline-rearm.py" and (path.parent in directories or Path(command).parent in directories):
                     continue
                 identities[f"{source}:{event_key}:{group_index}:{hook_index}"] = f"{target}:{event_key}:{len(kept)}:{len(hooks)}"
                 hooks.append(hook)
@@ -68,11 +68,19 @@ def user_hooks(document: dict, homes: list[Path], source: Path, target: Path) ->
     return document, identities
 
 
-def prepare_estate(provider: str, work: Path | None = None) -> tuple[Path, Path, dict, dict]:
+def _refresh(path: Path, text: str) -> None:
+    data = text.encode()
+    if not path.is_file() or path.read_bytes() != data:
+        path.write_bytes(data)
+
+
+def prepare_estate(provider: str, work: Path | None = None, *, native_hooks: dict | None = None,
+                   native_config: dict | None = None) -> tuple[Path, Path, dict, dict]:
     """Build the isolated advisor instruction/skill/hook estate for `provider`."""
     if provider not in {"codex", "claude"}:
         raise ValueError(f"unsupported advisor provider: {provider}")
-    native = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser().resolve()
+    selected = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser().absolute()
+    native = selected.resolve()
     default_config = native / "docs/agents/advisor-launch.json"
     if not default_config.is_file():
         default_config = ROOT / "docs/agents/advisor-launch.json"
@@ -100,7 +108,12 @@ def prepare_estate(provider: str, work: Path | None = None) -> tuple[Path, Path,
             raise ValueError(f"advisor skill is not installed: {name}")
         sources[name] = source
     for entry in skills.iterdir():
-        entry.unlink() if entry.is_symlink() or entry.is_file() else shutil.rmtree(entry)
+        if entry.is_symlink() and sources.get(entry.name) == entry.readlink():
+            del sources[entry.name]
+        elif entry.is_symlink() or entry.is_file():
+            entry.unlink()
+        else:
+            shutil.rmtree(entry)
     for name, source in sources.items():
         (skills / name).symlink_to(source, target_is_directory=True)
     if provider == "codex":
@@ -111,7 +124,7 @@ def prepare_estate(provider: str, work: Path | None = None) -> tuple[Path, Path,
         instr_name, settings_name = "CLAUDE.md", "settings.json"
         source_home = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude")).expanduser()
         link_dirs, links = ("projects",), (".credentials.json", "projects")
-    (home / instr_name).write_text(rules)
+    _refresh(home / instr_name, rules)
     for name in link_dirs:
         (source_home / name).mkdir(parents=True, exist_ok=True)
     for name in links:
@@ -119,13 +132,17 @@ def prepare_estate(provider: str, work: Path | None = None) -> tuple[Path, Path,
         if (source_home / name).exists() and not target.exists():
             target.symlink_to(source_home / name)
     settings = source_home / settings_name
-    document, identities = user_hooks(_require_json(settings) if settings.exists() else {},
-                                      [native, source_home, Path.home() / ".codex", Path.home() / ".claude"],
+    if native_hooks is None:
+        native_hooks = _require_json(settings) if settings.exists() else {}
+    document, identities = user_hooks(native_hooks,
+                                      [selected, native, source_home, Path.home() / ".codex", Path.home() / ".claude"],
                                       settings, home / settings.name)
     trust = {}
     if provider == "codex":
-        if identities and (source_home / "config.toml").exists():
-            configured = tomllib.loads((source_home / "config.toml").read_text()).get("hooks", {}).get("state", {})
+        if identities and native_config is None and (source_home / "config.toml").exists():
+            native_config = tomllib.loads((source_home / "config.toml").read_text())
+        if identities and native_config is not None:
+            configured = native_config.get("hooks", {}).get("state", {})
             moved = {target: configured[source] for source, target in identities.items() if source in configured}
             if moved:
                 trust = configured | moved
@@ -135,9 +152,14 @@ def prepare_estate(provider: str, work: Path | None = None) -> tuple[Path, Path,
             plugins.update(_require_json(path).get("enabledPlugins", {}))
         document["enabledPlugins"] = dict.fromkeys(plugins, False)
         document["skillOverrides"] = {**document.get("skillOverrides", {}), "plugin-authoring": "off", **dict.fromkeys(config["skills"], "on")}
-    (home / settings.name).write_text(json.dumps(document))
+    _refresh(home / settings.name, json.dumps(document))
     (home / "empty").mkdir(exist_ok=True)
     return home, native, config, trust
+
+
+def toml_string(value: str | Path) -> str:
+    """Codex parses -c overrides and config.toml as TOML, not JSON surrogate pairs."""
+    return json.dumps(str(value), ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
 def launch_spec(provider: str, arguments: list[str], extra_env: dict[str, str] | None = None,
@@ -150,7 +172,14 @@ def launch_spec(provider: str, arguments: list[str], extra_env: dict[str, str] |
         "CODEX_WORKFLOW_STATE_ROOT": os.environ.get("CODEX_WORKFLOW_STATE_ROOT", str(native / "state")),
     }
     if provider == "codex":
-        servers = json.loads(subprocess.run(["codex", "mcp", "list", "--json"], capture_output=True, text=True, check=True, timeout=20).stdout)
+        catalog = subprocess.run(["codex", "mcp", "list", "--json"], capture_output=True, text=True, check=False, timeout=20)
+        if catalog.returncode:
+            raise _ConsultError(
+                "OpenAI provider configuration is unavailable; check the native Codex provider and MCP settings",
+                catalog.returncode,
+                final_answerless=environment.get("ADVISOR_PHASE") == "final-review",
+            )
+        servers = json.loads(catalog.stdout)
         if not isinstance(servers, list) or any(not isinstance(s, dict) or not isinstance(s.get("name"), str) for s in servers):
             raise ValueError("native Codex returned an invalid MCP catalog")
         names = {s["name"] for s in servers}
@@ -158,13 +187,14 @@ def launch_spec(provider: str, arguments: list[str], extra_env: dict[str, str] |
         if missing := selected - names:
             raise ValueError(f"advisor MCPs are not configured: {sorted(missing)}")
         opts = [
+            'model_provider="openai"',
             "features.plugins=false", "features.apps=false", "features.memories=false",
             "features.goals=false", "features.image_generation=false", "features.view_image=false",
             "features.sleep_tool=false", "tools.experimental_request_user_input={enabled=false}",
             "include_collaboration_mode_instructions=false",
             'features.multi_agent_v2={disable_native_tools=true,root_agent_usage_hint_text="",multi_agent_mode_hint_text=""}',
-            "skills.bundled.enabled=false", f"sqlite_home={json.dumps(str(native))}",
-            f"model_instructions_file={json.dumps(str(home / 'instructions.md'))}",
+            "skills.bundled.enabled=false", f"sqlite_home={toml_string(native)}",
+            f"model_instructions_file={toml_string(home / 'instructions.md')}",
             "skills.config=[" + ",".join(f"{{name={json.dumps(n)},enabled=true}}" for n in config["skills"]) + "]",
             "mcp_servers={" + ",".join(f"{json.dumps(n)}={{enabled={str(n in selected).lower()}}}" for n in sorted(names)) + "}",
         ]
@@ -204,7 +234,11 @@ def estate_main(argv: list[str] | None = None) -> int:
     if arguments == ["--prepare"]:
         prepare_estate(provider)
         return 0
-    argv_cmd, environment = launch_spec(provider, arguments)
+    try:
+        argv_cmd, environment = launch_spec(provider, arguments)
+    except _ConsultError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return exc.code
     os.execvpe(argv_cmd[0], argv_cmd, environment)
 _FOLDER = (
     f"Probes in {FOLDER}/ at repo-relative paths, one `manifest` line each: "
@@ -353,6 +387,21 @@ class _ProviderSession:
         if proc.stderr:
             self.log(f"codex_advisor_provider_stderr bytes={len(proc.stderr)} shown=tail\n" + proc.stderr[-2000:].decode("utf-8", "replace"))
         if proc.returncode:
+            detail = proc.stderr.decode("utf-8", "replace")
+            if self.provider == "codex" and any(
+                text in detail.lower() for text in ("not logged in", "codex login", "authentication required", "credentials")
+            ):
+                raise _ConsultError(
+                    "OpenAI authentication is required for the Astra advisor; run `codex login` or configure credentials",
+                    proc.returncode,
+                    final_answerless=self.phase == "final-review",
+                )
+            if self.provider == "codex" and any(text in detail.lower() for text in ("provider", "not found", "missing")):
+                raise _ConsultError(
+                    f"OpenAI provider is unavailable: {detail.strip().splitlines()[-1] if detail.strip() else proc.returncode}",
+                    proc.returncode,
+                    final_answerless=self.phase == "final-review",
+                )
             raise _ConsultError(f"{self.provider} advisor returned status {proc.returncode}", proc.returncode, final_answerless=self.phase == "final-review")
         if self.provider == "codex" and (matches := re.findall(rb"^session id: (.+)$", proc.stderr, flags=re.MULTILINE)) and (cap := matches[-1].decode("utf-8", "replace").strip()):
             atomic_write_bytes(self.sid_file, (cap + "\n").encode("utf-8"))

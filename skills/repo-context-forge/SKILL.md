@@ -183,7 +183,10 @@ When the assistant materially changes context during a longer task, record it
 before refreshing the packet. Start a task context with an explicit task id:
 
 ```bash
-SOURCE=/home/prop_/.local/share/repo-context-forge/current
+SOURCE="${HOME}/.local/share/repo-context-forge/current"
+if [[ ! -f "$SOURCE/repo_context_forge.py" || ! -r "$SOURCE/repo_context_forge.py" ]]; then
+  SOURCE="$(getent passwd "$(id -u)" | cut -d: -f6)/.local/share/repo-context-forge/current"
+fi
 python3 "$SOURCE/repo_context_forge.py" context-start --repo "$PWD" --task-id <id>
 python3 "$SOURCE/repo_context_forge.py" context-record-read --repo "$PWD" --task-id <id> <path>
 python3 "$SOURCE/repo_context_forge.py" context-record-search --repo "$PWD" --task-id <id> <path>

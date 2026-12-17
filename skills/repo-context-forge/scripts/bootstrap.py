@@ -35,8 +35,6 @@ from hooks.lib.workflow_state import (  # noqa: E402
     safe_slug,
 )
 
-SOURCE_ROOT = Path("/home/prop_/.local/share/repo-context-forge/current")
-BOOTSTRAP = SOURCE_ROOT / "scripts" / "codex_context_bootstrap.py"
 INTAKE_LOCK = Path.home() / ".cache" / "repo-context-forge" / "intake.lock"
 # Capacity is a second, real-account scope: the intake lock guards one HOME's
 # registry, but host RAM is what 25 isolated-HOME producers exhausted. The
@@ -54,6 +52,18 @@ def _real_home() -> Path:
     """The account's own home — never Path.home(), which a $HOME override
     must not be able to steer."""
     return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+# Prefer the selected HOME's producer. Isolated workflow homes can
+# share the account installation without relocating admission or storage.
+_PRODUCER = Path(".local/share/repo-context-forge/current")
+_SCRIPT = "scripts/codex_context_bootstrap.py"
+SOURCE_ROOT = Path.home() / _PRODUCER
+if not (SOURCE_ROOT / _SCRIPT).exists():
+    account_source = _real_home() / _PRODUCER
+    if (account_source / _SCRIPT).exists():
+        SOURCE_ROOT = account_source
+BOOTSTRAP = SOURCE_ROOT / _SCRIPT
 
 
 def _permits_for_available(available_mb: int, cap: int | None) -> int:
@@ -205,8 +215,12 @@ def _run_producer(args: list[str]) -> int:
         fcntl.flock(lock, fcntl.LOCK_EX)
         slot = _acquire_intake_slot()
         try:
+            # Only the producer needs the installed launcher on a base PATH.
+            path = os.pathsep.join((os.environ.get("PATH", os.defpath), str(Path.home() / ".local/bin"),
+                                    str(ROOT / "skills/repo-context-forge/bin")))
             result = subprocess.run(
                 [sys.executable, str(BOOTSTRAP), *args],
+                env={**os.environ, "PATH": path},
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 pass_fds=(lock.fileno(), slot),
