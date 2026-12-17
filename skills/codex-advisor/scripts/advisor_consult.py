@@ -294,6 +294,7 @@ _FINAL_BASE = (
     "spec-grammar boundaries, resource teardown on every exit (close, return, finally, cancellation), state-transition order around removed items. "
     "Enforce the `code-quality` rubric's cost and dispute rules: reject surviving waste, benchmark-only or unsafe shortcuts, "
     f"and any weakened probe in the {FOLDER}/ diff.\n"
+    "Where the repository pins a workload, a cost finding binds only if a pinned operation executes the code at issue and the pinned operations, measured before and after the repair, show a net saving in a resource. Generated inputs may locate faults but cannot justify a cost repair or a `floor:` row.\n"
     "Group failures by root cause and repair in the owning module (codebase-design). " + _FOLDER +
     "Write probes there (manifest lines added for you). For actionable, in-scope defects supply a failing probe and one cumulative verified repair diff "
     "outside the checkout; return to the lead only with a decision question, when a concrete blocker requires a user decision or cannot be repaired safely. "
