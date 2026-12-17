@@ -952,12 +952,14 @@ def _sentence(identity: RepoIdentity, state: JsonObject, *, current: bool) -> st
             return (f"{questions[0]['id']} asks: {questions[0]['decision']} Edit the code and {again}, or answer it with args "
                     '["dispute", "YOUR ANSWER"].')
         candidate, gate = active_candidate_tree(identity), state.get("gate") or {}
+        handover = f"keep {FOLDER}/contract.md and add the decisions the diff cannot explain (each original decision deleted or rewritten and what replaces it, and what state is now trusted)"
         if not current and candidate == original_tree(identity, state):
-            return f"Implement the approved design and floors, then {again}."
+            return f"Implement the approved design and floors, {handover}, then {again}."
         failing_floor = not judged.get("green") and any(row.get("probe", "").startswith("floor:") for row in judged.get("failing", ()))
         if failing_floor and (judged.get("tree") == candidate
                               or (disputes := state.get("disputes")) and disputes[-1].get("stands") and disputes[-1].get("tree") == candidate):
-            return f"The floor is unchanged — the pass is not blocked; the code must change to meet it, then {again}."
+            note = f", and before judgment {handover}" if candidate == original_tree(identity, state) else ""
+            return f"The floor is unchanged — the pass is not blocked; the code must change to meet it{note}, then {again}."
         if current:
             if not judged.get("green"):
                 return f"Edit the code or the probes in {FOLDER}/, then {again}."
