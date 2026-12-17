@@ -2,6 +2,7 @@
 """Install the selected Codex estate, backing up paths before replacing them."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -31,7 +32,7 @@ def _status(path: Path) -> os.stat_result | None:
         return None
 
 
-def _write(path: Path, data: bytes | Path, mode: int, stamp: int | None = None) -> None:
+def _write(path: Path, data: bytes | Path, mode: int, stamp: int | None = None, *, exclusive: bool = False) -> None:
     fd, temp = tempfile.mkstemp(dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as output:
@@ -43,7 +44,11 @@ def _write(path: Path, data: bytes | Path, mode: int, stamp: int | None = None) 
             os.fchmod(fd, mode)
         if stamp is not None:
             os.utime(temp, ns=(stamp, stamp))
-        os.replace(temp, path)
+        if exclusive:
+            os.link(temp, path)
+            os.unlink(temp)
+        else:
+            os.replace(temp, path)
     except BaseException:
         Path(temp).unlink(missing_ok=True)
         raise
@@ -221,7 +226,7 @@ def _hooks(previous: bytes | None, dest: Path, home: Path) -> dict:
     return live
 
 
-def _config(dest: Path, home: Path) -> dict | None:
+def _config(dest: Path, cli: Path | None) -> dict | None:
     from advisor_consult import toml_string
 
     path = dest / "config.toml"
@@ -236,8 +241,7 @@ def _config(dest: Path, home: Path) -> dict | None:
         return document
     missing = {}
     if "gitnexus" not in servers:
-        cli = home / ".local/share/gitnexus/current/gitnexus/dist/cli/index.js"
-        missing["gitnexus"] = (['command = "node"', f'args = [ {toml_string(cli)}, "mcp" ]'] if cli.is_file()
+        missing["gitnexus"] = (['command = "node"', f'args = [ {toml_string(cli)}, "mcp" ]'] if cli is not None
                                else ['command = "gitnexus"', 'args = ["mcp"]'])
     if "workflow" not in servers:
         tool = dest / "skills/repo-production-workflow/scripts/workflow_tool.py"
@@ -268,6 +272,37 @@ def _config(dest: Path, home: Path) -> dict | None:
     with path.open("ab") as output:
         output.write(extra.encode())
     return document
+
+
+def _install_gitnexus_launcher(install: Install, home: Path) -> Path | None:
+    runtime = home / ".local/share/gitnexus/current/gitnexus/dist/cli/index.js"
+    if not runtime.is_file():
+        return None
+
+    def expose(launcher: Path) -> bool:
+        old = _status(launcher)
+        if old:
+            regular = stat.S_ISREG(old.st_mode) or stat.S_ISLNK(old.st_mode) and launcher.is_file()
+            return regular and os.access(launcher, os.X_OK)
+        # Forge gives its MCP child a private HOME. Pin the account's current
+        # path, not the build it points at or that child's HOME.
+        script = f'#!/bin/sh\nexec node {shlex.quote(str(runtime))} "$@"\n'
+        launcher.parent.mkdir(parents=True, exist_ok=True)
+        _write(launcher, script.encode(), 0o755, exclusive=True)
+        return True
+
+    try:
+        if expose(home / ".local/bin/gitnexus"):
+            return runtime
+    except OSError as exc:
+        if exc.errno not in (errno.EEXIST, errno.EACCES, errno.EROFS, errno.ENOTDIR):
+            raise
+    # Preserve occupied paths and support read-only account bin mounts.
+    fallback = install.dest / "skills/repo-context-forge/bin/gitnexus"
+    install.directory(fallback.parent)
+    if not expose(fallback):
+        raise FileExistsError(f"GitNexus launcher path occupied: {fallback}")
+    return runtime
 
 
 def main() -> None:
@@ -311,7 +346,8 @@ def main() -> None:
     sys.path.insert(0, str(dest / "skills/codex-advisor/scripts"))
     from advisor_consult import prepare_estate
 
-    config = _config(dest, home)
+    cli = _install_gitnexus_launcher(install, home)
+    config = _config(dest, cli)
     prepare_estate("codex", native_hooks=merged, native_config=config)
     print(f"installed -> {dest} (backup: {install.backup})")
     print("verify: codex session -> /hooks to trust the new hooks, or run with --dangerously-bypass-hook-trust")

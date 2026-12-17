@@ -215,8 +215,12 @@ def _run_producer(args: list[str]) -> int:
         fcntl.flock(lock, fcntl.LOCK_EX)
         slot = _acquire_intake_slot()
         try:
+            # Only the producer needs the installed launcher on a base PATH.
+            path = os.pathsep.join((os.environ.get("PATH", os.defpath), str(Path.home() / ".local/bin"),
+                                    str(ROOT / "skills/repo-context-forge/bin")))
             result = subprocess.run(
                 [sys.executable, str(BOOTSTRAP), *args],
+                env={**os.environ, "PATH": path},
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 pass_fds=(lock.fileno(), slot),
