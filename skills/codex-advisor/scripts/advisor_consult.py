@@ -268,6 +268,7 @@ _PREFLIGHT = (
     "In a `change:` probe assert only what changes; keep every other check where the original runs it at approval. "
     "For every guard, branch or value the design deletes or stops reading, bind in a `kept:` probe each other outcome it decides in the original.\n"
     "Stay brief: profile once, write compact functional and `floor:` probes, verify once. "
+    "If the repository already provides a pinned workload command (see README), run it once on the original and write `floor:` probes that only set ceilings on its phases instead of writing your own cost script or synthetic corpus. "
     "Original is a baseline, never the target. Measure the operation as its production callers run it: their entry, arguments and state, from a fresh process. "
     "Attribute the dominant work to its cause — removing a smaller or unrelated term never excuses leaving the dominant cost. "
     "Measure real-size inputs at two scales (both active content and unused state) "
