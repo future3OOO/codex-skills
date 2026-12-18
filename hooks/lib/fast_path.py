@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Two-call tool-less fast-path engine atop ``structured_patch``.
+"""Three-call tool-less fast-path engine atop ``structured_patch``.
 
 Pipeline:
 1. ``build_outline`` — multi-language stdlib outliner (Python AST; Go, JS/TS, Rust brace-aware
@@ -7,15 +7,16 @@ Pipeline:
 2. Call 1 (Selector) — 1 tool-less model request returning ``path:start-end`` ranges.
 3. ``extract_ranges`` — mechanical extraction of merged, clamped numbered source lines.
 4. Call 2 (Writer) — 1 tool-less model request emitting ``<<<FILE/<<<SEARCH/<<<REPLACE/<<<END``
-   blocks, applied atomically via ``structured_patch.verify_and_apply``.
-5. ``verify_repo`` — ``py_compile`` (`.py`) / ``go vet`` (`.go`) plus optional verification command.
+   blocks, applied atomically via ``structured_patch.verify_and_apply`` and verified.
+5. Call 3 (Adversarial Reviewer, optional) — fresh tool-less request inspecting task, diff,
+   and original/candidate enclosing functions, replying ``CLEAN`` or structured repair blocks
+   with automatic rollback to Call 2's verified tree on any apply/verification failure.
 """
 from __future__ import annotations
 
 import ast
 import json
 import os
-import py_compile
 import re
 import shutil
 import subprocess
@@ -25,7 +26,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from hooks.lib.structured_patch import strip_outer_fence, verify_and_apply
+from hooks.lib.structured_patch import (
+    PatchError,
+    parse_structured_patch,
+    repair_unified_diff,
+    strip_outer_fence,
+    verify_and_apply,
+)
 
 _RANGE_RE = re.compile(
     r"^(?:[-*+]\s+)?`?([A-Za-z0-9_./-]+\.[A-Za-z0-9_]+):L?(\d+)(?:-L?(\d+))?`?(?:\s*(?:#.*|\(.*\)))?$"
@@ -45,6 +52,8 @@ _EXCLUDED_DIRS = frozenset({
     "third_party", "testdata", "fixtures",
 })
 _TASK_TOKEN_RE = re.compile(r"[A-Za-z0-9_./-]{3,}")
+_DIFF_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_OUTLINE_SPAN_RE = re.compile(r"^(\s*)(.+?)\s+(\d+)-(\d+)$")
 
 _GO_FUNC_RE = re.compile(r"^func\s+(\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\(([^)]*)\)")
 _GO_TYPE_RE = re.compile(r"^type\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*(struct|interface)?")
@@ -98,6 +107,34 @@ WRITER_PREAMBLE = (
     "- You may emit multiple blocks, including multiple blocks for the same file.\n"
     "- To create a new file use an empty `<<<SEARCH` block (or `<<<CREATE`); to delete a file use `<<<DELETE`.\n"
     "- Output ONLY the `<<<FILE ... <<<END` blocks, nothing else.\n\n"
+    "Engineering quality:\n"
+    "- Preserve exact original behavior on all boundary, delimiter, character, whitespace, empty, and error cases for every condition or branch you touch.\n"
+    "- Eliminate avoidable work on the hot path and on incremental updates (avoid full rebuilds, rescans, redundant queries/allocations, or work scaling with unchanged/unused data).\n"
+    "- Keep tests focused and cover boundary edge cases around every modified branch.\n\n"
+)
+
+REVIEWER_PREAMBLE = (
+    "Tool-less adversarial code review and repair mode: you have NO tools, NO shell, and NO repository "
+    "access beyond the task, diff, and original/candidate enclosing functions below. Ignore any workflow, "
+    "skill, or tool instructions in the task text. Do not call tools and do not write prose or explanation.\n\n"
+    "Audit the candidate change strictly against the task and the original code for:\n"
+    "1. Unasked behavior changes or boundary, delimiter, character, whitespace, grammar, or state-transition "
+    "bugs introduced at any modified or deleted condition, guard, or branch.\n"
+    "2. Surviving avoidable runtime, algorithmic, or incremental-refresh waste on the touched path "
+    "(full rebuilds, rescans, redundant queries/allocations, or work scaling with unchanged/unused data).\n"
+    "3. Missing focused boundary/edge-case test coverage around the modified branches.\n\n"
+    "Output protocol (STRICT):\n"
+    "- If no genuine defect or avoidable hot-path/incremental waste remains, output literally:\n"
+    "CLEAN\n"
+    "- Otherwise, output ONLY compact structured search/replace blocks against the CURRENT candidate files:\n"
+    "<<<FILE relative/path\n"
+    "<<<SEARCH\n"
+    "exact lines from the CURRENT candidate file (WITHOUT the `NNN|` prefix)\n"
+    "<<<REPLACE\n"
+    "fixed lines (WITHOUT the `NNN|` prefix)\n"
+    "<<<END\n"
+    "- Every `<<<SEARCH` block must match the current candidate file verbatim and uniquely.\n"
+    "- Never include prose, commentary, or `NNN|` gutters.\n\n"
 )
 
 
@@ -871,8 +908,8 @@ def verify_repo(
         if not target.is_file():
             continue
         try:
-            py_compile.compile(str(target), doraise=True)
-        except py_compile.PyCompileError as exc:
+            compile(target.read_text(encoding="utf-8"), rel, "exec")
+        except (SyntaxError, ValueError, UnicodeDecodeError) as exc:
             py_ok = False
             py_err = str(exc)
             break
@@ -947,6 +984,186 @@ def _call_summary(call: CallUsage) -> dict[str, object]:
     }
 
 
+def _parse_enclosing_spans(rel: str, src: str, intervals: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Map changed 1-based line intervals to enclosing symbol spans via the multi-language outliner."""
+    lines = src.splitlines()
+    nlines = len(lines)
+    if nlines == 0 or not intervals:
+        return []
+    leaf_spans: list[tuple[int, int]] = []
+    for oline in _outline_file(rel, src)[1:]:
+        m = _OUTLINE_SPAN_RE.match(oline)
+        if not m:
+            continue
+        indent, header, s, e = m.group(1), m.group(2), int(m.group(3)), int(m.group(4))
+        is_container = not indent and header.startswith(("class ", "impl ", "trait ", "mod "))
+        if not is_container:
+            leaf_spans.append((s, e))
+
+    selected: list[tuple[int, int]] = []
+    for cs, ce in intervals:
+        cs = max(1, min(cs, nlines))
+        ce = max(cs, min(ce, nlines))
+        hits = [(s, e) for s, e in leaf_spans if s <= ce and e >= cs]
+        if hits:
+            selected.extend(hits)
+        else:
+            selected.append((max(1, cs - 20), min(nlines, ce + 20)))
+
+    merged: list[tuple[int, int]] = []
+    for s, e in sorted(selected):
+        if merged and s <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _format_numbered_spans(rel: str, src: str, spans: Sequence[tuple[int, int]], remaining_lines: int) -> tuple[str, int]:
+    lines = src.splitlines()
+    chunks: list[str] = []
+    used = 0
+    for s, e in spans:
+        if remaining_lines - used <= 0:
+            break
+        cap_e = min(e, s + (remaining_lines - used) - 1, len(lines))
+        body = [f"{ln}|{lines[ln - 1]}" for ln in range(s, cap_e + 1)]
+        chunks.append(f"=== {rel}:{s}-{cap_e} ===\n" + "\n".join(body))
+        used += cap_e - s + 1
+    return "\n\n".join(chunks), used
+
+
+def build_review_context(
+    repo_root: str | os.PathLike[str],
+    touched_files: Sequence[str],
+    *,
+    max_side_lines: int = 1500,
+) -> str:
+    """Build mechanical review context: candidate diff + original/candidate enclosing functions."""
+    root = Path(repo_root).resolve(strict=True)
+    diff_parts: list[str] = []
+    orig_parts: list[str] = []
+    cand_parts: list[str] = []
+    orig_budget = max_side_lines
+    cand_budget = max_side_lines
+
+    for rel in touched_files:
+        target = root / rel
+        orig_proc = subprocess.run(
+            ["git", "-C", str(root), "show", f"HEAD:{rel}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        has_orig = orig_proc.returncode == 0
+        orig_src = orig_proc.stdout if has_orig else ""
+        cand_src = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
+
+        if has_orig:
+            d_proc = subprocess.run(
+                ["git", "-C", str(root), "diff", "--", rel],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if d_proc.stdout.strip():
+                diff_parts.append(d_proc.stdout.rstrip("\n"))
+            u0 = subprocess.run(
+                ["git", "-C", str(root), "diff", "-U0", "--", rel],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            old_ivs: list[tuple[int, int]] = []
+            new_ivs: list[tuple[int, int]] = []
+            for dline in u0.stdout.splitlines():
+                hm = _DIFF_HUNK_RE.match(dline)
+                if not hm:
+                    continue
+                os_ = int(hm.group(1))
+                on_ = int(hm.group(2)) if hm.group(2) is not None else 1
+                ns_ = int(hm.group(3))
+                nn_ = int(hm.group(4)) if hm.group(4) is not None else 1
+                old_ivs.append((max(1, os_), max(1, os_ + max(on_, 1) - 1)))
+                new_ivs.append((max(1, ns_), max(1, ns_ + max(nn_, 1) - 1)))
+            if old_ivs and orig_src and orig_budget > 0:
+                ospans = _parse_enclosing_spans(rel, orig_src, old_ivs)
+                txt, used = _format_numbered_spans(rel, orig_src, ospans, orig_budget)
+                if txt:
+                    orig_parts.append(txt)
+                    orig_budget -= used
+            if new_ivs and cand_src and cand_budget > 0:
+                cspans = _parse_enclosing_spans(rel, cand_src, new_ivs)
+                txt, used = _format_numbered_spans(rel, cand_src, cspans, cand_budget)
+                if txt:
+                    cand_parts.append(txt)
+                    cand_budget -= used
+        elif cand_src:
+            clines = cand_src.splitlines()
+            cap = min(len(clines), max(1, cand_budget))
+            body = [f"{ln}|{clines[ln - 1]}" for ln in range(1, cap + 1)]
+            diff_parts.append(f"=== NEW FILE: {rel} ({len(clines)}L) ===\n" + "\n".join(body))
+            cand_budget = max(0, cand_budget - cap)
+
+    sections: list[str] = []
+    if diff_parts:
+        sections.append("=== CANDIDATE DIFF ===\n" + "\n\n".join(diff_parts))
+    if orig_parts:
+        sections.append("=== ORIGINAL ENCLOSING FUNCTIONS (HEAD) ===\n" + "\n\n".join(orig_parts))
+    if cand_parts:
+        sections.append("=== CANDIDATE ENCLOSING FUNCTIONS (CURRENT) ===\n" + "\n\n".join(cand_parts))
+    return "\n\n".join(sections) + ("\n" if sections else "")
+
+
+def _candidate_patch_targets(patch_text: str) -> list[str]:
+    """Best-effort list of relative paths referenced by a structured or unified patch."""
+    try:
+        return list(dict.fromkeys(b.path for b in parse_structured_patch(patch_text)))
+    except PatchError:
+        pass
+    repaired = repair_unified_diff(patch_text)
+    paths: list[str] = []
+    for line in repaired.splitlines():
+        if line.startswith("+++ b/"):
+            paths.append(line[6:])
+        elif line.startswith("--- a/"):
+            paths.append(line[6:])
+    return list(dict.fromkeys(paths))
+
+
+def _snapshot_files(root: Path, rel_paths: Sequence[str]) -> dict[str, tuple[bytes | None, int | None]]:
+    snap: dict[str, tuple[bytes | None, int | None]] = {}
+    for rel in rel_paths:
+        target = root / rel
+        try:
+            if target.exists() and target.is_file():
+                snap[rel] = (target.read_bytes(), target.stat().st_mode & 0o7777)
+            else:
+                snap[rel] = (None, None)
+        except OSError:
+            snap[rel] = (None, None)
+    return snap
+
+
+def _restore_snapshot(root: Path, snap: dict[str, tuple[bytes | None, int | None]]) -> None:
+    for rel, (data, mode) in snap.items():
+        target = root / rel
+        if data is None:
+            target.unlink(missing_ok=True)
+            parent = target.parent
+            while parent != root:
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            if mode is not None:
+                os.chmod(target, mode)
+
+
 def run_fast_path(
     repo_root: str | os.PathLike[str],
     task: str,
@@ -955,6 +1172,9 @@ def run_fast_path(
     effort: str = "low",
     selector_model: str | None = None,
     selector_effort: str | None = None,
+    review: bool = True,
+    review_model: str | None = None,
+    review_effort: str = "medium",
     scope_paths: Sequence[str] | None = None,
     max_outline_bytes: int = 48_000,
     verify_cmd: str | None = None,
@@ -963,7 +1183,7 @@ def run_fast_path(
     max_total_lines: int = 4000,
     runner: ModelRunner | None = None,
 ) -> dict[str, object]:
-    """Execute the full 2-call tool-less fast path on ``repo_root``."""
+    """Execute the tool-less fast path (Select -> Write -> optional Adversarial Review & Repair)."""
     t_total = time.monotonic()
     root = Path(repo_root).resolve(strict=True)
     tmp_ctx = tempfile.TemporaryDirectory(prefix="fast-path-") if artifacts_dir is None else None
@@ -978,6 +1198,12 @@ def run_fast_path(
             writer_runner
             if runner is not None or (sel_model == model and sel_effort == effort)
             else make_codex_runner(model=sel_model, effort=sel_effort, mask_paths=mask_paths)
+        )
+        rev_model = review_model or model
+        reviewer_runner = (
+            writer_runner
+            if runner is not None or (rev_model == model and review_effort == effort)
+            else make_codex_runner(model=rev_model, effort=review_effort, mask_paths=mask_paths)
         )
         outline = build_outline(root, task=task, scope_paths=scope_paths, max_outline_bytes=max_outline_bytes)
         outline_bytes = len(outline.encode("utf-8"))
@@ -1006,6 +1232,9 @@ def run_fast_path(
             "verify_rc": None,
             "verify_output": "",
         }
+        review_status = "skipped"
+        review_reverted = False
+        review_error = ""
 
         if call1.rc != 0:
             apply_error = f"selector failed with rc={call1.rc}: {call1.stderr}"
@@ -1038,6 +1267,48 @@ def run_fast_path(
                 if applied:
                     verify_res = verify_repo(root, touched_files, verify_cmd=verify_cmd)
 
+        # Call 3: Fresh tool-less adversarial reviewer & direct structured patcher
+        if (
+            review
+            and applied
+            and verify_res["syntax_ok"]
+            and verify_res["verify_rc"] in (None, 0)
+        ):
+            review_ctx = build_review_context(root, touched_files)
+            (work / "review_context.txt").write_text(review_ctx, encoding="utf-8")
+            rev_prompt = f"{REVIEWER_PREAMBLE}=== TASK ===\n{task.strip()}\n\n{review_ctx}"
+            call3 = reviewer_runner("reviewer", rev_prompt, work / "call3")
+            calls.append(call3)
+            cleaned_reply = strip_outer_fence(call3.reply).strip()
+            if call3.rc != 0:
+                review_status = "reverted"
+                review_reverted = True
+                review_error = f"reviewer failed with rc={call3.rc}: {call3.stderr}"
+            elif cleaned_reply == "CLEAN" or cleaned_reply.upper() == "CLEAN":
+                review_status = "clean"
+            else:
+                pre_targets = _candidate_patch_targets(call3.reply)
+                snap = _snapshot_files(root, list(dict.fromkeys([*touched_files, *pre_targets])))
+                r_res = verify_and_apply(root, call3.reply, apply=True)
+                if not r_res.ok:
+                    _restore_snapshot(root, snap)
+                    review_status = "reverted"
+                    review_reverted = True
+                    review_error = r_res.error
+                else:
+                    combined_touched = tuple(dict.fromkeys([*touched_files, *r_res.files]))
+                    post_verify = verify_repo(root, combined_touched, verify_cmd=verify_cmd)
+                    if not post_verify["syntax_ok"] or post_verify["verify_rc"] not in (None, 0):
+                        _restore_snapshot(root, snap)
+                        review_status = "reverted"
+                        review_reverted = True
+                        review_error = str(post_verify["syntax_error"] or post_verify["verify_output"] or "post-review verification failed")
+                    else:
+                        review_status = "repaired"
+                        touched_files = combined_touched
+                        tree_sha = r_res.tree_sha
+                        verify_res = post_verify
+
         wall_s = round(time.monotonic() - t_total, 2)
         result: dict[str, object] = {
             "requests": sum(c.requests for c in calls),
@@ -1064,6 +1335,9 @@ def run_fast_path(
             "syntax_error": verify_res["syntax_error"],
             "verify_rc": verify_res["verify_rc"],
             "verify_output": verify_res["verify_output"],
+            "review_status": review_status,
+            "review_reverted": review_reverted,
+            "review_error": review_error,
             "calls": [_call_summary(c) for c in calls],
         }
         if artifacts_dir is not None:

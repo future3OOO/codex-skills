@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CLI for the 2-call tool-less fast-path engine."""
+"""CLI for the 3-call tool-less fast-path engine."""
 from __future__ import annotations
 
 import argparse
@@ -27,7 +27,7 @@ def _load_task(task: str | None, task_file: str | None) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="fast_run.py",
-        description="Run the 2-call tool-less fast-path engine (AST outline -> select -> extract -> structured patch -> verify).",
+        description="Run the tool-less fast-path engine (outline -> select -> extract -> write -> adversarial review & repair -> verify).",
     )
     parser.add_argument("--repo", required=True, help="Target repository directory.")
     parser.add_argument("--task", default=None, help="Inline task description text.")
@@ -36,6 +36,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--effort", default="low", help="Reasoning effort (default: low).")
     parser.add_argument("--selector-model", default=None, help="Optional Call 1 selector model override (default: --model).")
     parser.add_argument("--selector-effort", default=None, help="Optional Call 1 selector effort override (default: --effort).")
+    parser.add_argument("--no-review", action="store_true", help="Disable Call 3 adversarial review & repair.")
+    parser.add_argument("--review-model", default=None, help="Optional Call 3 reviewer model override (default: --model).")
+    parser.add_argument("--review-effort", default="medium", help="Call 3 reviewer reasoning effort (default: medium).")
     parser.add_argument("--scope", action="append", default=None, help="Optional relative path prefix to scope the outline (repeatable).")
     parser.add_argument("--max-outline-bytes", type=int, default=48_000, help="Max outline bytes before summarizing large repos (default: 48000).")
     parser.add_argument("--verify-cmd", default=None, help="Optional shell command run in REPO after apply (30s timeout).")
@@ -58,6 +61,9 @@ def main(argv: list[str] | None = None) -> int:
         effort=args.effort,
         selector_model=args.selector_model,
         selector_effort=args.selector_effort,
+        review=not args.no_review,
+        review_model=args.review_model,
+        review_effort=args.review_effort,
         scope_paths=args.scope,
         max_outline_bytes=args.max_outline_bytes,
         verify_cmd=args.verify_cmd,
