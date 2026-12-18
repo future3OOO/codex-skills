@@ -54,6 +54,7 @@ _EXCLUDED_DIRS = frozenset({
 _TASK_TOKEN_RE = re.compile(r"[A-Za-z0-9_./-]{3,}")
 _DIFF_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _OUTLINE_SPAN_RE = re.compile(r"^(\s*)(.+?)\s+(\d+)-(\d+)$")
+_PROFILE_SITE_RE = re.compile(r"([A-Za-z0-9_./\\-]+\.(?:py|go|js|ts|tsx|jsx|mjs|cjs|rs)):(\d+)")
 
 _GO_FUNC_RE = re.compile(r"^func\s+(\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\(([^)]*)\)")
 _GO_TYPE_RE = re.compile(r"^type\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*(struct|interface)?")
@@ -122,7 +123,9 @@ REVIEWER_PREAMBLE = (
     "bugs introduced at any modified or deleted condition, guard, or branch.\n"
     "2. Surviving avoidable runtime, algorithmic, or incremental-refresh waste on the touched path "
     "(full rebuilds, rescans, redundant queries/allocations, or work scaling with unchanged/unused data).\n"
-    "3. Missing focused boundary/edge-case test coverage around the modified branches.\n\n"
+    "3. Missing focused boundary/edge-case test coverage around the modified branches.\n"
+    "If RUNTIME PROFILE and PROFILED HOTSPOT ENCLOSING FUNCTIONS sections are provided, prioritize eliminating "
+    "the measured dominant hotspots and redundant rebuilds/lookups while preserving exact required behavior.\n\n"
     "Output protocol (STRICT):\n"
     "- If no genuine defect or avoidable hot-path/incremental waste remains, output literally:\n"
     "CLEAN\n"
@@ -1033,17 +1036,93 @@ def _format_numbered_spans(rel: str, src: str, spans: Sequence[tuple[int, int]],
     return "\n\n".join(chunks), used
 
 
+def run_profile_cmd(
+    repo_root: str | os.PathLike[str],
+    profile_cmd: str | Sequence[str],
+    *,
+    timeout_s: int = 20,
+    max_bytes: int = 2500,
+) -> tuple[str, str]:
+    """Run a bounded mechanical profiling command in ``repo_root``; never raises on failure/timeout."""
+    root = Path(repo_root).resolve(strict=True)
+    use_shell = isinstance(profile_cmd, str)
+    cmd = profile_cmd if use_shell else list(profile_cmd)
+    try:
+        proc = subprocess.run(
+            cmd,
+            shell=use_shell,
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return "", f"profile_cmd timed out after {timeout_s}s"
+    except OSError as exc:
+        return "", f"profile_cmd failed to launch: {exc}"
+
+    combined = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+    encoded = combined.encode("utf-8", errors="replace")
+    if len(encoded) > max_bytes:
+        head = combined[: int(max_bytes * 0.68)].rstrip()
+        tail = combined[-int(max_bytes * 0.26) :].lstrip()
+        combined = f"{head}\n...\n{tail}"
+        while len(combined.encode("utf-8", errors="replace")) > max_bytes:
+            combined = combined[:-32]
+    err = "" if proc.returncode == 0 else f"profile_cmd exited {proc.returncode}"
+    return combined, err
+
+
+def parse_profile_hotspots(
+    repo_root: str | os.PathLike[str],
+    profile_output: str,
+    *,
+    max_sites: int = 8,
+) -> list[tuple[str, int]]:
+    """Extract top repo-local ``(rel_path, lineno)`` hotspot sites from profiler output."""
+    root = Path(repo_root).resolve(strict=True)
+    prod_sites: list[tuple[str, int]] = []
+    test_sites: list[tuple[str, int]] = []
+    seen: set[tuple[str, int]] = set()
+    for match in _PROFILE_SITE_RE.finditer(profile_output):
+        raw_path = match.group(1).replace("\\", "/")
+        lineno = int(match.group(2))
+        if lineno <= 0:
+            continue
+        candidate = Path(raw_path)
+        try:
+            resolved = candidate.resolve(strict=True) if candidate.is_absolute() else (root / raw_path).resolve(strict=True)
+            rel = resolved.relative_to(root).as_posix()
+        except (OSError, ValueError):
+            continue
+        if not resolved.is_file() or _is_excluded_path(rel):
+            continue
+        key = (rel, lineno)
+        if key in seen:
+            continue
+        seen.add(key)
+        if rel.startswith("tests/") or rel.endswith("_test.go") or "/test_" in rel:
+            test_sites.append(key)
+        else:
+            prod_sites.append(key)
+    return (prod_sites + test_sites)[:max_sites]
+
+
 def build_review_context(
     repo_root: str | os.PathLike[str],
     touched_files: Sequence[str],
     *,
+    profile_output: str = "",
     max_side_lines: int = 1500,
+    max_hotspot_lines: int = 1200,
 ) -> str:
-    """Build mechanical review context: candidate diff + original/candidate enclosing functions."""
+    """Build mechanical review context: diff + enclosing functions + optional profiled hotspots."""
     root = Path(repo_root).resolve(strict=True)
     diff_parts: list[str] = []
     orig_parts: list[str] = []
     cand_parts: list[str] = []
+    cand_spans_by_file: dict[str, list[tuple[int, int]]] = {}
     orig_budget = max_side_lines
     cand_budget = max_side_lines
 
@@ -1094,6 +1173,7 @@ def build_review_context(
                     orig_budget -= used
             if new_ivs and cand_src and cand_budget > 0:
                 cspans = _parse_enclosing_spans(rel, cand_src, new_ivs)
+                cand_spans_by_file[rel] = cspans
                 txt, used = _format_numbered_spans(rel, cand_src, cspans, cand_budget)
                 if txt:
                     cand_parts.append(txt)
@@ -1112,6 +1192,32 @@ def build_review_context(
         sections.append("=== ORIGINAL ENCLOSING FUNCTIONS (HEAD) ===\n" + "\n\n".join(orig_parts))
     if cand_parts:
         sections.append("=== CANDIDATE ENCLOSING FUNCTIONS (CURRENT) ===\n" + "\n\n".join(cand_parts))
+    if profile_output.strip():
+        sections.append("=== RUNTIME PROFILE (BEFORE REVIEW) ===\n" + profile_output.strip())
+        hotspot_sites = parse_profile_hotspots(root, profile_output)
+        by_file: dict[str, list[tuple[int, int]]] = {}
+        for rel, ln in hotspot_sites:
+            by_file.setdefault(rel, []).append((ln, ln))
+        hotspot_parts: list[str] = []
+        hbudget = max_hotspot_lines
+        for rel, ivs in by_file.items():
+            if hbudget <= 0:
+                break
+            src = (root / rel).read_text(encoding="utf-8", errors="replace")
+            hspans = _parse_enclosing_spans(rel, src, ivs)
+            existing = cand_spans_by_file.get(rel, [])
+            fresh = [
+                (s, e)
+                for s, e in hspans
+                if not any(es <= s and e <= ee for es, ee in existing)
+            ]
+            if fresh:
+                txt, used = _format_numbered_spans(rel, src, fresh, hbudget)
+                if txt:
+                    hotspot_parts.append(txt)
+                    hbudget -= used
+        if hotspot_parts:
+            sections.append("=== PROFILED HOTSPOT ENCLOSING FUNCTIONS (CURRENT) ===\n" + "\n\n".join(hotspot_parts))
     return "\n\n".join(sections) + ("\n" if sections else "")
 
 
@@ -1175,6 +1281,8 @@ def run_fast_path(
     review: bool = True,
     review_model: str | None = None,
     review_effort: str = "medium",
+    profile_cmd: str | Sequence[str] | None = None,
+    profile_timeout_s: int = 20,
     scope_paths: Sequence[str] | None = None,
     max_outline_bytes: int = 48_000,
     verify_cmd: str | None = None,
@@ -1235,6 +1343,10 @@ def run_fast_path(
         review_status = "skipped"
         review_reverted = False
         review_error = ""
+        profile_before = ""
+        profile_after = ""
+        profile_error = ""
+        profile_hotspots: list[str] = []
 
         if call1.rc != 0:
             apply_error = f"selector failed with rc={call1.rc}: {call1.stderr}"
@@ -1274,7 +1386,12 @@ def run_fast_path(
             and verify_res["syntax_ok"]
             and verify_res["verify_rc"] in (None, 0)
         ):
-            review_ctx = build_review_context(root, touched_files)
+            if profile_cmd:
+                profile_before, profile_error = run_profile_cmd(root, profile_cmd, timeout_s=profile_timeout_s)
+                if profile_before:
+                    (work / "profile_before.txt").write_text(profile_before + "\n", encoding="utf-8")
+                    profile_hotspots = [f"{p}:{ln}" for p, ln in parse_profile_hotspots(root, profile_before)]
+            review_ctx = build_review_context(root, touched_files, profile_output=profile_before)
             (work / "review_context.txt").write_text(review_ctx, encoding="utf-8")
             rev_prompt = f"{REVIEWER_PREAMBLE}=== TASK ===\n{task.strip()}\n\n{review_ctx}"
             call3 = reviewer_runner("reviewer", rev_prompt, work / "call3")
@@ -1308,6 +1425,12 @@ def run_fast_path(
                         touched_files = combined_touched
                         tree_sha = r_res.tree_sha
                         verify_res = post_verify
+                        if profile_cmd:
+                            profile_after, after_err = run_profile_cmd(root, profile_cmd, timeout_s=profile_timeout_s)
+                            if profile_after:
+                                (work / "profile_after.txt").write_text(profile_after + "\n", encoding="utf-8")
+                            if after_err and not profile_error:
+                                profile_error = after_err
 
         wall_s = round(time.monotonic() - t_total, 2)
         result: dict[str, object] = {
@@ -1338,6 +1461,10 @@ def run_fast_path(
             "review_status": review_status,
             "review_reverted": review_reverted,
             "review_error": review_error,
+            "profile_before": profile_before,
+            "profile_after": profile_after,
+            "profile_error": profile_error,
+            "profile_hotspots": profile_hotspots,
             "calls": [_call_summary(c) for c in calls],
         }
         if artifacts_dir is not None:
