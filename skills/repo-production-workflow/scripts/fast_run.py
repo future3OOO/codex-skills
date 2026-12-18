@@ -34,6 +34,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--task-file", default=None, help="Path to task description file (or '-' for stdin).")
     parser.add_argument("--model", default="gpt-6.3-astra", help="Model name (default: gpt-6.3-astra).")
     parser.add_argument("--effort", default="low", help="Reasoning effort (default: low).")
+    parser.add_argument("--selector-model", default=None, help="Optional Call 1 selector model override (default: --model).")
+    parser.add_argument("--selector-effort", default=None, help="Optional Call 1 selector effort override (default: --effort).")
+    parser.add_argument("--scope", action="append", default=None, help="Optional relative path prefix to scope the outline (repeatable).")
+    parser.add_argument("--max-outline-bytes", type=int, default=48_000, help="Max outline bytes before summarizing large repos (default: 48000).")
     parser.add_argument("--verify-cmd", default=None, help="Optional shell command run in REPO after apply (30s timeout).")
     parser.add_argument("--artifacts-dir", default=None, help="Directory to retain outline, excerpts, replies, rollouts, and result.json.")
     parser.add_argument("--mask-path", action="append", default=[], help="Path to mask via bwrap --ro-bind empty dir (repeatable).")
@@ -42,7 +46,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.outline_only:
-        sys.stdout.write(build_outline(args.repo))
+        task_text = _load_task(args.task, args.task_file) if (args.task is not None or args.task_file is not None) else ""
+        sys.stdout.write(build_outline(args.repo, task=task_text, scope_paths=args.scope, max_outline_bytes=args.max_outline_bytes))
         return 0
 
     task = _load_task(args.task, args.task_file)
@@ -51,13 +56,17 @@ def main(argv: list[str] | None = None) -> int:
         task,
         model=args.model,
         effort=args.effort,
+        selector_model=args.selector_model,
+        selector_effort=args.selector_effort,
+        scope_paths=args.scope,
+        max_outline_bytes=args.max_outline_bytes,
         verify_cmd=args.verify_cmd,
         artifacts_dir=args.artifacts_dir,
         mask_paths=args.mask_path,
         max_total_lines=args.max_lines,
     )
     print(json.dumps(result, indent=2))
-    ok = bool(result["applied"]) and bool(result["py_compile_ok"]) and result["verify_rc"] in (None, 0)
+    ok = bool(result["applied"]) and bool(result["syntax_ok"]) and result["verify_rc"] in (None, 0)
     return 0 if ok else 1
 
 

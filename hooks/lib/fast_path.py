@@ -2,12 +2,13 @@
 """Two-call tool-less fast-path engine atop ``structured_patch``.
 
 Pipeline:
-1. ``build_outline`` — stdlib AST walk of tracked Python files (compact signatures + spans).
+1. ``build_outline`` — multi-language stdlib outliner (Python AST; Go, JS/TS, Rust brace-aware
+   scanners) with large-repo size-aware summarization.
 2. Call 1 (Selector) — 1 tool-less model request returning ``path:start-end`` ranges.
 3. ``extract_ranges`` — mechanical extraction of merged, clamped numbered source lines.
 4. Call 2 (Writer) — 1 tool-less model request emitting ``<<<FILE/<<<SEARCH/<<<REPLACE/<<<END``
    blocks, applied atomically via ``structured_patch.verify_and_apply``.
-5. ``verify_repo`` — ``py_compile`` on touched Python files plus optional verification command.
+5. ``verify_repo`` — ``py_compile`` (`.py`) / ``go vet`` (`.go`) plus optional verification command.
 """
 from __future__ import annotations
 
@@ -38,6 +39,26 @@ _STRIP_ENV_KEYS = (
     "CODEX_ADVISOR_ACTIVE",
 )
 _TOOL_CALL_TYPES = ("function_call", "custom_tool_call", "local_shell_call", "web_search_call")
+_SOURCE_EXTS = (".py", ".go", ".js", ".ts", ".tsx", ".jsx", ".mjs", ".cjs", ".rs")
+_EXCLUDED_DIRS = frozenset({
+    "vendor", "node_modules", "__pycache__", "target", "dist", "build",
+    "third_party", "testdata", "fixtures",
+})
+_TASK_TOKEN_RE = re.compile(r"[A-Za-z0-9_./-]{3,}")
+
+_GO_FUNC_RE = re.compile(r"^func\s+(\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\(([^)]*)\)")
+_GO_TYPE_RE = re.compile(r"^type\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*(struct|interface)?")
+_GO_TYPE_BLOCK_RE = re.compile(r"^type\s*\(")
+_GO_GROUP_TYPE_RE = re.compile(r"^\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*(struct|interface)\b")
+_JSTS_CLASS_RE = re.compile(r"^(?:export\s+(?:default\s+)?)?(?:abstract\s+)?(class|interface|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)")
+_JSTS_TYPE_RE = re.compile(r"^(?:export\s+)?type\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*=")
+_JSTS_FUNC_RE = re.compile(r"^(?:export\s+(?:default\s+)?)?(async\s+)?function\s*\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)")
+_JSTS_ARROW_RE = re.compile(r"^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*(async\s+)?\(([^)]*)\)\s*(?::[^=]+)?=>")
+_JSTS_METHOD_RE = re.compile(r"^(?:(?:public|private|protected|static|readonly|override|async|get|set)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)\s*(?::[^{]+)?\{")
+_JSTS_CONTROL = frozenset({"if", "for", "while", "switch", "catch", "with", "return", "else"})
+_RUST_ITEM_RE = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?(?:(async|unsafe|const)\s+)*(struct|enum|trait|mod)\s+([A-Za-z_][A-Za-z0-9_]*)")
+_RUST_IMPL_RE = re.compile(r"^(?:unsafe\s+)?impl(?:<[^>]*>)?\s+([^{;]+)")
+_RUST_FN_RE = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe|const|extern(?:\s+\"[^\"]*\")?)\s+)*fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)")
 
 MINIMAL_INSTRUCTIONS = (
     "You are a concise, exact code editor. "
@@ -46,9 +67,9 @@ MINIMAL_INSTRUCTIONS = (
 
 SELECTOR_PREAMBLE = (
     "Tool-less context selection mode: you have NO tools, NO shell, and NO repository access beyond "
-    "the AST outline below. Ignore any workflow, skill, or tool instructions in the task text. "
+    "the code outline below. Ignore any workflow, skill, or tool instructions in the task text. "
     "Do not call tools and do not write prose or explanation.\n"
-    "Read the task and the repository AST outline below. Output ONLY the exact `path:start-end` "
+    "Read the task and the repository code outline below. Output ONLY the exact `path:start-end` "
     "line ranges needed to implement the task AND update or remove affected tests (one range per line). "
     "Include:\n"
     "- Every production function, class, or helper that implements, calls, or formats the target behavior.\n"
@@ -65,7 +86,7 @@ WRITER_PREAMBLE = (
     "Do not call tools and do not write prose or explanation.\n"
     "Implement the requested change and test updates using ONLY compact structured search/replace blocks "
     "in this exact format:\n\n"
-    "<<<FILE relative/path.py\n"
+    "<<<FILE relative/path\n"
     "<<<SEARCH\n"
     "exact existing lines copied verbatim (WITHOUT the line-number prefix `NNN|`)\n"
     "<<<REPLACE\n"
@@ -105,20 +126,305 @@ class CallUsage:
 ModelRunner = Callable[[str, str, Path], CallUsage]
 
 
-def _tracked_python_files(root: Path) -> list[str]:
+def _is_excluded_path(rel: str) -> bool:
+    parts = PurePosixPath(rel).parts
+    return any(p.startswith(".") or p in _EXCLUDED_DIRS for p in parts[:-1]) or parts[-1].startswith(".")
+
+
+def _tracked_source_files(root: Path, scope_paths: Sequence[str] | None = None) -> list[str]:
     proc = subprocess.run(
-        ["git", "-C", str(root), "ls-files", "--", "*.py"],
+        ["git", "-C", str(root), "ls-files"],
         capture_output=True,
         text=True,
         check=False,
     )
     if proc.returncode == 0:
-        return sorted(p for p in proc.stdout.splitlines() if p and (root / p).is_file())
-    return sorted(
-        p.relative_to(root).as_posix()
-        for p in root.rglob("*.py")
-        if ".git" not in p.parts and "__pycache__" not in p.parts and p.is_file()
-    )
+        candidates = [p for p in proc.stdout.splitlines() if p and p.endswith(_SOURCE_EXTS) and (root / p).is_file()]
+    else:
+        candidates = [
+            p.relative_to(root).as_posix()
+            for p in root.rglob("*")
+            if p.is_file() and p.name.endswith(_SOURCE_EXTS)
+        ]
+    if scope_paths:
+        prefixes = tuple(sp.strip().strip("/") for sp in scope_paths if sp.strip())
+        return sorted(
+            p for p in candidates
+            if any(p == pref or p.startswith(pref + "/") for pref in prefixes)
+        )
+    return sorted(p for p in candidates if not _is_excluded_path(p))
+
+
+def _compact_param_list(raw: str) -> str:
+    parts: list[str] = []
+    for item in raw.split(","):
+        tok = item.strip()
+        if not tok:
+            continue
+        name = tok.split(":", 1)[0].split("=", 1)[0].strip().split()[0]
+        if name in ("self", "&self", "&mut"):
+            continue
+        parts.append(name)
+    return ",".join(parts)
+
+
+def _brace_end_line(lines: list[str], start_idx: int, *, raw_backtick: bool = False) -> int:
+    """Find 1-based closing brace line for a block starting at 0-based ``start_idx``."""
+    depth = 0
+    opened = False
+    in_block_comment = False
+    in_raw = False
+    n = len(lines)
+    for idx in range(start_idx, n):
+        line = lines[idx]
+        i, m = 0, len(line)
+        while i < m:
+            ch = line[i]
+            nxt = line[i + 1] if i + 1 < m else ""
+            if in_block_comment:
+                if ch == "*" and nxt == "/":
+                    in_block_comment = False
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if in_raw:
+                if ch == "`":
+                    in_raw = False
+                i += 1
+                continue
+            if ch == "/" and nxt == "/":
+                break
+            if ch == "/" and nxt == "*":
+                in_block_comment = True
+                i += 2
+                continue
+            if raw_backtick and ch == "`":
+                in_raw = True
+                i += 1
+                continue
+            if ch in ('"', "'"):
+                quote = ch
+                i += 1
+                while i < m:
+                    if line[i] == "\\":
+                        i += 2
+                        continue
+                    if line[i] == quote:
+                        i += 1
+                        break
+                    i += 1
+                continue
+            if ch == "{":
+                depth += 1
+                opened = True
+            elif ch == "}":
+                depth -= 1
+                if opened and depth <= 0:
+                    return idx + 1
+            i += 1
+        if not opened and idx > start_idx + 2 and (line.rstrip().endswith(";") or not line.strip()):
+            return idx + 1
+    return start_idx + 1
+
+
+def _outline_python(rel: str, src: str) -> list[str]:
+    nlines = len(src.splitlines())
+    try:
+        tree = ast.parse(src, filename=rel)
+    except SyntaxError:
+        return [f"# {rel} {nlines} [syntax-error]"]
+    out = [f"# {rel} {nlines}"]
+
+    def emit(nodes: Sequence[ast.stmt], indent: str, in_class: bool = False) -> None:
+        for node in nodes:
+            if isinstance(node, ast.ClassDef):
+                start = min([node.lineno, *(d.lineno for d in node.decorator_list)])
+                end = node.end_lineno or node.lineno
+                out.append(f"{indent}class {node.name} {start}-{end}")
+                emit(node.body, indent + " ", True)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                start = min([node.lineno, *(d.lineno for d in node.decorator_list)])
+                end = node.end_lineno or node.lineno
+                kw = "async def " if isinstance(node, ast.AsyncFunctionDef) else ("" if in_class else "def ")
+                sig = _format_args(node.args, in_class=in_class)
+                sig_str = f"({sig})" if sig else ""
+                out.append(f"{indent}{kw}{node.name}{sig_str} {start}-{end}")
+
+    emit(tree.body, "")
+    return out
+
+
+def _outline_go(rel: str, src: str) -> list[str]:
+    lines = src.splitlines()
+    out = [f"# {rel} {len(lines)}"]
+    i, n = 0, len(lines)
+    while i < n:
+        raw = lines[i]
+        if _GO_TYPE_BLOCK_RE.match(raw):
+            j = i + 1
+            while j < n and lines[j].strip() != ")":
+                mg = _GO_GROUP_TYPE_RE.match(lines[j])
+                if mg:
+                    end = _brace_end_line(lines, j, raw_backtick=True) if "{" in lines[j] else j + 1
+                    out.append(f"type {mg.group(1)} {mg.group(2)} {j + 1}-{end}")
+                    j = max(j + 1, end)
+                    continue
+                j += 1
+            i = min(n, j + 1)
+            continue
+        if raw[:1] in (" ", "\t", "", "/"):
+            i += 1
+            continue
+        m = _GO_FUNC_RE.match(raw)
+        if m:
+            recv = (m.group(1) or "").strip()
+            name = m.group(2)
+            sig = _compact_param_list(m.group(3))
+            end = _brace_end_line(lines, i, raw_backtick=True) if "{" in raw or (i + 1 < n and "{" in lines[i + 1]) else i + 1
+            prefix = f"{recv} " if recv else ""
+            sig_str = f"({sig})" if sig else ""
+            out.append(f"func {prefix}{name}{sig_str} {i + 1}-{end}")
+            i = max(i + 1, end)
+            continue
+        m = _GO_TYPE_RE.match(raw)
+        if m:
+            name, kind = m.group(1), m.group(2)
+            end = _brace_end_line(lines, i, raw_backtick=True) if "{" in raw else i + 1
+            kstr = f" {kind}" if kind else ""
+            out.append(f"type {name}{kstr} {i + 1}-{end}")
+            i = max(i + 1, end)
+            continue
+        i += 1
+    return out
+
+
+def _outline_jsts(rel: str, src: str) -> list[str]:
+    lines = src.splitlines()
+    out = [f"# {rel} {len(lines)}"]
+    i, n = 0, len(lines)
+    class_end = 0
+    while i < n:
+        raw = lines[i]
+        stripped = raw.strip()
+        if not stripped or stripped.startswith(("//", "/*", "*")):
+            i += 1
+            continue
+        indent_len = len(raw) - len(raw.lstrip(" \t"))
+        in_class = (i + 1) <= class_end and indent_len > 0
+        if not in_class:
+            mc = _JSTS_CLASS_RE.match(stripped)
+            if mc:
+                kind, name = mc.group(1), mc.group(2)
+                end = _brace_end_line(lines, i, raw_backtick=True)
+                out.append(f"{kind} {name} {i + 1}-{end}")
+                if kind == "class":
+                    class_end = max(class_end, end)
+                    i += 1
+                else:
+                    i = max(i + 1, end)
+                continue
+            mt = _JSTS_TYPE_RE.match(stripped)
+            if mt:
+                end = _brace_end_line(lines, i, raw_backtick=True) if "{" in stripped else i + 1
+                out.append(f"type {mt.group(1)} {i + 1}-{end}")
+                i = max(i + 1, end)
+                continue
+            mf = _JSTS_FUNC_RE.match(stripped)
+            if mf:
+                kw = "async fn " if mf.group(1) else "fn "
+                sig = _compact_param_list(mf.group(3))
+                end = _brace_end_line(lines, i, raw_backtick=True)
+                out.append(f"{kw}{mf.group(2)}({sig}) {i + 1}-{end}" if sig else f"{kw}{mf.group(2)} {i + 1}-{end}")
+                i = max(i + 1, end)
+                continue
+            ma = _JSTS_ARROW_RE.match(stripped)
+            if ma and indent_len == 0:
+                kw = "async fn " if ma.group(2) else "fn "
+                sig = _compact_param_list(ma.group(3))
+                end = _brace_end_line(lines, i, raw_backtick=True) if "{" in stripped else i + 1
+                out.append(f"{kw}{ma.group(1)}({sig}) {i + 1}-{end}" if sig else f"{kw}{ma.group(1)} {i + 1}-{end}")
+                i = max(i + 1, end)
+                continue
+        else:
+            mm = _JSTS_METHOD_RE.match(stripped)
+            if mm and mm.group(1) not in _JSTS_CONTROL:
+                sig = _compact_param_list(mm.group(2))
+                end = _brace_end_line(lines, i, raw_backtick=True)
+                out.append(f" {mm.group(1)}({sig}) {i + 1}-{end}" if sig else f" {mm.group(1)} {i + 1}-{end}")
+                i = max(i + 1, end)
+                continue
+        i += 1
+    return out
+
+
+def _outline_rust(rel: str, src: str) -> list[str]:
+    lines = src.splitlines()
+    out = [f"# {rel} {len(lines)}"]
+    i, n = 0, len(lines)
+    block_end = 0
+    while i < n:
+        raw = lines[i]
+        stripped = raw.strip()
+        if not stripped or stripped.startswith(("//", "/*", "*")):
+            i += 1
+            continue
+        indent_len = len(raw) - len(raw.lstrip(" \t"))
+        in_block = (i + 1) <= block_end and indent_len > 0
+        if not in_block:
+            mi = _RUST_IMPL_RE.match(stripped)
+            if mi and "{" in stripped:
+                end = _brace_end_line(lines, i)
+                out.append(f"impl {mi.group(1).strip()} {i + 1}-{end}")
+                block_end = max(block_end, end)
+                i += 1
+                continue
+            mt = _RUST_ITEM_RE.match(stripped)
+            if mt:
+                kind, name = mt.group(2), mt.group(3)
+                end = _brace_end_line(lines, i) if "{" in stripped else i + 1
+                out.append(f"{kind} {name} {i + 1}-{end}")
+                if kind in ("trait", "mod") and "{" in stripped:
+                    block_end = max(block_end, end)
+                    i += 1
+                else:
+                    i = max(i + 1, end)
+                continue
+        mf = _RUST_FN_RE.match(stripped)
+        if mf and (indent_len == 0 or in_block):
+            sig = _compact_param_list(mf.group(2))
+            end = _brace_end_line(lines, i) if "{" in stripped else i + 1
+            pref = " " if in_block else "fn "
+            out.append(f"{pref}{mf.group(1)}({sig}) {i + 1}-{end}" if sig else f"{pref}{mf.group(1)} {i + 1}-{end}")
+            i = max(i + 1, end)
+            continue
+        i += 1
+    return out
+
+
+def _outline_file(rel: str, src: str) -> list[str]:
+    if rel.endswith(".py"):
+        return _outline_python(rel, src)
+    if rel.endswith(".go"):
+        return _outline_go(rel, src)
+    if rel.endswith(".rs"):
+        return _outline_rust(rel, src)
+    return _outline_jsts(rel, src)
+
+
+def _task_relevance_score(rel: str, task_lower: str, task_tokens: set[str]) -> int:
+    rel_lower = rel.lower()
+    if rel_lower in task_lower:
+        return 1000
+    p = PurePosixPath(rel_lower)
+    score = 0
+    if p.parent.as_posix() != "." and p.parent.as_posix() in task_lower:
+        score += 300
+    path_parts = set(re.split(r"[/._-]+", rel_lower))
+    score += 20 * len(path_parts & task_tokens)
+    if p.stem in task_tokens:
+        score += 50
+    return score
 
 
 def _format_args(args: ast.arguments, *, in_class: bool = False) -> str:
@@ -140,38 +446,75 @@ def _format_args(args: ast.arguments, *, in_class: bool = False) -> str:
     return ",".join(parts)
 
 
-def build_outline(repo_root: str | os.PathLike[str]) -> str:
-    """Build a compact AST outline (signatures + line spans, no bodies) of tracked Python files."""
+def build_outline(
+    repo_root: str | os.PathLike[str],
+    *,
+    task: str = "",
+    scope_paths: Sequence[str] | None = None,
+    max_outline_bytes: int = 48_000,
+) -> str:
+    """Build a compact multi-language outline (Python AST; Go, JS/TS, Rust) with size cap."""
     root = Path(repo_root).resolve(strict=True)
+    files = _tracked_source_files(root, scope_paths=scope_paths)
+    if not files:
+        return ""
+
+    if len(files) <= 100:
+        sections: list[str] = []
+        total_bytes = 0
+        for rel in files:
+            src = (root / rel).read_text(encoding="utf-8", errors="replace")
+            chunk = "\n".join(_outline_file(rel, src)) + "\n"
+            sections.append(chunk)
+            total_bytes += len(chunk.encode("utf-8"))
+        if total_bytes <= max_outline_bytes:
+            return "".join(sections)
+
+    # Large multi-package repo: full outlines for task-relevant files + compact package index.
+    task_lower = task.lower()
+    task_tokens = {
+        part
+        for tok in _TASK_TOKEN_RE.findall(task_lower)
+        for part in re.split(r"[/._-]+", tok)
+        if len(part) >= 3
+    }
+    ranked = sorted(files, key=lambda r: (-_task_relevance_score(r, task_lower, task_tokens), r))
+    detail_budget = int(max_outline_bytes * 0.75)
     out: list[str] = []
-
-    def emit(nodes: Sequence[ast.stmt], indent: str, in_class: bool = False) -> None:
-        for node in nodes:
-            if isinstance(node, ast.ClassDef):
-                start = min([node.lineno, *(d.lineno for d in node.decorator_list)])
-                end = node.end_lineno or node.lineno
-                out.append(f"{indent}class {node.name} {start}-{end}")
-                emit(node.body, indent + " ", True)
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                start = min([node.lineno, *(d.lineno for d in node.decorator_list)])
-                end = node.end_lineno or node.lineno
-                kw = "async def " if isinstance(node, ast.AsyncFunctionDef) else ("" if in_class else "def ")
-                sig = _format_args(node.args, in_class=in_class)
-                sig_str = f"({sig})" if sig else ""
-                out.append(f"{indent}{kw}{node.name}{sig_str} {start}-{end}")
-
-    for rel in _tracked_python_files(root):
+    used_bytes = 0
+    detailed: set[str] = set()
+    for rel in ranked:
         src = (root / rel).read_text(encoding="utf-8", errors="replace")
-        nlines = len(src.splitlines())
-        try:
-            tree = ast.parse(src, filename=rel)
-        except SyntaxError:
-            out.append(f"# {rel} {nlines} [syntax-error]")
-            continue
-        out.append(f"# {rel} {nlines}")
-        emit(tree.body, "")
+        chunk = "\n".join(_outline_file(rel, src)) + "\n"
+        cbytes = len(chunk.encode("utf-8"))
+        if used_bytes + cbytes > detail_budget and detailed:
+            break
+        out.append(chunk)
+        used_bytes += cbytes
+        detailed.add(rel)
 
-    return ("\n".join(out) + "\n") if out else ""
+    rest = [r for r in files if r not in detailed]
+    if rest:
+        by_dir: dict[str, list[str]] = {}
+        for rel in rest:
+            parent = PurePosixPath(rel).parent.as_posix()
+            nlines = sum(1 for _ in (root / rel).open("rb"))
+            by_dir.setdefault(parent, []).append(f"{PurePosixPath(rel).name}({nlines})")
+        idx_lines = ["# [package-index]"]
+        idx_bytes = len(idx_lines[0]) + 1
+        rem_budget = max(0, max_outline_bytes - used_bytes)
+        for directory in sorted(by_dir):
+            items = by_dir[directory]
+            line = f"{directory}/ ({len(items)}): " + ", ".join(items[:12]) + (f", +{len(items) - 12}" if len(items) > 12 else "")
+            footer = f"... ({len(by_dir)} dirs total)"
+            if idx_bytes + len(line) + 1 + len(footer) + 1 > rem_budget:
+                if idx_bytes + len(footer) + 1 <= rem_budget:
+                    idx_lines.append(footer)
+                break
+            idx_lines.append(line)
+            idx_bytes += len(line) + 1
+        out.append("\n".join(idx_lines) + "\n")
+    return "".join(out)
 
 
 def _safe_rel_path(raw: str) -> str | None:
@@ -517,7 +860,7 @@ def verify_repo(
     verify_cmd: str | None = None,
     verify_timeout_s: int = 30,
 ) -> dict[str, object]:
-    """Run ``py_compile`` on touched Python files plus an optional verification command."""
+    """Run syntax/vet checks (``py_compile`` for `.py`, ``go vet`` for `.go`) plus optional verify_cmd."""
     root = Path(repo_root).resolve(strict=True)
     py_ok = True
     py_err = ""
@@ -534,9 +877,33 @@ def verify_repo(
             py_err = str(exc)
             break
 
+    syntax_ok = py_ok
+    syntax_err = py_err
+    go_files = [rel for rel in touched_files if rel.endswith(".go") and (root / rel).is_file()]
+    if syntax_ok and go_files and (root / "go.mod").is_file() and shutil.which("go"):
+        pkgs = sorted({
+            "." if PurePosixPath(rel).parent.as_posix() == "." else "./" + PurePosixPath(rel).parent.as_posix()
+            for rel in go_files
+        })
+        try:
+            vet = subprocess.run(
+                ["go", "vet", *pkgs],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                timeout=verify_timeout_s,
+                check=False,
+            )
+            if vet.returncode != 0:
+                syntax_ok = False
+                syntax_err = ((vet.stdout or "") + "\n" + (vet.stderr or "")).strip()[-1000:]
+        except subprocess.TimeoutExpired as exc:
+            syntax_ok = False
+            syntax_err = f"go vet timed out after {verify_timeout_s}s: {exc}"
+
     verify_rc: int | None = None
     verify_output = ""
-    if py_ok and verify_cmd:
+    if syntax_ok and verify_cmd:
         try:
             proc = subprocess.run(
                 verify_cmd,
@@ -556,6 +923,8 @@ def verify_repo(
     return {
         "py_compile_ok": py_ok,
         "py_compile_error": py_err,
+        "syntax_ok": syntax_ok,
+        "syntax_error": syntax_err,
         "verify_rc": verify_rc,
         "verify_output": verify_output,
     }
@@ -584,6 +953,10 @@ def run_fast_path(
     *,
     model: str = "gpt-6.3-astra",
     effort: str = "low",
+    selector_model: str | None = None,
+    selector_effort: str | None = None,
+    scope_paths: Sequence[str] | None = None,
+    max_outline_bytes: int = 48_000,
     verify_cmd: str | None = None,
     artifacts_dir: str | os.PathLike[str] | None = None,
     mask_paths: Sequence[str | os.PathLike[str]] = (),
@@ -598,14 +971,21 @@ def run_fast_path(
     work.mkdir(parents=True, exist_ok=True)
 
     try:
-        model_runner = runner or make_codex_runner(model=model, effort=effort, mask_paths=mask_paths)
-        outline = build_outline(root)
+        writer_runner = runner or make_codex_runner(model=model, effort=effort, mask_paths=mask_paths)
+        sel_model = selector_model or model
+        sel_effort = selector_effort or effort
+        selector_runner = (
+            writer_runner
+            if runner is not None or (sel_model == model and sel_effort == effort)
+            else make_codex_runner(model=sel_model, effort=sel_effort, mask_paths=mask_paths)
+        )
+        outline = build_outline(root, task=task, scope_paths=scope_paths, max_outline_bytes=max_outline_bytes)
         outline_bytes = len(outline.encode("utf-8"))
         (work / "outline.txt").write_text(outline, encoding="utf-8")
 
         # Call 1: Tool-less context selector
         sel_prompt = f"{SELECTOR_PREAMBLE}=== TASK ===\n{task.strip()}\n\n=== REPOSITORY OUTLINE ===\n{outline}"
-        call1 = model_runner("selector", sel_prompt, work / "call1")
+        call1 = selector_runner("selector", sel_prompt, work / "call1")
         raw_ranges = parse_ranges(call1.reply)
         calls: list[CallUsage] = [call1]
 
@@ -621,6 +1001,8 @@ def run_fast_path(
         verify_res: dict[str, object] = {
             "py_compile_ok": False,
             "py_compile_error": "",
+            "syntax_ok": False,
+            "syntax_error": "",
             "verify_rc": None,
             "verify_output": "",
         }
@@ -642,7 +1024,7 @@ def run_fast_path(
         # Call 2: Tool-less structured patch writer
         if not apply_error:
             writer_prompt = f"{WRITER_PREAMBLE}=== TASK ===\n{task.strip()}\n\n=== SOURCE EXCERPTS ===\n{extracted}"
-            call2 = model_runner("writer", writer_prompt, work / "call2")
+            call2 = writer_runner("writer", writer_prompt, work / "call2")
             calls.append(call2)
             if call2.rc != 0:
                 apply_error = f"writer failed with rc={call2.rc}: {call2.stderr}"
@@ -678,6 +1060,8 @@ def run_fast_path(
             "tree_sha": tree_sha,
             "py_compile_ok": verify_res["py_compile_ok"],
             "py_compile_error": verify_res["py_compile_error"],
+            "syntax_ok": verify_res["syntax_ok"],
+            "syntax_error": verify_res["syntax_error"],
             "verify_rc": verify_res["verify_rc"],
             "verify_output": verify_res["verify_output"],
             "calls": [_call_summary(c) for c in calls],
