@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""CLI for the 2-call tool-less fast-path engine."""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from hooks.lib.fast_path import build_outline, run_fast_path  # noqa: E402
+
+
+def _load_task(task: str | None, task_file: str | None) -> str:
+    if task is not None:
+        return task
+    if task_file == "-":
+        return sys.stdin.read()
+    if task_file is not None:
+        return Path(task_file).read_text(encoding="utf-8")
+    raise SystemExit("fast_run.py: supply --task or --task-file")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="fast_run.py",
+        description="Run the 2-call tool-less fast-path engine (AST outline -> select -> extract -> structured patch -> verify).",
+    )
+    parser.add_argument("--repo", required=True, help="Target repository directory.")
+    parser.add_argument("--task", default=None, help="Inline task description text.")
+    parser.add_argument("--task-file", default=None, help="Path to task description file (or '-' for stdin).")
+    parser.add_argument("--model", default="gpt-6.3-astra", help="Model name (default: gpt-6.3-astra).")
+    parser.add_argument("--effort", default="low", help="Reasoning effort (default: low).")
+    parser.add_argument("--verify-cmd", default=None, help="Optional shell command run in REPO after apply (30s timeout).")
+    parser.add_argument("--artifacts-dir", default=None, help="Directory to retain outline, excerpts, replies, rollouts, and result.json.")
+    parser.add_argument("--mask-path", action="append", default=[], help="Path to mask via bwrap --ro-bind empty dir (repeatable).")
+    parser.add_argument("--max-lines", type=int, default=4000, help="Cap on extracted source lines passed to Call 2 (default: 4000).")
+    parser.add_argument("--outline-only", action="store_true", help="Emit mechanical AST outline and exit without calling any model.")
+    args = parser.parse_args(argv)
+
+    if args.outline_only:
+        sys.stdout.write(build_outline(args.repo))
+        return 0
+
+    task = _load_task(args.task, args.task_file)
+    result = run_fast_path(
+        args.repo,
+        task,
+        model=args.model,
+        effort=args.effort,
+        verify_cmd=args.verify_cmd,
+        artifacts_dir=args.artifacts_dir,
+        mask_paths=args.mask_path,
+        max_total_lines=args.max_lines,
+    )
+    print(json.dumps(result, indent=2))
+    ok = bool(result["applied"]) and bool(result["py_compile_ok"]) and result["verify_rc"] in (None, 0)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
