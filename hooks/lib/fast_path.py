@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Sequence
@@ -55,6 +56,7 @@ _TASK_TOKEN_RE = re.compile(r"[A-Za-z0-9_./-]{3,}")
 _DIFF_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _OUTLINE_SPAN_RE = re.compile(r"^(\s*)(.+?)\s+(\d+)-(\d+)$")
 _PROFILE_SITE_RE = re.compile(r"([A-Za-z0-9_./\\-]+\.(?:py|go|js|ts|tsx|jsx|mjs|cjs|rs)):(\d+)")
+_GO_TEST_FUNC_RE = re.compile(r"^func\s+(Test[A-Za-z0-9_]+)\s*\(")
 
 _GO_FUNC_RE = re.compile(r"^func\s+(\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\(([^)]*)\)")
 _GO_TYPE_RE = re.compile(r"^type\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*(struct|interface)?")
@@ -893,6 +895,181 @@ def make_codex_runner(
     return _run
 
 
+def _is_python_test_file(rel: str) -> bool:
+    name = PurePosixPath(rel).name
+    return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
+
+
+def _python_test_slices(src: str) -> dict[str, tuple[str, str]]:
+    """Map each test function/method in ``src`` to ``(kind, source_slice)`` via AST."""
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return {}
+    lines = src.splitlines()
+    found: dict[str, tuple[str, str]] = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+            s = min([node.lineno, *(d.lineno for d in node.decorator_list)])
+            e = node.end_lineno or node.lineno
+            found[node.name] = ("pytest", "\n".join(lines[s - 1 : e]))
+        elif isinstance(node, ast.ClassDef):
+            base_names = " ".join(ast.unparse(b) for b in node.bases)
+            is_unittest = "TestCase" in base_names
+            if not is_unittest and not node.name.startswith("Test"):
+                continue
+            kind = "unittest" if is_unittest else "pytest"
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test_"):
+                    s = min([item.lineno, *(d.lineno for d in item.decorator_list)])
+                    e = item.end_lineno or item.lineno
+                    found[f"{node.name}.{item.name}"] = (kind, "\n".join(lines[s - 1 : e]))
+    return found
+
+
+def _go_test_slices(src: str) -> dict[str, str]:
+    """Map each top-level Go ``Test*`` function name to its exact source slice."""
+    lines = src.splitlines()
+    found: dict[str, str] = {}
+    i, n = 0, len(lines)
+    while i < n:
+        m = _GO_TEST_FUNC_RE.match(lines[i])
+        if m:
+            end = _brace_end_line(lines, i, raw_backtick=True) if "{" in lines[i] else i + 1
+            found[m.group(1)] = "\n".join(lines[i:end])
+            i = max(i + 1, end)
+            continue
+        i += 1
+    return found
+
+
+def discover_touched_tests(
+    repo_root: str | os.PathLike[str],
+    touched_files: Sequence[str],
+    *,
+    max_tests: int = 12,
+) -> dict[str, list[str]]:
+    """Discover ONLY newly added or modified test functions in touched Python/Go test files."""
+    root = Path(repo_root).resolve(strict=True)
+    unittest_targets: list[str] = []
+    pytest_targets: list[str] = []
+    go_by_pkg: dict[str, list[str]] = {}
+
+    for rel in touched_files:
+        target = root / rel
+        if not target.is_file():
+            continue
+        if _is_python_test_file(rel):
+            cand_src = target.read_text(encoding="utf-8", errors="replace")
+            orig_proc = subprocess.run(
+                ["git", "-C", str(root), "show", f"HEAD:{rel}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            orig_map = _python_test_slices(orig_proc.stdout) if orig_proc.returncode == 0 else {}
+            cand_map = _python_test_slices(cand_src)
+            mod = rel[:-3].replace("/", ".")
+            for key, (kind, body) in cand_map.items():
+                prev = orig_map.get(key)
+                if prev is not None and prev[1] == body:
+                    continue
+                if kind == "unittest":
+                    unittest_targets.append(f"{mod}.{key}")
+                else:
+                    nodeid = f"{rel}::{key.replace('.', '::')}"
+                    pytest_targets.append(nodeid)
+        elif rel.endswith("_test.go"):
+            cand_src = target.read_text(encoding="utf-8", errors="replace")
+            orig_proc = subprocess.run(
+                ["git", "-C", str(root), "show", f"HEAD:{rel}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            orig_map = _go_test_slices(orig_proc.stdout) if orig_proc.returncode == 0 else {}
+            cand_map = _go_test_slices(cand_src)
+            parent = PurePosixPath(rel).parent.as_posix()
+            pkg = "." if parent == "." else f"./{parent}"
+            for name, body in cand_map.items():
+                if orig_map.get(name) == body:
+                    continue
+                go_by_pkg.setdefault(pkg, []).append(name)
+
+    result: dict[str, list[str]] = {}
+    if unittest_targets:
+        result["unittest"] = unittest_targets[:max_tests]
+    if pytest_targets:
+        rem = max(0, max_tests - len(result.get("unittest", [])))
+        if rem > 0:
+            result["pytest"] = pytest_targets[:rem]
+    for pkg, names in go_by_pkg.items():
+        if names:
+            result[f"go:{pkg}"] = names[:max_tests]
+    return result
+
+
+def _run_touched_tests(
+    root: Path,
+    touched_files: Sequence[str],
+    *,
+    timeout_s: int = 15,
+) -> tuple[int | None, str, list[str]]:
+    """Run ONLY newly added/modified test functions with strict per-command timeout."""
+    discovered = discover_touched_tests(root, touched_files)
+    if not discovered:
+        return None, "", []
+
+    cmds: list[tuple[list[str], list[str]]] = []
+    if "unittest" in discovered:
+        targets = discovered["unittest"]
+        cmds.append(([sys.executable, "-B", "-m", "unittest", *targets], targets))
+    if "pytest" in discovered:
+        targets = discovered["pytest"]
+        if shutil.which("pytest"):
+            cmds.append((["pytest", "-q", *targets], targets))
+        else:
+            cmds.append(([sys.executable, "-B", "-m", "pytest", "-q", *targets], targets))
+    if (root / "go.mod").is_file() and shutil.which("go"):
+        for key, names in discovered.items():
+            if key.startswith("go:"):
+                pkg = key[3:]
+                pattern = "^(" + "|".join(re.escape(n) for n in names) + ")$"
+                cmds.append((["go", "test", "-run", pattern, pkg], [f"{pkg}:{n}" for n in names]))
+
+    if not cmds:
+        return None, "", []
+
+    executed: list[str] = []
+    outputs: list[str] = []
+    final_rc = 0
+    for cmd, labels in cmds:
+        executed.extend(labels)
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+            chunk = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+            if chunk:
+                outputs.append(chunk)
+            if proc.returncode != 0 and final_rc == 0:
+                final_rc = proc.returncode
+        except subprocess.TimeoutExpired as exc:
+            outputs.append(f"auto-test timed out after {timeout_s}s: {exc}")
+            if final_rc == 0:
+                final_rc = 124
+        except OSError as exc:
+            outputs.append(f"auto-test failed to launch: {exc}")
+            if final_rc == 0:
+                final_rc = 1
+    return final_rc, "\n".join(outputs).strip()[-1000:], executed
+
+
 def verify_repo(
     repo_root: str | os.PathLike[str],
     touched_files: Sequence[str],
@@ -943,6 +1120,7 @@ def verify_repo(
 
     verify_rc: int | None = None
     verify_output = ""
+    auto_verified_tests: list[str] = []
     if syntax_ok and verify_cmd:
         try:
             proc = subprocess.run(
@@ -959,6 +1137,10 @@ def verify_repo(
         except subprocess.TimeoutExpired as exc:
             verify_rc = 124
             verify_output = f"verify_cmd timed out after {verify_timeout_s}s: {exc}"
+    elif syntax_ok and verify_cmd is None:
+        verify_rc, verify_output, auto_verified_tests = _run_touched_tests(
+            root, touched_files, timeout_s=min(15, verify_timeout_s)
+        )
 
     return {
         "py_compile_ok": py_ok,
@@ -967,6 +1149,7 @@ def verify_repo(
         "syntax_error": syntax_err,
         "verify_rc": verify_rc,
         "verify_output": verify_output,
+        "auto_verified_tests": auto_verified_tests,
     }
 
 
@@ -1339,6 +1522,7 @@ def run_fast_path(
             "syntax_error": "",
             "verify_rc": None,
             "verify_output": "",
+            "auto_verified_tests": [],
         }
         review_status = "skipped"
         review_reverted = False
@@ -1458,6 +1642,7 @@ def run_fast_path(
             "syntax_error": verify_res["syntax_error"],
             "verify_rc": verify_res["verify_rc"],
             "verify_output": verify_res["verify_output"],
+            "auto_verified_tests": verify_res.get("auto_verified_tests", []),
             "review_status": review_status,
             "review_reverted": review_reverted,
             "review_error": review_error,
