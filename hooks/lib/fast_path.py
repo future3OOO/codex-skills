@@ -15,12 +15,14 @@ Pipeline:
 from __future__ import annotations
 
 import ast
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from collections.abc import Callable, Sequence
@@ -129,9 +131,19 @@ REVIEWER_PREAMBLE = (
     "If RUNTIME PROFILE and PROFILED HOTSPOT ENCLOSING FUNCTIONS sections are provided, prioritize eliminating "
     "the measured dominant hotspots and redundant rebuilds/lookups while preserving exact required behavior.\n\n"
     "Output protocol (STRICT):\n"
+    "- Whenever the change touches parser, lexer, grammar, delimiter, matching, or branch logic, ALWAYS "
+    "include 1 focused throwaway differential probe (up to 3) to verify that PRESERVED boundary, "
+    "delimiter, whitespace, character, and state-transition cases produce identical output on original "
+    "(HEAD) vs candidate (do NOT include inputs whose behavior the task explicitly asked to change):\n"
+    "<<<PROBE_FILE relative/new_temp_probe_path\n"
+    "probe source code (must NOT overwrite any existing file)\n"
+    "<<<PROBE_CMD shell command that prints deterministic output and exits 0\n"
+    "<<<END_PROBE\n"
     "- If no genuine defect or avoidable hot-path/incremental waste remains, output literally:\n"
     "CLEAN\n"
-    "- Otherwise, output ONLY compact structured search/replace blocks against the CURRENT candidate files:\n"
+    "  (followed by your `<<<PROBE_FILE ... <<<END_PROBE` block when applicable).\n"
+    "- Otherwise, output ONLY compact structured search/replace blocks against the CURRENT candidate files "
+    "(followed by your `<<<PROBE_FILE ... <<<END_PROBE` block when applicable):\n"
     "<<<FILE relative/path\n"
     "<<<SEARCH\n"
     "exact lines from the CURRENT candidate file (WITHOUT the `NNN|` prefix)\n"
@@ -140,6 +152,21 @@ REVIEWER_PREAMBLE = (
     "<<<END\n"
     "- Every `<<<SEARCH` block must match the current candidate file verbatim and uniquely.\n"
     "- Never include prose, commentary, or `NNN|` gutters.\n\n"
+)
+
+PROBE_REPAIR_PREAMBLE = (
+    "Tool-less differential probe repair mode: you have NO tools, NO shell, and NO repository access "
+    "beyond the task, failing differential probe, original-vs-candidate output mismatch, and candidate "
+    "enclosing functions below. Do not call tools and do not write prose or explanation.\n\n"
+    "The throwaway probe passed on original (HEAD) but failed or mismatched on the candidate. "
+    "Fix the regression in the candidate while keeping the requested task behavior intact. "
+    "Output ONLY compact structured search/replace blocks against the CURRENT candidate files:\n"
+    "<<<FILE relative/path\n"
+    "<<<SEARCH\n"
+    "exact lines from the CURRENT candidate file (WITHOUT the `NNN|` prefix)\n"
+    "<<<REPLACE\n"
+    "fixed lines (WITHOUT the `NNN|` prefix)\n"
+    "<<<END\n\n"
 )
 
 
@@ -163,6 +190,26 @@ class CallUsage:
     base_instructions_bytes: int = 0
     rollout_files: tuple[str, ...] = ()
     stderr: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ProbeSpec:
+    path: str
+    content: str
+    cmd: str
+
+
+@dataclass(frozen=True, slots=True)
+class ProbeRunResult:
+    spec: ProbeSpec
+    orig_rc: int
+    orig_stdout: str
+    orig_stderr: str
+    cand_rc: int
+    cand_stdout: str
+    cand_stderr: str
+    matched: bool
+    mismatch_reason: str = ""
 
 
 ModelRunner = Callable[[str, str, Path], CallUsage]
@@ -1453,6 +1500,232 @@ def _restore_snapshot(root: Path, snap: dict[str, tuple[bytes | None, int | None
                 os.chmod(target, mode)
 
 
+def parse_review_reply(text: str, *, max_probes: int = 3) -> tuple[str, list[ProbeSpec]]:
+    """Split a Call 3 reply into ``(patch_or_clean_text, probe_specs)``."""
+    cleaned = strip_outer_fence(text)
+    lines = cleaned.splitlines(keepends=True)
+    outside: list[str] = []
+    probes: list[ProbeSpec] = []
+    i, total = 0, len(lines)
+    while i < total:
+        stripped = lines[i].rstrip("\r\n")
+        if not stripped.startswith("<<<PROBE_FILE "):
+            outside.append(lines[i])
+            i += 1
+            continue
+        raw_path = stripped[len("<<<PROBE_FILE ") :].strip()
+        rel = _safe_rel_path(raw_path)
+        if rel is None:
+            raise FastPathError(f"unsafe probe file path: {raw_path!r}")
+        i += 1
+        code_lines: list[str] = []
+        while i < total and not lines[i].rstrip("\r\n").startswith("<<<PROBE_CMD "):
+            if lines[i].rstrip("\r\n") == "<<<END_PROBE":
+                raise FastPathError(f"probe {rel}: missing <<<PROBE_CMD")
+            code_lines.append(lines[i])
+            i += 1
+        if i >= total:
+            raise FastPathError(f"probe {rel}: missing <<<PROBE_CMD")
+        cmd = lines[i].rstrip("\r\n")[len("<<<PROBE_CMD ") :].strip()
+        if not cmd:
+            raise FastPathError(f"probe {rel}: empty <<<PROBE_CMD")
+        i += 1
+        while i < total and lines[i].rstrip("\r\n") != "<<<END_PROBE":
+            i += 1
+        if i >= total:
+            raise FastPathError(f"probe {rel}: missing <<<END_PROBE")
+        i += 1
+        if len(probes) < max_probes:
+            probes.append(ProbeSpec(path=rel, content="".join(code_lines), cmd=cmd))
+    return "".join(outside).strip(), probes
+
+
+def _extract_workflow_result_json(stdout: str) -> tuple[bool, object]:
+    for line in stdout.splitlines():
+        if line.startswith("WORKFLOW_RESULT="):
+            raw = line[len("WORKFLOW_RESULT=") :].strip()
+            try:
+                return True, json.loads(raw)
+            except json.JSONDecodeError:
+                return False, None
+    return False, None
+
+
+def _run_probe_shell(
+    work_dir: Path,
+    cmd: str,
+    *,
+    bwrap_bin: str | None,
+    mask_dir: Path | None,
+    active_masks: Sequence[str],
+    timeout_s: int,
+) -> tuple[int, str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _STRIP_ENV_KEYS}
+    env["PYTHONPATH"] = str(work_dir) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    if bwrap_bin is not None and mask_dir is not None and active_masks:
+        full_cmd = [bwrap_bin, "--die-with-parent", "--dev-bind", "/", "/"]
+        for masked in active_masks:
+            full_cmd.extend(["--ro-bind", str(mask_dir), masked])
+        full_cmd.extend(["--chdir", str(work_dir), "--", "/bin/sh", "-c", cmd])
+        use_shell = False
+    else:
+        full_cmd = cmd
+        use_shell = True
+    try:
+        proc = subprocess.run(
+            full_cmd,
+            shell=use_shell,
+            cwd=str(work_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", f"probe timed out after {timeout_s}s"
+    except OSError as exc:
+        return 1, "", f"probe launch failed: {exc}"
+
+
+def run_differential_probes(
+    repo_root: str | os.PathLike[str],
+    probes: Sequence[ProbeSpec],
+    *,
+    mask_paths: Sequence[str | os.PathLike[str]] = (),
+    timeout_s: int = 15,
+) -> list[ProbeRunResult]:
+    """Run throwaway probes on original (HEAD) vs candidate; always cleans up probe files."""
+    if not probes:
+        return []
+    root = Path(repo_root).resolve(strict=True)
+    seen_paths: set[str] = set()
+    for probe in probes:
+        rel = _safe_rel_path(probe.path)
+        if rel is None:
+            raise FastPathError(f"unsafe probe path: {probe.path!r}")
+        if rel in seen_paths:
+            raise FastPathError(f"duplicate probe path: {rel!r}")
+        seen_paths.add(rel)
+        target = root / rel
+        if target.exists() or target.is_symlink():
+            raise FastPathError(f"probe refused to overwrite existing file: {rel!r}")
+        probe_dir = target.parent
+        while not probe_dir.exists() and not probe_dir.is_symlink() and probe_dir != root:
+            probe_dir = probe_dir.parent
+        try:
+            probe_dir.resolve().relative_to(root)
+        except ValueError as exc:
+            raise FastPathError(f"probe path escapes repo root: {rel!r}") from exc
+
+    active_masks = [str(Path(p)) for p in mask_paths if Path(p).exists()]
+    bwrap_bin = _resolve_binary("bwrap") if active_masks else None
+
+    archive = subprocess.run(
+        ["git", "-C", str(root), "archive", "HEAD"],
+        capture_output=True,
+        check=False,
+    )
+    if archive.returncode != 0:
+        raise FastPathError(f"git archive HEAD failed: {archive.stderr.decode(errors='replace').strip()}")
+
+    created_files: list[Path] = []
+    created_dirs: list[Path] = []
+    with tempfile.TemporaryDirectory(prefix="fastpath-probe-") as td:
+        tmp = Path(td)
+        orig_dir = tmp / "orig"
+        mask_dir = tmp / "mask"
+        orig_dir.mkdir()
+        mask_dir.mkdir()
+        with tarfile.open(fileobj=io.BytesIO(archive.stdout), mode="r:") as tf:
+            tf.extractall(orig_dir, filter="tar")
+
+        try:
+            for probe in probes:
+                orig_target = orig_dir / probe.path
+                orig_target.parent.mkdir(parents=True, exist_ok=True)
+                orig_target.write_text(probe.content, encoding="utf-8")
+
+                cand_target = root / probe.path
+                missing_dirs: list[Path] = []
+                cur = cand_target.parent
+                while not cur.exists():
+                    missing_dirs.append(cur)
+                    cur = cur.parent
+                for d in reversed(missing_dirs):
+                    d.mkdir(mode=0o755)
+                    created_dirs.append(d)
+                cand_target.write_text(probe.content, encoding="utf-8")
+                created_files.append(cand_target)
+
+            results: list[ProbeRunResult] = []
+            for probe in probes:
+                o_rc, o_out, o_err = _run_probe_shell(
+                    orig_dir, probe.cmd, bwrap_bin=bwrap_bin, mask_dir=mask_dir, active_masks=active_masks, timeout_s=timeout_s
+                )
+                c_rc, c_out, c_err = _run_probe_shell(
+                    root, probe.cmd, bwrap_bin=bwrap_bin, mask_dir=mask_dir, active_masks=active_masks, timeout_s=timeout_s
+                )
+                matched = True
+                reason = ""
+                if o_rc != 0:
+                    reason = f"probe exited {o_rc} on original"
+                elif c_rc != 0:
+                    matched = False
+                    reason = f"probe passed on original (rc=0) but failed on candidate (rc={c_rc})"
+                else:
+                    has_oj, oj = _extract_workflow_result_json(o_out)
+                    has_cj, cj = _extract_workflow_result_json(c_out)
+                    if has_oj and has_cj:
+                        if oj != cj:
+                            matched = False
+                            reason = "WORKFLOW_RESULT JSON mismatch between original and candidate"
+                    elif o_out.strip() != c_out.strip():
+                        matched = False
+                        reason = "stdout mismatch between original and candidate"
+                results.append(
+                    ProbeRunResult(
+                        spec=probe,
+                        orig_rc=o_rc,
+                        orig_stdout=o_out[:2000],
+                        orig_stderr=o_err[:1000],
+                        cand_rc=c_rc,
+                        cand_stdout=c_out[:2000],
+                        cand_stderr=c_err[:1000],
+                        matched=matched,
+                        mismatch_reason=reason,
+                    )
+                )
+            return results
+        finally:
+            for fpath in reversed(created_files):
+                try:
+                    fpath.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            for dpath in reversed(created_dirs):
+                try:
+                    dpath.rmdir()
+                except OSError:
+                    pass
+
+
+def _format_probe_mismatches(mismatches: Sequence[ProbeRunResult]) -> str:
+    parts: list[str] = []
+    for idx, res in enumerate(mismatches, 1):
+        parts.append(
+            f"=== FAILING PROBE #{idx}: {res.spec.path} ===\n"
+            f"CMD: {res.spec.cmd}\n"
+            f"REASON: {res.mismatch_reason}\n"
+            f"--- PROBE SOURCE ---\n{res.spec.content.rstrip()}\n"
+            f"--- ORIGINAL (HEAD) rc={res.orig_rc} ---\n{res.orig_stdout.rstrip()}\n"
+            f"--- CANDIDATE rc={res.cand_rc} ---\n{res.cand_stdout.rstrip()}\n"
+            + (f"--- CANDIDATE STDERR ---\n{res.cand_stderr.rstrip()}\n" if res.cand_stderr.strip() else "")
+        )
+    return "\n\n".join(parts)
+
+
 def run_fast_path(
     repo_root: str | os.PathLike[str],
     task: str,
@@ -1531,6 +1804,9 @@ def run_fast_path(
         profile_after = ""
         profile_error = ""
         profile_hotspots: list[str] = []
+        probe_count = 0
+        probe_mismatches = 0
+        probe_repaired = False
 
         if call1.rc != 0:
             apply_error = f"selector failed with rc={call1.rc}: {call1.stderr}"
@@ -1580,41 +1856,102 @@ def run_fast_path(
             rev_prompt = f"{REVIEWER_PREAMBLE}=== TASK ===\n{task.strip()}\n\n{review_ctx}"
             call3 = reviewer_runner("reviewer", rev_prompt, work / "call3")
             calls.append(call3)
-            cleaned_reply = strip_outer_fence(call3.reply).strip()
             if call3.rc != 0:
                 review_status = "reverted"
                 review_reverted = True
                 review_error = f"reviewer failed with rc={call3.rc}: {call3.stderr}"
-            elif cleaned_reply == "CLEAN" or cleaned_reply.upper() == "CLEAN":
-                review_status = "clean"
             else:
-                pre_targets = _candidate_patch_targets(call3.reply)
-                snap = _snapshot_files(root, list(dict.fromkeys([*touched_files, *pre_targets])))
-                r_res = verify_and_apply(root, call3.reply, apply=True)
-                if not r_res.ok:
-                    _restore_snapshot(root, snap)
+                try:
+                    patch_body, probes = parse_review_reply(call3.reply)
+                except FastPathError as exc:
+                    patch_body, probes = "", []
                     review_status = "reverted"
                     review_reverted = True
-                    review_error = r_res.error
-                else:
-                    combined_touched = tuple(dict.fromkeys([*touched_files, *r_res.files]))
-                    post_verify = verify_repo(root, combined_touched, verify_cmd=verify_cmd)
-                    if not post_verify["syntax_ok"] or post_verify["verify_rc"] not in (None, 0):
-                        _restore_snapshot(root, snap)
-                        review_status = "reverted"
-                        review_reverted = True
-                        review_error = str(post_verify["syntax_error"] or post_verify["verify_output"] or "post-review verification failed")
+                    review_error = str(exc)
+
+                if not review_reverted:
+                    cleaned_patch = strip_outer_fence(patch_body).strip()
+                    if not cleaned_patch or cleaned_patch.upper() == "CLEAN":
+                        review_status = "clean"
                     else:
-                        review_status = "repaired"
-                        touched_files = combined_touched
-                        tree_sha = r_res.tree_sha
-                        verify_res = post_verify
-                        if profile_cmd:
-                            profile_after, after_err = run_profile_cmd(root, profile_cmd, timeout_s=profile_timeout_s)
-                            if profile_after:
-                                (work / "profile_after.txt").write_text(profile_after + "\n", encoding="utf-8")
-                            if after_err and not profile_error:
-                                profile_error = after_err
+                        pre_targets = _candidate_patch_targets(patch_body)
+                        snap = _snapshot_files(root, list(dict.fromkeys([*touched_files, *pre_targets])))
+                        r_res = verify_and_apply(root, patch_body, apply=True)
+                        if not r_res.ok:
+                            _restore_snapshot(root, snap)
+                            review_status = "reverted"
+                            review_reverted = True
+                            review_error = r_res.error
+                        else:
+                            combined_touched = tuple(dict.fromkeys([*touched_files, *r_res.files]))
+                            post_verify = verify_repo(root, combined_touched, verify_cmd=verify_cmd)
+                            if not post_verify["syntax_ok"] or post_verify["verify_rc"] not in (None, 0):
+                                _restore_snapshot(root, snap)
+                                review_status = "reverted"
+                                review_reverted = True
+                                review_error = str(post_verify["syntax_error"] or post_verify["verify_output"] or "post-review verification failed")
+                            else:
+                                review_status = "repaired"
+                                touched_files = combined_touched
+                                tree_sha = r_res.tree_sha
+                                verify_res = post_verify
+
+                if probes and not review_reverted:
+                    probe_count = len(probes)
+                    try:
+                        probe_results = run_differential_probes(root, probes, mask_paths=mask_paths)
+                    except FastPathError as exc:
+                        probe_results = []
+                        if not review_error:
+                            review_error = f"probe skipped: {exc}"
+                    failing = [pr for pr in probe_results if not pr.matched]
+                    probe_mismatches = len(failing)
+                    if failing:
+                        mismatch_txt = _format_probe_mismatches(failing)
+                        (work / "probe_mismatches.txt").write_text(mismatch_txt, encoding="utf-8")
+                        cand_ctx = build_review_context(root, touched_files)
+                        repair_prompt = (
+                            f"{PROBE_REPAIR_PREAMBLE}=== TASK ===\n{task.strip()}\n\n"
+                            f"{mismatch_txt}\n\n{cand_ctx}"
+                        )
+                        call3b = reviewer_runner("probe_repair", repair_prompt, work / "call3b")
+                        calls.append(call3b)
+                        if call3b.rc == 0 and call3b.reply.strip():
+                            p3b_targets = _candidate_patch_targets(call3b.reply)
+                            snap3b = _snapshot_files(root, list(dict.fromkeys([*touched_files, *p3b_targets])))
+                            r3b = verify_and_apply(root, call3b.reply, apply=True)
+                            if not r3b.ok:
+                                _restore_snapshot(root, snap3b)
+                                review_error = f"probe repair failed to apply: {r3b.error}"
+                            else:
+                                touched3b = tuple(dict.fromkeys([*touched_files, *r3b.files]))
+                                v3b = verify_repo(root, touched3b, verify_cmd=verify_cmd)
+                                rerun = run_differential_probes(root, [f.spec for f in failing], mask_paths=mask_paths)
+                                still_failing = [pr for pr in rerun if not pr.matched]
+                                if (
+                                    not v3b["syntax_ok"]
+                                    or v3b["verify_rc"] not in (None, 0)
+                                    or len(still_failing) >= len(failing)
+                                ):
+                                    _restore_snapshot(root, snap3b)
+                                    review_error = str(
+                                        v3b["syntax_error"]
+                                        or v3b["verify_output"]
+                                        or f"probe repair left {len(still_failing)}/{len(failing)} mismatches"
+                                    )
+                                else:
+                                    probe_repaired = True
+                                    review_status = "repaired"
+                                    touched_files = touched3b
+                                    tree_sha = r3b.tree_sha
+                                    verify_res = v3b
+
+                if profile_cmd and review_status == "repaired":
+                    profile_after, after_err = run_profile_cmd(root, profile_cmd, timeout_s=profile_timeout_s)
+                    if profile_after:
+                        (work / "profile_after.txt").write_text(profile_after + "\n", encoding="utf-8")
+                    if after_err and not profile_error:
+                        profile_error = after_err
 
         wall_s = round(time.monotonic() - t_total, 2)
         result: dict[str, object] = {
@@ -1646,6 +1983,9 @@ def run_fast_path(
             "review_status": review_status,
             "review_reverted": review_reverted,
             "review_error": review_error,
+            "probe_count": probe_count,
+            "probe_mismatches": probe_mismatches,
+            "probe_repaired": probe_repaired,
             "profile_before": profile_before,
             "profile_after": profile_after,
             "profile_error": profile_error,
