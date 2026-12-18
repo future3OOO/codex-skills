@@ -2,25 +2,18 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime
 import json
 import os
 import re
-import shlex
-from contextlib import redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-from ._workflow_db import LedgerError, _canonical, history, read_evidence
-from .case_runner import folder_text, folder_tree
 from .command_runner import emit_json as _emit_json, interruptible, print_output as _print_output
 from .repo_identity import RepoIdentity, RepoIdentityError, resolve_repo_identity
-from .state_prune import prune
-from .state_store import active_candidate_tree, atomic_write_json, codex_home, comparison_scope, read_json, repo_state_dir, secure_dir, state_root, utc_timestamp
-from . import workflow_state as ws
-from .workflow_state import WorkflowError, _require_state, bound_state, read_workflow
+from . import codex_home, secure_dir, state_root
 
 ROOT = Path(__file__).resolve().parents[2]
 # The two long-running entry points beside the pass's own steps, so the one blocking tool reaches all three.
@@ -52,29 +45,40 @@ def _repo(command: argparse.ArgumentParser, *, instance: bool = False) -> argpar
     return command
 
 
-def parser() -> argparse.ArgumentParser:
-    """Every command but the pass's next step, which takes no word: a lead's begin and abandon (dispute is read by
-    main), and the read-only views."""
-    result = argparse.ArgumentParser(prog="workflow", description=__doc__)
-    commands = result.add_subparsers(dest="command", required=True)
-
-    command = _repo(commands.add_parser("begin", help="start and activate a workflow pass"))
-    command.add_argument("--slug", required=True)
-    source = command.add_mutually_exclusive_group()
-    source.add_argument("--intent", default="")
-    source.add_argument("--intent-file")
-    commands.add_parser("abandon", help="end the active pass once the user confirms").set_defaults(repo=".")
-
-    _repo(commands.add_parser("status"), instance=True).add_argument("--fields", nargs="+", help="comma- or space-separated fields; default is full status")
-    _repo(commands.add_parser("summary"), instance=True)
-    _repo(commands.add_parser("paths", help="print the resolved workflow-state paths; with --workflow-id also the governing-design path")).add_argument("--workflow-id")
-    _repo(commands.add_parser("history", help="read ordered accepted events")).add_argument("--workflow-id")
-    command = _repo(commands.add_parser("evidence", help="evidence metadata and a compact document; --full for the raw document"))
-    command.add_argument("--evidence-id", required=True)
-    command.add_argument("--full", action="store_true")
-    command.add_argument("--fields", nargs="+", help="comma- or space-separated document fields")
-    commands.add_parser("prune", help="report or apply workflow-state retirement").add_argument("--apply", action="store_true")
-    return result
+def parser(word: str) -> argparse.ArgumentParser:
+    """Build only the selected command, keeping the parent parser's diagnostics."""
+    root = argparse.ArgumentParser(prog="workflow")
+    legacy = "{begin,abandon,status,summary,paths,history,evidence,prune}"
+    commands = root.add_subparsers(dest="command", required=True, metavar=legacy if word != "fast" else None)
+    command = commands.add_parser(word, allow_abbrev=word != "fast")
+    if word == "prune":
+        command.add_argument("--apply", action="store_true")
+        return root
+    if word == "abandon":
+        command.set_defaults(repo=".")
+        return root
+    _repo(command, instance=word in ("status", "summary"))
+    if word in ("begin", "fast"):
+        command.add_argument("--slug", required=True)
+        if word == "begin":
+            source = command.add_mutually_exclusive_group()
+            source.add_argument("--intent", default="")
+            source.add_argument("--intent-file")
+        else:
+            command.add_argument("--intent-file", required=True)
+    elif word == "status":
+        command.add_argument("--fields", nargs="+", help="comma- or space-separated fields; default is full status")
+    elif word == "paths":
+        command.add_argument("--workflow-id")
+    elif word == "history":
+        command.add_argument("--workflow-id")
+    elif word == "evidence":
+        command.add_argument("--evidence-id", required=True)
+        command.add_argument("--full", action="store_true")
+        command.add_argument("--fields", nargs="+", help="comma- or space-separated document fields")
+    elif word != "summary":
+        raise ValueError(f"no workflow command {word!r}: args [] run the pass's next step")
+    return root
 
 
 def _session_log(thread: str) -> Path | None:
@@ -135,10 +139,13 @@ def _opening_message() -> str | None:
 
 def _sync_lead_turns(identity: RepoIdentity, state: JsonObject) -> JsonObject:
     """Bind post-begin user turns from the live session rollout log in O(|delta|) bytes before next or dispute."""
+    from . import workflow_state as ws
     thread = os.environ.get("CODEX_THREAD_ID")
     log = _session_log(thread) if thread else None
     if log is None or not state.get("workflowId") or not state.get("createdAt"):
         return state
+    from datetime import datetime
+    from .state_store import atomic_write_json, read_json, repo_state_dir
     cache = repo_state_dir(identity) / "execution-trees" / str(state["workflowId"]) / "lead.json"
     mark = read_json(cache)
     bound = isinstance(mark, dict) and mark.get("thread") == thread and bool(mark.get("bound"))
@@ -202,7 +209,7 @@ def _sync_lead_turns(identity: RepoIdentity, state: JsonObject) -> JsonObject:
                                       or not (started_ms // 1000 <= created <= completed_ms // 1000)):
                         continue
                     try:
-                        task = parser().parse_args(words)
+                        task = parser("begin").parse_args(words)
                     except SystemExit:
                         continue
                     base_cwd = str(arguments.get("cwd") or cwd or ".")
@@ -221,7 +228,7 @@ def _sync_lead_turns(identity: RepoIdentity, state: JsonObject) -> JsonObject:
             atomic_write_json(cache, cursor)
     if lines_out:
         ws.add_user_lines(identity, lines_out, ids=ids_out)
-        return bound_state(identity)
+        return ws.bound_state(identity)
     return state
 
 
@@ -233,7 +240,7 @@ def _intent(args: argparse.Namespace) -> str:
         text = Path(args.intent_file).read_bytes().decode("utf-8")
     else:
         text = sys.stdin.buffer.read().decode("utf-8") if args.intent == "-" else args.intent
-    if (opening := _opening_message()) is not None:
+    if args.command == "begin" and (opening := _opening_message()) is not None:
         text = opening + ("\n\n" + text if text else "")
     if "\0" in text:
         raise ValueError("intent text cannot contain U+0000; the consult payload cannot carry it")
@@ -242,6 +249,9 @@ def _intent(args: argparse.Namespace) -> str:
 
 def _gate(identity: RepoIdentity, state: JsonObject) -> tuple[JsonObject, JsonObject]:
     """Run the typed quality gate on the candidate and hold its result; a failing gate's bounded summary goes to stderr."""
+    from . import workflow_state as ws
+    import shlex
+    from .state_store import active_candidate_tree, utc_timestamp
     base_ref, tree = str(state.get("baseOid") or state["passStartOid"]), active_candidate_tree(identity)
     scripts = str(ROOT / "skills" / "production-code" / "scripts")
     if scripts not in sys.path:
@@ -256,6 +266,7 @@ def _gate(identity: RepoIdentity, state: JsonObject) -> tuple[JsonObject, JsonOb
     run = {"exitCode": 0 if gate["ok"] else 2, "timedOut": False, "at": utc_timestamp(), "valid": gate["ok"] and binding_error is None,
            "baseCommit": base, "gate": gate, "bindingError": binding_error,
            "command": shlex.join([sys.executable, str(ROOT / "skills/production-code/scripts/code_quality_gate.py"), "check", "--repo", identity.root, "--base-ref", base or base_ref])}
+    from ._workflow_db import read_evidence
     state, recorded = ws.commit_gate(identity, run, tree=tree, report=report)
     if recorded["valid"] is True:  # a passing gate's report stays in the ledger
         return state, {}
@@ -272,10 +283,12 @@ def _gate(identity: RepoIdentity, state: JsonObject) -> tuple[JsonObject, JsonOb
 
 def _advance(identity: RepoIdentity, state: JsonObject) -> tuple[JsonObject, JsonObject]:
     """Judge every probe on the candidate, then run the quality gate once that is green and no gate result describes this code."""
+    from . import workflow_state as ws
+    from .state_store import active_candidate_tree
     state = ws.advance(identity, state=state)
     judged, gate, candidate = state.get("judged") or {}, state.get("gate") or {}, active_candidate_tree(identity)
     if (state.get("nextAction") == "tdd" and judged.get("green") and judged.get("tree") == candidate
-            and not (gate.get("valid") and gate.get("tree") == candidate) and judged.get("folder") == folder_tree(identity)):
+            and not (gate.get("valid") and gate.get("tree") == candidate) and judged.get("folder") == ws.folder_tree(identity)):
         return _gate(identity, state)
     return state, {}
 
@@ -283,6 +296,7 @@ def _advance(identity: RepoIdentity, state: JsonObject) -> tuple[JsonObject, Jso
 def _consult(identity: RepoIdentity, state: JsonObject, final: bool, dispute: str | None) -> int:
     """The advisor consult the pass is at, or the lead's dispute to the last judge: the preflight advisor until the
     final review has started. It prints the advisor's answer, and a preflight consult its reply."""
+    from . import workflow_state as ws
     command = [*ENTRY["consult"], "--slug", state["slug"], "--cwd", identity.root, "--phase", "final-review" if final else "preflight-advice"]
     for option in ("model", "effort"):
         value = os.environ.get("CODEX_ADVISOR_" + option.upper())
@@ -294,9 +308,76 @@ def _consult(identity: RepoIdentity, state: JsonObject, final: bool, dispute: st
     return subprocess.run(command + ([] if dispute is None else [f"--dispute={dispute}"]), check=False).returncode
 
 
-def _begin_with_rubric(identity: RepoIdentity, args: argparse.Namespace) -> tuple[JsonObject, JsonObject]:
+@contextmanager
+def _scratch_git(identity: RepoIdentity):
+    """Borrow the caller's object store, but never its index or worktree."""
+    from .state_store import _git
+    paths = _git(identity, "rev-parse", "--path-format=absolute", "--git-path", "objects", "--show-object-format", "--local-env-vars")
+    objects, algorithm, *local = os.fsdecode(paths).splitlines()
+    saved = {key: os.environ[key] for key in local if key in os.environ}
+    try:
+        for key in saved:
+            del os.environ[key]
+        yield objects, algorithm
+    finally:
+        os.environ.update(saved)
+
+
+def _fast(identity: RepoIdentity, intent: str) -> JsonObject | None:
+    """Publish only the engine's compiled, gated tree. A failed attempt leaves normal begin its original checkout."""
+    from .state_store import _git, changed_paths
+
+    def clean_head() -> str | None:
+        status = _git(identity, "status", "--porcelain=v2", "--branch", "--no-ahead-behind",
+                      "--untracked-files=normal", "--ignore-submodules=none", "-z").split(b"\0")
+        if any(row and not row.startswith(b"# ") for row in status):
+            return None
+        # A skipped or assume-unchanged entry can hide uncompiled edits from status.
+        if re.search(rb"(?:^|\0)[a-zS] ", _git(identity, "ls-files", "-v", "-z")):
+            return None
+        return status[0].removeprefix(b"# branch.oid ").decode("ascii")
+
+    try:
+        base = clean_head()
+        if not base or base == "(initial)":
+            return None
+        with _scratch_git(identity) as (objects, algorithm), tempfile.TemporaryDirectory(prefix="workflow-fast-") as tmp:
+            from .fast_path import run_fast_path
+            # Materialize just the selected commit. Cloning also advertises and copies every unrelated ref.
+            root = Path(tmp)
+            _git(identity, "init", "--quiet", "--template=", f"--object-format={algorithm}", tmp)
+            scratch = resolve_repo_identity(root)
+            (root / ".git/objects/info/alternates").write_bytes(os.fsencode(objects) + b"\n")
+            _git(scratch, "config", "core.symlinks", "false")
+            _git(scratch, "-c", "core.hooksPath=/dev/null", "checkout", "--quiet", "--detach", base)
+            result = run_fast_path(root, intent)
+            tree = result["tree_sha"]
+            if not (result["applied"] and result["py_compile_ok"] and tree and result["verify_rc"] in (None, 0)):
+                return None
+            # The engine records this tree before py_compile creates bytecode.
+            _git(scratch, "read-tree", tree)
+            from _quality_gate.runner import check
+            report = check(root, base, staged_only=True)
+            if not report["ok"] or report["candidateTree"] != tree:
+                return None
+            # Git can leave earlier files changed if it cannot write a later directory.
+            for path in changed_paths(scratch, base, tree):
+                directory = next(p for p in (identity.root / path).parents if p.exists())
+                if not directory.is_dir() or not os.access(directory, os.W_OK | os.X_OK):
+                    return None
+            patch = _git(scratch, "diff", "--default-prefix", "--binary", "--no-ext-diff", "--no-textconv", base, tree)
+        if not patch or clean_head() != base:
+            return None
+        _git(identity, "apply", "--whitespace=nowarn", "-", stdin=patch)
+        return {"fast": "applied", "tree": tree, "requests": result["requests"], "totalTokens": result["total_tokens"]}
+    except (OSError, ValueError, subprocess.SubprocessError, RuntimeError):
+        return None
+
+
+def _begin_with_rubric(identity: RepoIdentity, slug: str, intent: str) -> tuple[JsonObject, JsonObject]:
     """Start or resume a pass, attaching the single compact installed code-quality rubric once on a new workflowId."""
-    state, created = ws.begin_or_resume(identity, args.slug, _intent(args))
+    from . import workflow_state as ws
+    state, created = ws.begin_or_resume(identity, slug, intent)
     if not created:
         return state, {}
     rubric = (ws.SKILLS / "code-quality" / "SKILL.md").read_text(encoding="utf-8").split("---\n", 2)[-1].strip()
@@ -306,7 +387,7 @@ def _begin_with_rubric(identity: RepoIdentity, args: argparse.Namespace) -> tupl
 def _next_lines(values: list[str]) -> list[str]:
     lines = [line for value in values[1:] for line in value.splitlines() if line.strip()]
     if values[:1] not in ([], ["--"]) or not all(re.match(r">(?: |$)", line) for line in lines):
-        raise WorkflowError("the next step takes no options: args [] run it; after \"--\", only the user's instructions given after begin, "
+        raise ValueError("the next step takes no options: args [] run it; after \"--\", only the user's instructions given after begin, "
                             "each line verbatim after \"> \"")
     return lines
 
@@ -318,21 +399,23 @@ def _next(identity: RepoIdentity, lines: list[str], *, chained: bool = False, ex
     once it is green, or the state a consult starts from. After `--`, the user's later instructions, each line
     verbatim after `> `, are kept for every consult. `chained`, after a final consult, it takes the step that consult
     left when no decision is in it: the gate on an applied repair, and a look that starts in a new session."""
+    from . import workflow_state as ws
     if state is None:
-        state = bound_state(identity)
+        state = ws.bound_state(identity)
         before_evidence = (state.get("judged") or {}).get("evidence")
     if not chained:
         state = _sync_lead_turns(identity, state)
     if lines:
-        ws.add_user_lines(identity, lines)
-        state = bound_state(identity)
+        with ws._change(identity, "user-instructions") as (current, _):
+            current["userLines"] = [*current.get("userLines", ()), *lines]
+        state = ws._live(identity, current)
     action = state["nextAction"]
     details = {}
     if action == "repo-context-forge":  # full-risk bootstrap prints the packet; the pass's next step follows it
         if code := subprocess.run(ws.context_command(identity, state), check=False).returncode:
             return code
-        state = bound_state(identity)
-    elif action == "approve" and folder_text(identity, "manifest").strip():  # low-risk AST path: judge lead's folder on original with no preflight advisor
+        state = ws.bound_state(identity)
+    elif action == "approve" and ws.folder_text(identity, "manifest").strip():  # low-risk AST path: judge lead's folder on original with no preflight advisor
         state = ws.approve_low_risk(identity)
         action = state["nextAction"]
     if action in ("tdd", "final-review") and state.get("approval"):
@@ -341,7 +424,7 @@ def _next(identity: RepoIdentity, lines: list[str], *, chained: bool = False, ex
             state, details = _advance(identity, state)
         if state["nextAction"] == "final-review" and (not chained or ws.fresh_look(state) is not None):
             return state
-    elif state["nextAction"] == "final-review" or state["nextAction"] == "preflight" and folder_text(identity, "contract.md").strip():
+    elif state["nextAction"] == "final-review" or state["nextAction"] == "preflight" and ws.folder_text(identity, "contract.md").strip():
         return state
     after_evidence = (state.get("judged") or {}).get("evidence")
     fresh = allow_observations and bool(after_evidence and after_evidence != before_evidence)
@@ -360,39 +443,55 @@ def _compact(value: object) -> object:
 
 def _dispatch(args: argparse.Namespace, *, evidence_file: bool = False) -> int:
     if args.command == "prune":
+        from .state_prune import prune
         _emit_json(prune(apply=args.apply))
         return 0
     identity = resolve_repo_identity(args.repo)
-    fields = set(" ".join(args.fields).replace(",", " ").split()) if getattr(args, "fields", None) else None
-    if args.command == "begin":
-        state, extra = _begin_with_rubric(identity, args)
-        _emit_json(ws.reply(identity, state, just_bound=True, **extra))
-    elif args.command == "status":
-        state = _require_state(read_workflow(identity))
-        ws._require_instance(state, args.slug, args.workflow_id)
-        _emit_json(ws.public_status(state, identity, fields=fields))
-    elif args.command == "paths":
-        directory = repo_state_dir(identity)
-        out = {"stateRoot": str(state_root()), "repoKey": identity.key, "repoStateDir": str(directory)}
+    if args.command == "paths":
+        from .state_store import repo_state_dir
+        out = {"stateRoot": str(state_root()), "repoKey": identity.key, "repoStateDir": str(repo_state_dir(identity))}
         if args.workflow_id:
-            out["designPath"] = str(ws.design_path(identity, args.workflow_id))
+            from .workflow_state import design_path
+            out["designPath"] = str(design_path(identity, args.workflow_id))
         _emit_json(out)
-    elif args.command == "summary":
-        print(ws.summary(identity, args.slug, args.workflow_id))
-    elif args.command == "history":
+        return 0
+    from ._workflow_db import WorkflowError, _canonical, history, read_evidence
+    if args.command == "history":
         _emit_json(history(identity, args.workflow_id))
-    elif args.command == "evidence":
+        return 0
+    fields = set(" ".join(args.fields).replace(",", " ").split()) if getattr(args, "fields", None) else None
+    if args.command == "evidence":
         value = read_evidence(identity, args.evidence_id)
         if value is None:
             raise WorkflowError("evidence not found")
         if evidence_file and args.full:  # the whole document is saved outside chat
-            path = secure_dir(Path(ws.scratch_path(identity, {"workflowId": value["workflowId"]}))) / (value["evidenceId"] + ".json")
+            from .case_runner import scratch_path
+            from .state_store import atomic_write_json
+            path = secure_dir(Path(scratch_path(identity, {"workflowId": value["workflowId"]}))) / (value["evidenceId"] + ".json")
             atomic_write_json(path, value)
             _emit_json({"evidenceId": value["evidenceId"], "path": str(path), "bytes": path.stat().st_size})
             return 0
         document = value.pop("document")
         value.update(bytes=len(_canonical(document).encode()), fields=sorted(document))
         _emit_json({**value, "document": document if args.full else _compact({key: item for key, item in document.items() if not fields or key in fields})})
+        return 0
+    from . import workflow_state as ws
+    if args.command in ("begin", "fast"):
+        intent = _intent(args)
+        if args.command == "fast":
+            if ws.safe_slug(args.slug) == "unnamed-workflow" or not intent.strip():
+                raise ValueError("fast requires a non-empty slug and intent")
+            if result := _fast(identity, intent):
+                _emit_json(result)
+                return 0
+        state, extra = _begin_with_rubric(identity, args.slug, intent)
+        _emit_json(ws.reply(identity, state, just_bound=True, **extra))
+    elif args.command == "status":
+        state = ws._require_state(ws.read_workflow(identity))
+        ws._require_instance(state, args.slug, args.workflow_id)
+        _emit_json(ws.public_status(state, identity, fields=fields))
+    elif args.command == "summary":
+        print(ws.summary(identity, args.slug, args.workflow_id))
     elif args.command == "abandon":  # the workflow tool asks the user and abandons in its own process; a shell call is refused
         ws.abandon(identity, None)
     return 0
@@ -403,8 +502,9 @@ def main(argv: list[str] | None = None, *, evidence_file: bool = False, from_too
     after this process has let go of the pass's trees, as its own process. A final consult, a dispute to it too, is
     followed by the next step: the call ends where a decision is the lead's or the pass is complete."""
     values = list(sys.argv[1:] if argv is None else argv)
+    first = values[0] if values else "next"
+    errors = (RepoIdentityError, ValueError, OSError)
     try:
-        first = values[0] if values else "next"
         if first in ENTRY:
             return subprocess.run([*ENTRY[first], *values[1:]], check=False).returncode
         dispute = " ".join(values[1:]) if first == "dispute" else None
@@ -412,10 +512,23 @@ def main(argv: list[str] | None = None, *, evidence_file: bool = False, from_too
         # Compare across the entire call, including any final consults it reaches.
         allow_observations = first != "begin"
         while True:
-            with interruptible(), comparison_scope():
-                identity = resolve_repo_identity(".") if dispute is not None or first == "next" or first.startswith("-") else None
+            with interruptible(), ExitStack() as stack:
+                step = dispute is not None or first == "next" or first.startswith("-")
+                if not step:
+                    args = parser(first).parse_args(values)
+                    if first == "paths":
+                        return _dispatch(args)
+                from ._workflow_db import LedgerError, WorkflowError
+                errors = (RepoIdentityError, ValueError, OSError, LedgerError)
+                if not step and first in ("history", "evidence", "prune"):
+                    return _dispatch(args, evidence_file=evidence_file)
+                from .state_store import comparison_scope
+                stack.enter_context(comparison_scope())
+                identity = resolve_repo_identity(".") if step else None
+                if identity is not None:
+                    from . import workflow_state as ws
                 if dispute is not None:
-                    state = _sync_lead_turns(identity, bound_state(identity))
+                    state = _sync_lead_turns(identity, ws.bound_state(identity))
                     start_evidence = (state.get("judged") or {}).get("evidence")
                     if not state.get("approval"):
                         raise WorkflowError(f"nothing is approved yet to dispute: {ws.reply(identity, state)['next']}")
@@ -427,20 +540,17 @@ def main(argv: list[str] | None = None, *, evidence_file: bool = False, from_too
                         return 0
                 elif identity is not None:
                     lines = _next_lines(values[first == "next":])
-                    current = bound_state(identity)
+                    current = ws.bound_state(identity)
                     if not chained:
                         start_evidence = (current.get("judged") or {}).get("evidence")
                     state = _next(identity, lines, chained=chained, state=current,
                                   before_evidence=start_evidence, allow_observations=allow_observations)
                 else:
-                    commands = parser()
-                    if first not in next(action.choices for action in commands._actions if isinstance(action, argparse._SubParsersAction)):
-                        raise WorkflowError(f"no workflow command {first!r}: args [] run the pass's next step")
-                    args = commands.parse_args(values)
                     if not (from_tool and args.command == "begin"):
                         return _dispatch(args, evidence_file=evidence_file)
+                    from . import workflow_state as ws
                     identity = resolve_repo_identity(args.repo)
-                    state, extra = _begin_with_rubric(identity, args)
+                    state, extra = _begin_with_rubric(identity, args.slug, _intent(args))
                     if state["nextAction"] == "edit":
                         _emit_json(ws.reply(identity, state, **extra))
                         return 0
@@ -454,6 +564,6 @@ def main(argv: list[str] | None = None, *, evidence_file: bool = False, from_too
             if (code := _consult(identity, state, final, dispute)) or not final:
                 return code
             first, values, dispute, chained = "next", [], None, True
-    except (RepoIdentityError, LedgerError, WorkflowError, ValueError, OSError) as exc:
+    except errors as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
