@@ -656,7 +656,7 @@ CHANNELS = (
     ("intent", "original request, then the user's instructions after begin: the completeness oracle this pass answers to"),
     ("advisor-projection", "advisor projection (schemaVersion 1)"),
     ("contract", f"{FOLDER}/contract.md as it stands"),
-    ("probes", "each probe's verdict and both versions' per-command observations (cost, unit, CPU seconds, elapsed seconds, native output and log); "
+    ("probes", "each probe's verdict and both versions' per-command observations (cost, unit, CPU seconds, elapsed seconds, native output and log under logDir); "
                "failing probes also include outcome, exitCode, result, error and output tail; then the cost line"),
     ("findings", "finding ledger: every recorded claim with its probe or question, its status (a withdrawal with its reason), and whether it is open"),
     ("diff", "the pass's diff of the code (passStartOid^{tree} -> candidate; a deleted file is its header and line count), then of "
@@ -681,6 +681,25 @@ def _probe_views(rows: list[JsonObject]) -> list[JsonObject]:
     return [{"probe": f"{row['kind']}: {row['command']}", **{key: row[key] for key in ("verdict", "version", "why") if key in row},
              **{side: _arm_observation(arm, row["verdict"] == "pass", observe=row.get("kind") == "observe")
                 for side, arm in zip(("original", "candidate"), row.get("arms", ()))}} for row in rows]
+
+
+def _factor_log_dir(views: list[JsonObject]) -> tuple[list[JsonObject], str | None]:
+    arms = [arm for row in views for side in ("original", "candidate")
+            if isinstance(arm := row.get(side), dict) and isinstance(arm.get("log"), str) and arm["log"]]
+    if len(arms) < 2:
+        return views, None
+    try:
+        common = os.path.commonpath([os.path.dirname(arm["log"]) for arm in arms])
+    except ValueError:
+        return views, None
+    prefix = common if common.endswith("/") else common + "/"
+    if len(prefix) <= 1 or len(prefix) * (len(arms) - 1) <= 12 or not all(arm["log"].startswith(prefix) for arm in arms):
+        return views, None
+    cut = len(prefix)
+    return [{**row, **{side: {**row[side], "log": row[side]["log"][cut:]}
+                       for side in ("original", "candidate")
+                       if isinstance(row.get(side), dict) and isinstance(row[side].get("log"), str) and row[side]["log"]}}
+            for row in views], prefix
 
 
 def _pass_diff(identity: RepoIdentity, base_tree: str, candidate_tree: str) -> bytes:
@@ -748,9 +767,9 @@ def package(identity: RepoIdentity, role: str, directory: str, *, dispute: str |
     probes = []
     if final or dispute is not None:
         rows = (evidence_document(identity, (state.get("judged") or {}).get("evidence")) or {}).get("rows", ())
-        probes = _probe_views(rows)
+        probes, log_dir = _factor_log_dir(_probe_views(rows))
         if probes:
-            values["probes"] = {"probes": probes, "cost": (state.get("judged") or {}).get("cost")}
+            values["probes"] = {**({"logDir": log_dir} if log_dir else {}), "probes": probes, "cost": (state.get("judged") or {}).get("cost")}
     if final:
         original, opened = original_tree(identity, state), open_findings(state)
         if last:
@@ -1006,7 +1025,10 @@ def reply(identity: RepoIdentity, state: JsonObject, *, observations: bool | Lit
     else:
         rows = [r for r in (evidence_document(identity, judged.get("evidence")) or {}).get("rows") or () if r.get("verdict") != "pass"] if observations and current else None
     if rows:  # keep actions and open findings ahead of the evidence
-        result["observations"] = _probe_views(rows)
+        views, log_dir = _factor_log_dir(_probe_views(rows))
+        if log_dir:
+            result["logDir"] = log_dir
+        result["observations"] = views
     return {**result, **details}
 
 
