@@ -19,11 +19,12 @@ from .repo_identity import RepoIdentity
 
 MAX_CAPTURE = 16000
 _ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z_0-9]*=")
+LEAD_ENV_VAR = "CODEX_WORKFLOW_ENV"
 _OWNED_ENV = frozenset({
     "SHLVL", "_", "PWD", "OLDPWD", "PYTHONHOME", "TMPDIR", "CODEX_WORKFLOW_STATE_ROOT", "PYTHONDONTWRITEBYTECODE",
     "CODEX_TOOL_CALL_ID", "CODEX_WORKFLOW_EXEC_TRACE", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_CI",
     "CODEX_VERSION", "CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS", "ADVISOR_ACTIVE", "CODEX_ADVISOR_ACTIVE",
-    "ADVISOR_PHASE", "CODEX_WORKFLOW_HELD", "GH_PAGER", "GIT_PAGER", "PAGER", "NO_COLOR", "LC_ALL", "LC_CTYPE",
+    "ADVISOR_PHASE", "CODEX_WORKFLOW_HELD", LEAD_ENV_VAR, "GH_PAGER", "GIT_PAGER", "PAGER", "NO_COLOR", "LC_ALL", "LC_CTYPE",
 })
 TERM_GRACE_SECONDS = 0.2
 KILL_GRACE_SECONDS = 0.2
@@ -35,10 +36,37 @@ def _interrupt(signum, frame):
     raise KeyboardInterrupt
 
 
+def _clean_env(source: dict[str, str]) -> dict[str, str]:
+    return {**{key: value for key, value in source.items() if key not in _OWNED_ENV and not key.startswith("CODEX_ADVISOR_")},
+            "SHLVL": "0", "PYTHONDONTWRITEBYTECODE": ""}
+
+
+def lead_environment_record() -> dict[str, str]:
+    """Keep the usual single record; Linux limits each exec string to 32 pages."""
+    raw = json.dumps(base_environment())
+    limit = 128 * 1024 - 128  # ASCII JSON, reserving space for name, '=' and NUL
+    if len(raw) <= limit:
+        return {LEAD_ENV_VAR: raw}
+    parts = {f"CODEX_ADVISOR_ENV_PART_{i}": raw[start:start + limit]
+             for i, start in enumerate(range(0, len(raw), limit))}
+    return {LEAD_ENV_VAR: f"parts:{len(parts)}", **parts}
+
+
 def base_environment() -> dict[str, str]:
     """Clean subprocess environment stripped of workflow/harness-owned variables."""
-    return {**{key: value for key, value in os.environ.items() if key not in _OWNED_ENV and not key.startswith("CODEX_ADVISOR_")},
-            "SHLVL": "0", "PYTHONDONTWRITEBYTECODE": ""}
+    if raw := os.environ.get(LEAD_ENV_VAR):
+        try:
+            if raw.startswith("parts:"):
+                raw = "".join(os.environ[f"CODEX_ADVISOR_ENV_PART_{i}"] for i in range(int(raw[6:])))
+            elif raw.startswith("mount:"):
+                with open(raw[6:], encoding="ascii") as snapshot:
+                    raw = snapshot.read()
+            parsed = json.loads(raw)
+        except (ValueError, KeyError, OSError):
+            parsed = None
+        if isinstance(parsed, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in parsed.items()):
+            return _clean_env(parsed)
+    return _clean_env(os.environ)
 
 
 def split_assignments(words: list[str]) -> tuple[list[str], dict[str, str]]:

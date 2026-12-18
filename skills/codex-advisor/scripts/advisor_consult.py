@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -24,6 +25,7 @@ if str(ROOT) not in sys.path:
 
 from hooks.lib._workflow_db import LedgerError, WorkflowError  # noqa: E402
 from hooks.lib.case_runner import FOLDER  # noqa: E402
+from hooks.lib.command_runner import LEAD_ENV_VAR, lead_environment_record  # noqa: E402
 from hooks.lib.repo_identity import RepoIdentityError, try_resolve_repo_identity  # noqa: E402
 from hooks.lib.state_store import _flock, atomic_write_bytes, atomic_write_json, comparison_scope, read_json as _read_json_opt, secure_dir, state_root  # noqa: E402
 from hooks.lib.workflow_documents import VERDICT_SHAPE, parse_verdict_reply, validate_design_declaration  # noqa: E402
@@ -176,6 +178,7 @@ def launch_spec(provider: str, arguments: list[str], extra_env: dict[str, str] |
     environment = os.environ | (extra_env or {}) | {
         "ADVISOR_ACTIVE": "1", "CODEX_ADVISOR_ACTIVE": "1",
         "CODEX_WORKFLOW_STATE_ROOT": os.environ.get("CODEX_WORKFLOW_STATE_ROOT", str(native / "state")),
+        **lead_environment_record(),
     }
     if provider == "codex":
         # The CLI merges user, system and project configuration. Persist only server names.
@@ -243,13 +246,40 @@ def launch_spec(provider: str, arguments: list[str], extra_env: dict[str, str] |
     return [*binding, "--", *command], environment
 
 
+@contextmanager
+def _provider_exec(argv, env):
+    """Keep large snapshots off execve's aggregate argument budget.
+
+    The skills tmpfs is private to this launch. Bubblewrap consumes the fd
+    and the read-only snapshot disappears with the mount namespace.
+    """
+    record = env[LEAD_ENV_VAR]
+    if not record.startswith("parts:"):
+        yield argv, env, ()
+        return
+    env = env.copy()
+    target = str(Path(argv[argv.index("--tmpfs") + 1]).resolve() / ".lead-env")
+    env[LEAD_ENV_VAR] = "mount:" + target
+    with os.fdopen(os.memfd_create("lead-env"), "wb") as snapshot:
+        for i in range(int(record[6:])):
+            snapshot.write(env.pop(f"CODEX_ADVISOR_ENV_PART_{i}").encode("ascii"))
+        snapshot.seek(0)
+        fd = snapshot.fileno()
+        split = argv.index("--")
+        mount = ["--perms", "0600", "--ro-bind-data", str(fd), target]
+        yield [*argv[:split], *mount, *argv[split:]], env, (fd,)
+
+
 def estate_main(argv: list[str] | None = None) -> int:
     provider, *arguments = sys.argv[1:] if argv is None else argv
     if arguments == ["--prepare"]:
         prepare_estate(provider)
         return 0
     argv_cmd, environment = launch_spec(provider, arguments)
-    os.execvpe(argv_cmd[0], argv_cmd, environment)
+    with _provider_exec(argv_cmd, environment) as (args, env, fds):
+        for fd in fds:
+            os.set_inheritable(fd, True)
+        os.execvpe(args[0], args, env)
 _FOLDER = (
     f"Probes in {FOLDER}/ at repo-relative paths, one `manifest` line each: "
     "`change: COMMAND` fails original, passes candidate; `kept: COMMAND` passes both; "
@@ -409,8 +439,10 @@ class _ProviderSession:
             self.launch = argv[:split], argv[split:], env
         prefix, suffix, env = self.launch
         launch_argv = [*prefix, *p_args, *suffix]
-        proc = subprocess.run(launch_argv, input=prompt_text.encode("utf-8", "surrogateescape"),
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.repo_root, env=env, check=False)
+        with _provider_exec(launch_argv, env) as (args, environment, fds):
+            proc = subprocess.run(args, input=prompt_text.encode("utf-8", "surrogateescape"),
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.repo_root,
+                                  env=environment, pass_fds=fds, check=False)
         out_file.write_bytes(proc.stdout)
         if proc.stderr:
             self.log(f"codex_advisor_provider_stderr bytes={len(proc.stderr)} shown=tail\n" + proc.stderr[-2000:].decode("utf-8", "replace"))
