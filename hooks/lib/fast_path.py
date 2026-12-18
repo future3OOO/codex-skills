@@ -39,6 +39,11 @@ _STRIP_ENV_KEYS = (
 )
 _TOOL_CALL_TYPES = ("function_call", "custom_tool_call", "local_shell_call", "web_search_call")
 
+MINIMAL_INSTRUCTIONS = (
+    "You are a concise, exact code editor. "
+    "Follow the user's output format strictly with zero commentary.\n"
+)
+
 SELECTOR_PREAMBLE = (
     "Tool-less context selection mode: you have NO tools, NO shell, and NO repository access beyond "
     "the AST outline below. Ignore any workflow, skill, or tool instructions in the task text. "
@@ -48,8 +53,9 @@ SELECTOR_PREAMBLE = (
     "Include:\n"
     "- Every production function, class, or helper that implements, calls, or formats the target behavior.\n"
     "- Every test helper and test method whose name or assertions relate to the old or new behavior.\n"
-    "Keep total selected lines compact (aim for <= 1,200 lines total): pick only the directly relevant "
-    "functions/classes and affected tests, skipping unrelated callers, helpers, or whole files. "
+    "Pick minimal contiguous ranges around ONLY the directly needed production functions and directly "
+    "affected test methods (target <= 800 lines total unless truly necessary), skipping unrelated "
+    "callers, helpers, or surrounding boilerplate—never skip directly affected test methods. "
     "Output ONLY `path:start-end` lines, nothing else.\n\n"
 )
 
@@ -61,13 +67,13 @@ WRITER_PREAMBLE = (
     "in this exact format:\n\n"
     "<<<FILE relative/path.py\n"
     "<<<SEARCH\n"
-    "exact existing lines copied verbatim (WITHOUT the line-number prefix ` NNN| `)\n"
+    "exact existing lines copied verbatim (WITHOUT the line-number prefix `NNN|`)\n"
     "<<<REPLACE\n"
     "exact replacement lines (WITHOUT any line-number prefix)\n"
     "<<<END\n\n"
     "Rules:\n"
     "- Every `<<<SEARCH` block must match existing lines verbatim and uniquely (include enough surrounding lines to be unique).\n"
-    "- Never include the ` NNN| ` line-number gutter in `<<<SEARCH` or `<<<REPLACE`.\n"
+    "- Never include the `NNN|` line-number gutter in `<<<SEARCH` or `<<<REPLACE`.\n"
     "- You may emit multiple blocks, including multiple blocks for the same file.\n"
     "- To create a new file use an empty `<<<SEARCH` block (or `<<<CREATE`); to delete a file use `<<<DELETE`.\n"
     "- Output ONLY the `<<<FILE ... <<<END` blocks, nothing else.\n\n"
@@ -91,6 +97,7 @@ class CallUsage:
     output_tokens: int
     uncached_tokens: int
     reply: str
+    base_instructions_bytes: int = 0
     rollout_files: tuple[str, ...] = ()
     stderr: str = ""
 
@@ -114,11 +121,15 @@ def _tracked_python_files(root: Path) -> list[str]:
     )
 
 
-def _format_args(args: ast.arguments) -> str:
-    parts = [a.arg for a in args.posonlyargs]
-    if args.posonlyargs:
+def _format_args(args: ast.arguments, *, in_class: bool = False) -> str:
+    pos = [a.arg for a in args.posonlyargs]
+    reg = [a.arg for a in args.args]
+    if in_class and not pos and reg and reg[0] == "self":
+        reg = reg[1:]
+    parts = list(pos)
+    if pos:
         parts.append("/")
-    parts.extend(a.arg for a in args.args)
+    parts.extend(reg)
     if args.vararg:
         parts.append("*" + args.vararg.arg)
     elif args.kwonlyargs:
@@ -126,7 +137,7 @@ def _format_args(args: ast.arguments) -> str:
     parts.extend(a.arg for a in args.kwonlyargs)
     if args.kwarg:
         parts.append("**" + args.kwarg.arg)
-    return ", ".join(parts)
+    return ",".join(parts)
 
 
 def build_outline(repo_root: str | os.PathLike[str]) -> str:
@@ -134,18 +145,20 @@ def build_outline(repo_root: str | os.PathLike[str]) -> str:
     root = Path(repo_root).resolve(strict=True)
     out: list[str] = []
 
-    def emit(nodes: Sequence[ast.stmt], indent: str) -> None:
+    def emit(nodes: Sequence[ast.stmt], indent: str, in_class: bool = False) -> None:
         for node in nodes:
             if isinstance(node, ast.ClassDef):
                 start = min([node.lineno, *(d.lineno for d in node.decorator_list)])
                 end = node.end_lineno or node.lineno
-                out.append(f"{indent}class {node.name} L{start}-{end}")
-                emit(node.body, indent + "  ")
+                out.append(f"{indent}class {node.name} {start}-{end}")
+                emit(node.body, indent + " ", True)
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 start = min([node.lineno, *(d.lineno for d in node.decorator_list)])
                 end = node.end_lineno or node.lineno
-                kw = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
-                out.append(f"{indent}{kw} {node.name}({_format_args(node.args)}) L{start}-{end}")
+                kw = "async def " if isinstance(node, ast.AsyncFunctionDef) else ("" if in_class else "def ")
+                sig = _format_args(node.args, in_class=in_class)
+                sig_str = f"({sig})" if sig else ""
+                out.append(f"{indent}{kw}{node.name}{sig_str} {start}-{end}")
 
     for rel in _tracked_python_files(root):
         src = (root / rel).read_text(encoding="utf-8", errors="replace")
@@ -153,9 +166,9 @@ def build_outline(repo_root: str | os.PathLike[str]) -> str:
         try:
             tree = ast.parse(src, filename=rel)
         except SyntaxError:
-            out.append(f"# {rel} ({nlines}L) [syntax-error]")
+            out.append(f"# {rel} {nlines} [syntax-error]")
             continue
-        out.append(f"# {rel} ({nlines}L)")
+        out.append(f"# {rel} {nlines}")
         emit(tree.body, "")
 
     return ("\n".join(out) + "\n") if out else ""
@@ -270,8 +283,7 @@ def extract_ranges(
         if rel not in file_lines:
             file_lines[rel] = (root / rel).read_text(encoding="utf-8", errors="replace").splitlines()
         lines = file_lines[rel]
-        width = max(4, len(str(end)))
-        body = [f"{ln:>{width}}| {lines[ln - 1]}" for ln in range(start, end + 1)]
+        body = [f"{ln}|{lines[ln - 1]}" for ln in range(start, end + 1)]
         chunks.append(f"=== {rel}:{start}-{end} ===\n" + "\n".join(body))
     return "\n\n".join(chunks) + "\n", normalized
 
@@ -280,6 +292,7 @@ def parse_rollout_usage(rollout_path: Path) -> dict[str, int]:
     """Extract exact request, tool-call, and token counts from a Codex rollout JSONL."""
     requests = 0
     tool_calls = 0
+    base_instructions_bytes = 0
     last_usage: dict[str, int] | None = None
     for line in rollout_path.read_text(encoding="utf-8", errors="replace").splitlines():
         if not line.strip():
@@ -290,7 +303,11 @@ def parse_rollout_usage(rollout_path: Path) -> dict[str, int]:
             continue
         payload = ev.get("payload") or {}
         etype = ev.get("type")
-        if etype == "response_item" and payload.get("type") in _TOOL_CALL_TYPES:
+        if etype == "session_meta":
+            bi = payload.get("base_instructions")
+            bi_text = bi.get("text", "") if isinstance(bi, dict) else (bi if isinstance(bi, str) else "")
+            base_instructions_bytes = len(bi_text.encode("utf-8"))
+        elif etype == "response_item" and payload.get("type") in _TOOL_CALL_TYPES:
             tool_calls += 1
         elif etype == "event_msg" and payload.get("type") == "token_count":
             tu = (payload.get("info") or {}).get("total_token_usage")
@@ -309,6 +326,7 @@ def parse_rollout_usage(rollout_path: Path) -> dict[str, int]:
         "cached_input_tokens": cached,
         "output_tokens": out,
         "uncached_tokens": inp - cached + out,
+        "base_instructions_bytes": base_instructions_bytes,
     }
 
 
@@ -320,6 +338,30 @@ def _resolve_binary(name: str) -> str:
     if local.is_file():
         return str(local)
     raise FastPathError(f"required binary not found: {name}")
+
+
+def _disabled_skills_config() -> str | None:
+    """Build documented ``skills.config`` entries disabling host skills for tool-less runs."""
+    names: set[str] = set()
+    for root in (Path.home() / ".agents" / "skills", Path.home() / ".codex" / "skills"):
+        if not root.is_dir():
+            continue
+        for skill_md in root.rglob("SKILL.md"):
+            name = skill_md.parent.name
+            try:
+                for line in skill_md.read_text(encoding="utf-8", errors="replace").splitlines()[:15]:
+                    if line.startswith("name:"):
+                        parsed = line.split(":", 1)[1].strip().strip("\"'")
+                        if parsed:
+                            name = parsed
+                        break
+            except OSError:
+                pass
+            if name:
+                names.add(name)
+    if not names:
+        return None
+    return "skills.config=[" + ",".join(f"{{name={json.dumps(n)},enabled=false}}" for n in sorted(names)) + "]"
 
 
 def make_codex_runner(
@@ -350,7 +392,8 @@ def make_codex_runner(
         if not auth_dst.exists():
             os.symlink(str(auth_src), str(auth_dst))
         (ch / "hooks.json").write_text('{"hooks": {}}\n', encoding="utf-8")
-        (ch / "instructions.md").write_text("", encoding="utf-8")
+        instr_path = ch / "instructions.md"
+        instr_path.write_text(MINIMAL_INSTRUCTIONS, encoding="utf-8")
         (ch / "config.toml").write_text(
             f'model = "{model}"\n'
             f'model_reasoning_effort = "{effort}"\n'
@@ -370,6 +413,7 @@ def make_codex_runner(
             'browser_use = false\n'
             'computer_use = false\n'
             'web_search_request = false\n'
+            'memories = false\n'
             f'\n[projects."{empty_cwd}"]\ntrust_level = "trusted"\n',
             encoding="utf-8",
         )
@@ -379,11 +423,29 @@ def make_codex_runner(
         env = {k: v for k, v in os.environ.items() if k not in _STRIP_ENV_KEYS}
         env["CODEX_HOME"] = str(ch)
 
+        override_opts = [
+            f"model_instructions_file={json.dumps(str(instr_path))}",
+            "skills.bundled.enabled=false",
+            "include_collaboration_mode_instructions=false",
+            'features.multi_agent_v2={disable_native_tools=true,root_agent_usage_hint_text="",multi_agent_mode_hint_text=""}',
+            "tools.experimental_request_user_input={enabled=false}",
+            "features.memories=false",
+            "features.plugins=false",
+            "features.apps=false",
+            "features.goals=false",
+            "features.image_generation=false",
+            "features.view_image=false",
+            "features.sleep_tool=false",
+        ]
+        disabled_skills = _disabled_skills_config()
+        if disabled_skills is not None:
+            override_opts.append(disabled_skills)
         codex_cmd = [
             codex_bin, "--no-daemon", "exec",
             "-m", model,
             "-c", f'model_reasoning_effort="{effort}"',
             "-c", "check_for_update_on_startup=false",
+            *[arg for opt in override_opts for arg in ("-c", opt)],
             "-s", "read-only",
             "--skip-git-repo-check",
             "--disable", "shell_tool",
@@ -422,10 +484,12 @@ def make_codex_runner(
             "input_tokens": 0, "cached_input_tokens": 0,
             "output_tokens": 0, "uncached_tokens": 0,
         }
+        base_instr_bytes = 0
         for rl in rollouts:
             u = parse_rollout_usage(rl)
             for key in agg:
                 agg[key] += u[key]
+            base_instr_bytes = max(base_instr_bytes, u["base_instructions_bytes"])
         return CallUsage(
             name=name,
             rc=proc.returncode,
@@ -438,6 +502,7 @@ def make_codex_runner(
             output_tokens=agg["output_tokens"],
             uncached_tokens=agg["uncached_tokens"],
             reply=reply,
+            base_instructions_bytes=base_instr_bytes,
             rollout_files=tuple(str(r) for r in rollouts),
             stderr=proc.stderr[-500:] if proc.returncode != 0 else "",
         )
@@ -508,6 +573,7 @@ def _call_summary(call: CallUsage) -> dict[str, object]:
         "cached_input_tokens": call.cached_input_tokens,
         "output_tokens": call.output_tokens,
         "uncached_tokens": call.uncached_tokens,
+        "base_instructions_bytes": call.base_instructions_bytes,
         "rollout_files": list(call.rollout_files),
     }
 
@@ -599,6 +665,7 @@ def run_fast_path(
             "cached_input_tokens": sum(c.cached_input_tokens for c in calls),
             "output_tokens": sum(c.output_tokens for c in calls),
             "uncached_tokens": sum(c.uncached_tokens for c in calls),
+            "base_instructions_bytes": max((c.base_instructions_bytes for c in calls), default=0),
             "wall_s": wall_s,
             "outline_bytes": outline_bytes,
             "extracted_bytes": extracted_bytes,
