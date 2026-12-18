@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from hooks.lib.structured_patch import (
+    _unified_diff_files,
     PatchError,
     parse_structured_patch,
     repair_unified_diff,
@@ -79,11 +80,17 @@ MINIMAL_INSTRUCTIONS = (
     "Follow the user's output format strictly with zero commentary.\n"
 )
 
+_PERSISTENCE = (
+    "Measure persistence across fresh OS processes. Reuse unchanged data from disk, invalidate only affected "
+    "entries after a single file edit, and verify cold, repeat, warm and refresh costs. A process-local cache "
+    "cannot make the next CLI invocation cheaper. Avoid rebuilding a whole store for one changed file.\n"
+)
+
 SELECTOR_PREAMBLE = (
     "Tool-less context selection mode: you have NO tools, NO shell, and NO repository access beyond "
     "the code outline below. Ignore any workflow, skill, or tool instructions in the task text. "
     "Do not call tools and do not write prose or explanation.\n"
-    "Read the task and the repository code outline below. Output ONLY the exact `path:start-end` "
+    "Read the task and the repository code outline below. Output the exact `path:start-end` "
     "line ranges needed to implement the task AND update or remove affected tests (one range per line). "
     "Include:\n"
     "- Every production function, class, or helper that implements, calls, or formats the target behavior.\n"
@@ -91,7 +98,17 @@ SELECTOR_PREAMBLE = (
     "Pick minimal contiguous ranges around ONLY the directly needed production functions and directly "
     "affected test methods (target <= 800 lines total unless truly necessary), skipping unrelated "
     "callers, helpers, or surrounding boilerplate—never skip directly affected test methods. "
-    "Output ONLY `path:start-end` lines, nothing else.\n\n"
+    "For every runtime change, including ordinary tasks, append one read-only workload for the real Python CLI. "
+    "Omit only for docs, configuration, trivial edits or no applicable Python entry point. Output JSON as follows:\n"
+    "<<<PROFILE_CMD\n"
+    '{"argv":["relative/cli.py","subcommand","arg"],"edit_file":"relative/input.py"}\n'
+    "<<<END_PROFILE_CMD\n"
+    "Use a repository script or [-m, dotted.module, ...] with real arguments, no shell or interpreter prefix. "
+    "Use the CLI argument outline (* marks required options): supply required arguments, choose the relevant mode, "
+    "disable external integrations and accept missing optional inputs using the listed switches. No network. "
+    "The working directory is the repository root. Use . for the input repo and /sandbox/home for caches. "
+    "Choose a tracked source input whose edit exercises refresh. The engine runs cold, repeat, warm, and "
+    "one-edit refresh as separate processes in a disposable checkout. Do not generate harness code.\n\n"
 )
 
 WRITER_PREAMBLE = (
@@ -113,7 +130,8 @@ WRITER_PREAMBLE = (
     "- To create a new file use an empty `<<<SEARCH` block (or `<<<CREATE`); to delete a file use `<<<DELETE`.\n"
     "- Output ONLY the `<<<FILE ... <<<END` blocks, nothing else.\n\n"
     "Engineering quality:\n"
-    "- Preserve exact original behavior on all boundary, delimiter, character, whitespace, empty, and error cases for every condition or branch you touch.\n"
+    + _PERSISTENCE
+    + "- Preserve exact original behavior on all boundary, delimiter, character, whitespace, empty, and error cases for every condition or branch you touch.\n"
     "- Eliminate avoidable work on the hot path and on incremental updates (avoid full rebuilds, rescans, redundant queries/allocations, or work scaling with unchanged/unused data).\n"
     "- Keep tests focused and cover boundary edge cases around every modified branch.\n\n"
 )
@@ -128,7 +146,8 @@ REVIEWER_PREAMBLE = (
     "2. Surviving avoidable runtime, algorithmic, or incremental-refresh waste on the touched path "
     "(full rebuilds, rescans, redundant queries/allocations, or work scaling with unchanged/unused data).\n"
     "3. Missing focused boundary/edge-case test coverage around the modified branches.\n"
-    "If RUNTIME PROFILE and PROFILED HOTSPOT ENCLOSING FUNCTIONS sections are provided, prioritize eliminating "
+    + _PERSISTENCE
+    + "If RUNTIME PROFILE and PROFILED HOTSPOT ENCLOSING FUNCTIONS sections are provided, prioritize eliminating "
     "the measured dominant hotspots and redundant rebuilds/lookups while preserving exact required behavior.\n\n"
     "Output protocol (STRICT):\n"
     "- Whenever the change touches parser, lexer, grammar, delimiter, matching, or branch logic, ALWAYS "
@@ -341,6 +360,30 @@ def _outline_python(rel: str, src: str) -> list[str]:
                 out.append(f"{indent}{kw}{node.name}{sig_str} {start}-{end}")
 
     emit(tree.body, "")
+    if ".add_argument(" in src and "__main__" in src:
+        # Give the selector the public CLI grammar without reading or running the program again.
+        names = {}
+        options: dict[str, list[str]] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+                expr = node.value
+                if (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute)
+                        and expr.func.attr == "add_parser" and expr.args and isinstance(expr.args[0], ast.Constant)):
+                    names[node.targets[0].id] = expr.args[0].value
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "add_argument" and isinstance(node.func.value, ast.Name)):
+                continue
+            flags = [a.value for a in node.args if isinstance(a, ast.Constant) and isinstance(a.value, str)]
+            if flags:
+                flag = max(flags, key=len)
+                for kw in node.keywords:
+                    if kw.arg == "choices" and isinstance(kw.value, (ast.Tuple, ast.List)):
+                        flag += "{" + "|".join(str(c.value) for c in kw.value.elts if isinstance(c, ast.Constant)) + "}"
+                    if kw.arg == "required" and isinstance(kw.value, ast.Constant) and kw.value.value:
+                        flag += "*"
+                options.setdefault(node.func.value.id, []).append(flag)
+        for name, flags in options.items():
+            out.append(f"CLI {names.get(name, '')} {' '.join(flags)}")
     return out
 
 
@@ -548,16 +591,24 @@ def build_outline(
     if not files:
         return ""
 
+    sections: dict[str, str] = {}
+    counts: dict[str, int] = {}
+
+    def section(rel: str) -> str:
+        if rel not in sections:
+            src = (root / rel).read_text(encoding="utf-8", errors="replace")
+            counts[rel] = src.count("\n") + bool(src and not src.endswith("\n"))
+            sections[rel] = "\n".join(_outline_file(rel, src)) + "\n"
+        return sections[rel]
+
     if len(files) <= 100:
-        sections: list[str] = []
         total_bytes = 0
         for rel in files:
-            src = (root / rel).read_text(encoding="utf-8", errors="replace")
-            chunk = "\n".join(_outline_file(rel, src)) + "\n"
-            sections.append(chunk)
-            total_bytes += len(chunk.encode("utf-8"))
-        if total_bytes <= max_outline_bytes:
-            return "".join(sections)
+            total_bytes += len(section(rel).encode("utf-8"))
+            if total_bytes > max_outline_bytes:
+                break
+        else:
+            return "".join(sections.values())
 
     # Large multi-package repo: full outlines for task-relevant files + compact package index.
     task_lower = task.lower()
@@ -573,8 +624,7 @@ def build_outline(
     used_bytes = 0
     detailed: set[str] = set()
     for rel in ranked:
-        src = (root / rel).read_text(encoding="utf-8", errors="replace")
-        chunk = "\n".join(_outline_file(rel, src)) + "\n"
+        chunk = section(rel)
         cbytes = len(chunk.encode("utf-8"))
         if used_bytes + cbytes > detail_budget and detailed:
             break
@@ -587,15 +637,34 @@ def build_outline(
         by_dir: dict[str, list[str]] = {}
         for rel in rest:
             parent = PurePosixPath(rel).parent.as_posix()
-            nlines = sum(1 for _ in (root / rel).open("rb"))
-            by_dir.setdefault(parent, []).append(f"{PurePosixPath(rel).name}({nlines})")
+            by_dir.setdefault(parent, []).append(rel)
         idx_lines = ["# [package-index]"]
         idx_bytes = len(idx_lines[0]) + 1
         rem_budget = max(0, max_outline_bytes - used_bytes)
+        footer = f"... ({len(by_dir)} dirs total)"
         for directory in sorted(by_dir):
-            items = by_dir[directory]
-            line = f"{directory}/ ({len(items)}): " + ", ".join(items[:12]) + (f", +{len(items) - 12}" if len(items) > 12 else "")
-            footer = f"... ({len(by_dir)} dirs total)"
+            rels = by_dir[directory]
+            shown_rels = rels[:12]
+            extra = f", +{len(rels) - 12}" if len(rels) > 12 else ""
+            min_line_len = (
+                len(f"{directory}/ ({len(rels)}): ")
+                + sum(len(PurePosixPath(r).name) + 3 for r in shown_rels)
+                + 2 * max(0, len(shown_rels) - 1)
+                + len(extra)
+            )
+            if idx_bytes + min_line_len + 1 + len(footer) + 1 > rem_budget:
+                if idx_bytes + len(footer) + 1 <= rem_budget:
+                    idx_lines.append(footer)
+                break
+            items: list[str] = []
+            for rel in shown_rels:
+                if rel in counts:
+                    nlines = counts[rel]
+                else:
+                    with (root / rel).open("rb") as stream:
+                        nlines = sum(1 for _ in stream)
+                items.append(f"{PurePosixPath(rel).name}({nlines})")
+            line = f"{directory}/ ({len(rels)}): " + ", ".join(items) + extra
             if idx_bytes + len(line) + 1 + len(footer) + 1 > rem_budget:
                 if idx_bytes + len(footer) + 1 <= rem_budget:
                     idx_lines.append(footer)
@@ -618,26 +687,171 @@ def _safe_rel_path(raw: str) -> str | None:
     return "/".join(parts)
 
 
-def parse_ranges(text: str) -> list[tuple[str, int, int]]:
-    """Strictly parse ``path:start-end`` (or ``path:line``) range lines from selector output."""
-    cleaned = strip_outer_fence(text)
-    parsed: list[tuple[str, int, int]] = []
-    for raw in cleaned.splitlines():
+def _profile_spec(value: object) -> bool:
+    if not isinstance(value, dict) or value.keys() != {"argv", "edit_file"}:
+        return False
+    args, edit = value["argv"], value["edit_file"]
+    if not isinstance(edit, str) or not _safe_rel_path(edit) or not isinstance(args, list) or not 1 <= len(args) <= 32:
+        return False
+    if any(not isinstance(x, str) or len(x) > 256 or "\0" in x for x in args):
+        return False
+    if args[0] == "-m":
+        return len(args) > 1 and all(part.isidentifier() for part in args[1].split("."))
+    return not args[0].startswith("-") and args[0].endswith(".py") and bool(_safe_rel_path(args[0]))
+
+
+def parse_selector_reply(text: str) -> tuple[list[tuple[str, int, int]], dict | None, str]:
+    """Keep profile instructions out of source ranges, even if the optional block is invalid."""
+    ranges = []
+    block = []
+    inside = seen = invalid = False
+    for raw in strip_outer_fence(text).splitlines():
         line = raw.strip()
-        if not line:
-            continue
-        m = _RANGE_RE.match(line)
-        if not m:
-            continue
-        rel = _safe_rel_path(m.group(1))
-        if rel is None:
-            continue
-        start = int(m.group(2))
-        end = int(m.group(3)) if m.group(3) is not None else start
-        if end < start:
-            start, end = end, start
-        parsed.append((rel, start, end))
-    return parsed
+        if line == "<<<PROFILE_CMD":
+            invalid |= seen
+            inside = seen = True
+        elif line == "<<<END_PROFILE_CMD":
+            invalid |= not inside
+            inside = False
+        elif inside:
+            block.append(raw)
+        elif match := _RANGE_RE.fullmatch(line):
+            path = _safe_rel_path(match[1])
+            if path:
+                try:
+                    first, last = int(match[2]), int(match[3] or match[2])
+                except ValueError:
+                    continue
+                ranges.append((path, min(first, last), max(first, last)))
+    if not (seen or invalid):
+        return ranges, None, ""
+    if not (inside or invalid):
+        try:
+            spec = json.loads("\n".join(block))
+        except (ValueError, RecursionError):
+            spec = None
+        if _profile_spec(spec):
+            return ranges, spec, ""
+    return ranges, None, "invalid PROFILE_CMD declaration"
+
+
+def parse_ranges(text: str) -> list[tuple[str, int, int]]:
+    return parse_selector_reply(text)[0]
+
+
+# One isolated interpreter per invocation. Keep application output and profiler objects
+# inside the namespace. python -m cProfile would swallow a nonzero SystemExit.
+_PROFILE_STEP = r"""
+import cProfile, json, os, runpy, subprocess, sys, time
+from pathlib import Path
+
+phase, edit, *args = sys.argv[1:]
+if phase == "cold":
+    subprocess.run(["git", "init", "-q", "--template="], check=True)
+    subprocess.run(["git", "add", "-f", "."], check=True)
+    subprocess.run(["git", "-c", "user.name=Profile", "-c", "user.email=profile@localhost",
+                    "commit", "-qm", "Candidate"], check=True)
+elif phase == "edit_refresh":
+    with open(edit, "a", encoding="utf-8") as f:
+        f.write("\n# profile refresh\n" if edit.endswith(".py") else "\n")
+
+out = os.dup(1)
+os.dup2(2, 1)
+sys.path.insert(0, os.getcwd())
+profile = cProfile.Profile()
+start = time.process_time_ns()
+try:
+    with profile:
+        if args[0] == "-m":
+            sys.argv = args[1:]
+            runpy.run_module(args[1], run_name="__main__", alter_sys=True)
+        else:
+            sys.argv = args
+            sys.path.insert(0, os.path.dirname(os.path.abspath(args[0])))
+            runpy.run_path(args[0], run_name="__main__")
+except SystemExit as exc:
+    if exc.code not in (None, 0):
+        raise
+cpu = (time.process_time_ns() - start) // 1000
+os.chdir("/sandbox/repo")
+entries = profile.getstats()
+sites = []
+for entry in entries:
+    if isinstance(entry.code, str) or not entry.code.co_filename:
+        continue
+    path = os.path.relpath(entry.code.co_filename, "/sandbox/repo")
+    if path.endswith(".py") and not path.startswith("../"):
+        sites.append((round(entry.inlinetime * 1000000), entry.callcount, path, entry.code.co_firstlineno))
+usage = sum(p.lstat().st_size for p in Path("/sandbox").rglob("*") if ".git" not in p.parts and p.is_file())
+os.write(out, json.dumps([sum(e.callcount for e in entries), cpu, usage, sorted(sites, reverse=True)[:5]]).encode())
+"""
+
+
+def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], timeout_s: float) -> tuple[str, str]:
+    """Profile the current candidate without exposing the caller's filesystem, environment or network."""
+    deadline = time.monotonic() + min(15, timeout_s)
+    bwrap = shutil.which("bwrap")
+    if not bwrap or not _profile_spec(spec):
+        return "", "automatic profile unavailable or invalid"
+    root = Path(repo_root).resolve()
+    args = spec["argv"]
+    edit = _safe_rel_path(spec["edit_file"])
+    try:
+        listing = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z"], timeout=deadline - time.monotonic())
+        tracked = set(os.fsdecode(listing).split("\0"))
+        if edit not in tracked:
+            return "", "profile edit must be tracked"
+        with tempfile.TemporaryDirectory(prefix="fast-profile-") as td:
+            repo = Path(td) / "repo"
+            (Path(td) / "home").mkdir()
+            files = set()
+            for rel in tracked.union(touched_files):
+                if time.monotonic() >= deadline:
+                    return "", "automatic profile timed out"
+                src = root / rel
+                if not rel or _safe_rel_path(rel) != rel or not src.is_file() or src.resolve() != src:
+                    continue
+                dest = repo / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(src, dest)
+                files.add(rel)
+            if args[0] == "-m":
+                module = args[1].replace(".", "/")
+                entries = {module + ".py", module + "/__main__.py"}
+                run_args = args
+            else:
+                entry = _safe_rel_path(args[0])
+                entries = {entry}
+                run_args = [entry, *args[1:]]
+            if edit not in files or not files.intersection(entries):
+                return "", "profile entry and edit must be local regular files"
+            (repo / edit).read_text(encoding="utf-8")
+            cmd = [bwrap, "--unshare-all", "--new-session", "--die-with-parent", "--ro-bind", "/usr", "/usr",
+                   "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                   "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind", td, "/sandbox",
+                   "--chdir", "/sandbox/repo", "--", "/usr/bin/python3", "-I", "-B", "-c", _PROFILE_STEP]
+            rows, hotspots = [], []
+            for phase in ("cold", "repeat", "warm", "edit_refresh"):
+                start = time.monotonic()
+                proc = subprocess.run(
+                    [*cmd, phase, edit, *run_args], env={"PATH": "/usr/bin:/bin", "HOME": "/sandbox/home", "LC_ALL": "C.UTF-8"},
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=deadline - start,
+                )
+                if proc.returncode:
+                    return "", f"automatic profile {phase} exited {proc.returncode}"
+                calls, cpu, size, sites = json.loads(proc.stdout)
+                if phase == "cold":
+                    cold = calls
+                rows.append(f"{phase} rc=0 calls={calls:d} vs_cold={calls/max(1,cold):.2f} "
+                            f"wall_ms={(time.monotonic()-start)*1000:.1f} cpu_ms={cpu/1000:.1f} store_bytes={size:d}")
+                for us, count, path, line in sites:
+                    if path in files and re.fullmatch(r"[\w./-]+", path):
+                        hotspots.append(f"{phase} {path}:{line:d} {count:d} calls {us:d}us self")
+            return "\n".join(rows + hotspots).encode()[:2500].decode("utf-8", "ignore"), ""
+    except subprocess.TimeoutExpired:
+        return "", "automatic profile timed out"
+    except (OSError, subprocess.CalledProcessError, ValueError, TypeError, RecursionError):
+        return "", "automatic profile could not run"
 
 
 def normalize_ranges(
@@ -645,56 +859,75 @@ def normalize_ranges(
     ranges: Sequence[tuple[str, int, int]],
     *,
     max_total_lines: int = 4000,
+    _emit: Callable[[str, list[str], int, int, int], None] | None = None,
+    _count_omitted: bool = False,
 ) -> list[tuple[str, int, int]]:
-    """Validate paths against ``repo_root``, clamp to file lengths, merge overlaps, and cap lines."""
+    """Merge and cap spans. Stream lines to the extractor while each file is resident."""
     root = Path(repo_root).resolve(strict=True)
     grouped: dict[str, list[tuple[int, int]]] = {}
-    line_counts: dict[str, int] = {}
-    file_order: list[str] = []
+    for path, first, last in ranges:
+        if rel := _safe_rel_path(path):
+            grouped.setdefault(rel, []).append((first, last))
 
-    for raw_path, start, end in ranges:
-        rel = _safe_rel_path(raw_path)
-        if rel is None:
-            continue
-        target = root / rel
+    selected = []
+    remaining = max(1, max_total_lines)
+    for rel, spans in grouped.items():
+        if not remaining and not _count_omitted:
+            break
         try:
-            resolved = target.resolve(strict=True)
+            resolved = (root / rel).resolve(strict=True)
             resolved.relative_to(root)
         except (OSError, ValueError):
             continue
         if not resolved.is_file():
             continue
-        if rel not in line_counts:
-            line_counts[rel] = len(resolved.read_text(encoding="utf-8", errors="replace").splitlines())
-            grouped[rel] = []
-            file_order.append(rel)
-        total = line_counts[rel]
-        if total == 0:
+        lines = resolved.read_text(encoding="utf-8", errors="replace").splitlines()
+        if not lines:
             continue
-        s = max(1, min(start, total))
-        e = max(s, min(end, total))
-        grouped[rel].append((s, e))
-
-    merged: list[tuple[str, int, int]] = []
-    remaining = max(1, max_total_lines)
-    for rel in file_order:
-        spans = sorted(grouped[rel])
-        collapsed: list[tuple[int, int]] = []
-        for s, e in spans:
-            if collapsed and s <= collapsed[-1][1] + 1:
-                collapsed[-1] = (collapsed[-1][0], max(collapsed[-1][1], e))
+        merged = []
+        for first, last in sorted(spans):
+            first = max(1, min(first, len(lines)))
+            last = max(first, min(last, len(lines)))
+            if merged and first <= merged[-1][1] + 1:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], last))
             else:
-                collapsed.append((s, e))
-        for s, e in collapsed:
-            if remaining <= 0:
+                merged.append((first, last))
+        for first, last in merged:
+            if not remaining and not _count_omitted:
                 break
-            span_len = e - s + 1
-            if span_len > remaining:
-                e = s + remaining - 1
-                span_len = remaining
-            merged.append((rel, s, e))
-            remaining -= span_len
-    return merged
+            end = min(last, first + remaining - 1)
+            if _emit:
+                _emit(rel, lines, first, end, last - end)
+            if remaining:
+                selected.append((rel, first, end))
+                remaining -= end - first + 1
+    return selected
+
+
+def _select_ranges(
+    root: Path,
+    ranges: Sequence[tuple[str, int, int]],
+    limit: int,
+    *,
+    count_omitted: bool = True,
+):
+    chunks: list[str] = []
+    omitted = 0
+
+    def emit(rel: str, lines: list[str], first: int, end: int, skipped: int) -> None:
+        nonlocal omitted
+        omitted += skipped
+        if first <= end:
+            chunks.append(f"=== {rel}:{first}-{end} ===")
+            chunks.extend(f"{n}|{lines[n - 1]}" for n in range(first, end + 1))
+            chunks.append("")
+
+    selected = normalize_ranges(
+        root, ranges, max_total_lines=limit, _emit=emit, _count_omitted=count_omitted
+    )
+    if not selected:
+        raise FastPathError("no valid repository ranges selected")
+    return "\n".join(chunks), selected, omitted
 
 
 def extract_ranges(
@@ -704,20 +937,7 @@ def extract_ranges(
     max_total_lines: int = 4000,
 ) -> tuple[str, list[tuple[str, int, int]]]:
     """Extract exact numbered source lines for normalized ranges; returns ``(text, normalized)``."""
-    root = Path(repo_root).resolve(strict=True)
-    normalized = normalize_ranges(root, ranges, max_total_lines=max_total_lines)
-    if not normalized:
-        raise FastPathError("no valid repository ranges selected")
-
-    file_lines: dict[str, list[str]] = {}
-    chunks: list[str] = []
-    for rel, start, end in normalized:
-        if rel not in file_lines:
-            file_lines[rel] = (root / rel).read_text(encoding="utf-8", errors="replace").splitlines()
-        lines = file_lines[rel]
-        body = [f"{ln}|{lines[ln - 1]}" for ln in range(start, end + 1)]
-        chunks.append(f"=== {rel}:{start}-{end} ===\n" + "\n".join(body))
-    return "\n\n".join(chunks) + "\n", normalized
+    return _select_ranges(Path(repo_root), ranges, max_total_lines, count_omitted=False)[:2]
 
 
 def parse_rollout_usage(rollout_path: Path) -> dict[str, int]:
@@ -1456,38 +1676,48 @@ def _candidate_patch_targets(patch_text: str) -> list[str]:
     try:
         return list(dict.fromkeys(b.path for b in parse_structured_patch(patch_text)))
     except PatchError:
-        pass
-    repaired = repair_unified_diff(patch_text)
-    paths: list[str] = []
-    for line in repaired.splitlines():
-        if line.startswith("+++ b/"):
-            paths.append(line[6:])
-        elif line.startswith("--- a/"):
-            paths.append(line[6:])
-    return list(dict.fromkeys(paths))
+        return list(dict.fromkeys(s for p in _unified_diff_files(repair_unified_diff(patch_text)) if (s := _safe_rel_path(p))))
 
 
 def _snapshot_files(root: Path, rel_paths: Sequence[str]) -> dict[str, tuple[bytes | None, int | None]]:
+    base = root.resolve()
     snap: dict[str, tuple[bytes | None, int | None]] = {}
     for rel in rel_paths:
-        target = root / rel
+        safe = _safe_rel_path(rel)
+        if not safe:
+            continue
+        target = base / safe
+        try:
+            if not target.resolve().is_relative_to(base):
+                continue
+        except (OSError, RuntimeError, ValueError):
+            continue
         try:
             if target.exists() and target.is_file():
-                snap[rel] = (target.read_bytes(), target.stat().st_mode & 0o7777)
+                snap[safe] = (target.read_bytes(), target.stat().st_mode & 0o7777)
             else:
-                snap[rel] = (None, None)
+                snap[safe] = (None, None)
         except OSError:
-            snap[rel] = (None, None)
+            snap[safe] = (None, None)
     return snap
 
 
 def _restore_snapshot(root: Path, snap: dict[str, tuple[bytes | None, int | None]]) -> None:
+    base = root.resolve()
     for rel, (data, mode) in snap.items():
-        target = root / rel
+        safe = _safe_rel_path(rel)
+        if not safe:
+            continue
+        target = base / safe
+        try:
+            if not target.resolve().is_relative_to(base):
+                continue
+        except (OSError, RuntimeError, ValueError):
+            continue
         if data is None:
             target.unlink(missing_ok=True)
             parent = target.parent
-            while parent != root:
+            while parent != base:
                 try:
                     parent.rmdir()
                 except OSError:
@@ -1776,7 +2006,11 @@ def run_fast_path(
         # Call 1: Tool-less context selector
         sel_prompt = f"{SELECTOR_PREAMBLE}=== TASK ===\n{task.strip()}\n\n=== REPOSITORY OUTLINE ===\n{outline}"
         call1 = selector_runner("selector", sel_prompt, work / "call1")
-        raw_ranges = parse_ranges(call1.reply)
+        profile_spec, spec_error = None, ""
+        if review and profile_cmd is None:
+            raw_ranges, profile_spec, spec_error = parse_selector_reply(call1.reply)
+        else:
+            raw_ranges = parse_ranges(call1.reply)
         calls: list[CallUsage] = [call1]
 
         extracted = ""
@@ -1814,9 +2048,7 @@ def run_fast_path(
             apply_error = "selector returned no valid path:start-end ranges"
         else:
             try:
-                uncapped = normalize_ranges(root, raw_ranges, max_total_lines=10_000_000)
-                extracted, normalized_ranges = extract_ranges(root, raw_ranges, max_total_lines=max_total_lines)
-                truncated_ranges = max(0, sum(e - s + 1 for _, s, e in uncapped) - sum(e - s + 1 for _, s, e in normalized_ranges))
+                extracted, normalized_ranges, truncated_ranges = _select_ranges(root, raw_ranges, max_total_lines)
                 extracted_bytes = len(extracted.encode("utf-8"))
                 (work / "extracted.txt").write_text(extracted, encoding="utf-8")
             except FastPathError as exc:
@@ -1846,11 +2078,16 @@ def run_fast_path(
             and verify_res["syntax_ok"]
             and verify_res["verify_rc"] in (None, 0)
         ):
+            auto = profile_cmd is None and profile_spec is not None
             if profile_cmd:
                 profile_before, profile_error = run_profile_cmd(root, profile_cmd, timeout_s=profile_timeout_s)
-                if profile_before:
-                    (work / "profile_before.txt").write_text(profile_before + "\n", encoding="utf-8")
-                    profile_hotspots = [f"{p}:{ln}" for p, ln in parse_profile_hotspots(root, profile_before)]
+            elif auto:
+                profile_before, profile_error = run_auto_profile(root, profile_spec, touched_files, profile_timeout_s)
+            elif profile_cmd is None:
+                profile_error = spec_error
+            if profile_before:
+                (work / "profile_before.txt").write_text(profile_before + "\n", encoding="utf-8")
+                profile_hotspots = [f"{p}:{ln}" for p, ln in parse_profile_hotspots(root, profile_before)]
             review_ctx = build_review_context(root, touched_files, profile_output=profile_before)
             (work / "review_context.txt").write_text(review_ctx, encoding="utf-8")
             rev_prompt = f"{REVIEWER_PREAMBLE}=== TASK ===\n{task.strip()}\n\n{review_ctx}"
@@ -1926,19 +2163,20 @@ def run_fast_path(
                             else:
                                 touched3b = tuple(dict.fromkeys([*touched_files, *r3b.files]))
                                 v3b = verify_repo(root, touched3b, verify_cmd=verify_cmd)
-                                rerun = run_differential_probes(root, [f.spec for f in failing], mask_paths=mask_paths)
-                                still_failing = [pr for pr in rerun if not pr.matched]
-                                if (
-                                    not v3b["syntax_ok"]
-                                    or v3b["verify_rc"] not in (None, 0)
-                                    or len(still_failing) >= len(failing)
-                                ):
+                                problem = None
+                                if not v3b["syntax_ok"] or v3b["verify_rc"] not in (None, 0):
+                                    problem = v3b["syntax_error"] or v3b["verify_output"] or "probe repair failed verification"
+                                else:
+                                    try:
+                                        rerun = run_differential_probes(root, [f.spec for f in failing], mask_paths=mask_paths)
+                                        remaining = sum(not pr.matched for pr in rerun)
+                                        if remaining >= len(failing):
+                                            problem = f"probe repair left {remaining}/{len(failing)} mismatches"
+                                    except FastPathError as exc:
+                                        problem = str(exc)
+                                if problem is not None:
                                     _restore_snapshot(root, snap3b)
-                                    review_error = str(
-                                        v3b["syntax_error"]
-                                        or v3b["verify_output"]
-                                        or f"probe repair left {len(still_failing)}/{len(failing)} mismatches"
-                                    )
+                                    review_error = str(problem)
                                 else:
                                     probe_repaired = True
                                     review_status = "repaired"
@@ -1946,12 +2184,13 @@ def run_fast_path(
                                     tree_sha = r3b.tree_sha
                                     verify_res = v3b
 
-                if profile_cmd and review_status == "repaired":
-                    profile_after, after_err = run_profile_cmd(root, profile_cmd, timeout_s=profile_timeout_s)
-                    if profile_after:
-                        (work / "profile_after.txt").write_text(profile_after + "\n", encoding="utf-8")
-                    if after_err and not profile_error:
-                        profile_error = after_err
+            if profile_cmd and review_status == "repaired":
+                profile_after, after_err = run_profile_cmd(root, profile_cmd, timeout_s=profile_timeout_s)
+                profile_error = profile_error or after_err
+            elif auto and profile_before:
+                profile_after, profile_error = run_auto_profile(root, profile_spec, touched_files, profile_timeout_s)
+            if profile_after:
+                (work / "profile_after.txt").write_text(profile_after + "\n", encoding="utf-8")
 
         wall_s = round(time.monotonic() - t_total, 2)
         result: dict[str, object] = {

@@ -221,8 +221,11 @@ def _find_line_aligned_matches(content: str, needle: str) -> tuple[list[tuple[in
         idx = content.find(needle, pos)
         if idx == -1:
             break
-        if idx == 0 or content[idx - 1] == "\n":
-            matches.append((idx, idx + nlen))
+        end = idx + nlen
+        if (idx == 0 or content[idx - 1] == "\n") and (
+            needle.endswith("\n") or end == len(content) or content[end] == "\n"
+        ):
+            matches.append((idx, end))
         pos = idx + 1
     if matches:
         return matches, False
@@ -287,7 +290,10 @@ def apply_structured_patch(
             if target.exists():
                 if not target.is_file():
                     raise PatchApplyError(f"block {idx} ({rel}): target is not a regular file")
-                text = target.read_text(encoding="utf-8")
+                try:
+                    text = target.read_bytes().decode("utf-8")
+                except (OSError, UnicodeDecodeError) as exc:
+                    raise PatchApplyError(f"{rel}: cannot read UTF-8 text: {exc}") from exc
                 originals[rel] = text
                 staged[rel] = text
             else:
@@ -302,12 +308,15 @@ def apply_structured_patch(
             staged[rel] = block.replace
             continue
 
+        # Match the logical lines seen by the writer, but splice only the original byte span.
+        logical = current.replace("\r\n", "\n").replace("\r", "\n") if current else current
+        search = block.search.replace("\r\n", "\n")
         if block.action == "delete":
             if current is None:
                 raise PatchApplyError(f"block {idx} ({rel}): cannot delete missing file")
             if block.search:
-                if current != block.search and not (
-                    not current.endswith("\n") and (current + "\n") == block.search
+                if logical != search and not (
+                    not logical.endswith("\n") and (logical + "\n") == search
                 ):
                     raise PatchApplyError(
                         f"block {idx} ({rel}): DELETE verification SEARCH did not match file content"
@@ -326,7 +335,7 @@ def apply_structured_patch(
         if current is None:
             raise PatchApplyError(f"block {idx} ({rel}): target file does not exist")
 
-        matches, eof_no_nl = _find_line_aligned_matches(current, block.search)
+        matches, eof_no_nl = _find_line_aligned_matches(logical, search)
         if not matches:
             raise PatchApplyError(f"block {idx} ({rel}): exact SEARCH block not found")
         if len(matches) > 1:
@@ -334,9 +343,25 @@ def apply_structured_patch(
                 f"block {idx} ({rel}): SEARCH block is ambiguous ({len(matches)} exact matches)"
             )
         start, end = matches[0]
-        replacement = (
-            block.replace[:-1] if eof_no_nl and block.replace.endswith("\n") else block.replace
-        )
+        replacement = block.replace
+        if eof_no_nl and replacement.endswith("\n"):
+            replacement = replacement[:-1].removesuffix("\r")
+        if "\r" in current:
+            # Each CRLF before a logical offset adds one byte to the source span.
+            first = logical.count("\n", 0, start)
+            last = logical.count("\n", start, end) + first
+            newline = "\n"
+            for i, match in enumerate(re.finditer(r"\r\n?|\n", current)):
+                if i <= first:
+                    newline = match.group()
+                if i >= last:
+                    break
+                if i < first and match.group() == "\r\n":
+                    start += 1
+                end += len(match.group()) - 1
+            replacement = replacement.replace("\r\n", "\n").replace("\n", newline)
+        else:
+            replacement = replacement.replace("\r\n", "\n")
         staged[rel] = current[:start] + replacement + current[end:]
 
     created: list[str] = []
@@ -364,9 +389,8 @@ def apply_structured_patch(
         return result
 
     # Phase 2: Transactional disk commit with full rollback on any OS failure.
-    backup_bytes: dict[Path, tuple[bytes | None, int | None]] = {}
     created_dirs: list[Path] = []
-    committed: list[Path] = []
+    committed: list[tuple[Path, str | None, int | None]] = []
 
     try:
         for rel in order:
@@ -375,15 +399,11 @@ def apply_structured_patch(
             if before == after:
                 continue
             target = targets[rel]
-            if target.exists():
-                st = target.stat()
-                backup_bytes[target] = (target.read_bytes(), st.st_mode & 0o7777)
-            else:
-                backup_bytes[target] = (None, None)
+            mode = target.stat().st_mode & 0o7777 if before is not None else None
 
             if after is None:
                 target.unlink()
-                committed.append(target)
+                committed.append((target, before, mode))
             else:
                 missing_parents: list[Path] = []
                 parent = target.parent
@@ -393,18 +413,16 @@ def apply_structured_patch(
                 for directory in reversed(missing_parents):
                     directory.mkdir(mode=0o755)
                     created_dirs.append(directory)
-                mode = backup_bytes[target][1]
                 _write_atomic(target, after.encode("utf-8"), mode)
-                committed.append(target)
+                committed.append((target, before, mode))
     except BaseException as exc:
-        for target in reversed(committed):
-            orig_data, orig_mode = backup_bytes[target]
+        for target, orig_data, orig_mode in reversed(committed):
             try:
                 if orig_data is None:
                     target.unlink(missing_ok=True)
                 else:
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    _write_atomic(target, orig_data, orig_mode)
+                    _write_atomic(target, orig_data.encode("utf-8"), orig_mode)
             except OSError:
                 pass
         for directory in reversed(created_dirs):
@@ -557,17 +575,14 @@ def detect_patch_format(text: str) -> str:
 
 
 def _unified_diff_files(diff_text: str) -> tuple[str, ...]:
-    files: list[str] = []
-    seen: set[str] = set()
-    for line in diff_text.splitlines():
-        path: str | None = None
-        if line.startswith("+++ b/"):
-            path = line[6:]
-        elif line.startswith("--- a/"):
-            path = line[6:]
-        if path and path not in seen:
-            seen.add(path)
-            files.append(path)
+    lines = diff_text.splitlines()
+    files: dict[str, None] = {}
+    for i in range(len(lines) - 1):
+        if _is_file_header_pair(lines, i):
+            for header in lines[i:i + 2]:
+                path = header[4:].split("\t", 1)[0]
+                if path != "/dev/null":
+                    files[path[2:]] = None
     return tuple(files)
 
 
