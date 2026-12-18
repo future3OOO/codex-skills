@@ -33,7 +33,6 @@ NO_INSTANCE_ID = "this state predates workflow instance identity and can no long
 SLUG_MISMATCH = "--slug does not match the active workflow"
 INSTANCE_MISMATCH = "--workflow-id does not match the active workflow instance"
 VERDICTS = ("commit-ready", "fix-before-commit", "context-mismatch")  # the final advisor's one recording call
-RECORD = 'args ["record", "--verdict", "{}", "--input", "FINDINGS.json"]'
 LOOKS = 2  # the final review's fresh advisor sessions, each given the whole change
 
 
@@ -638,7 +637,7 @@ def approve_low_risk(identity: RepoIdentity) -> JsonObject:
 
 def record_note(identity: RepoIdentity, kind: str, **fields: object) -> JsonObject:
     """A consult's outcome that approves and judges nothing: a preflight advisor that was `unavailable`, with the
-    measured reason, or whose folder was `returned` to it twice, with what was wrong; or a `dispute` the final
+    measured reason, or an advisor whose answer was `returned` twice, with what was wrong; or a `dispute` the final
     advisor answered."""
     extra = {"tree": active_candidate_tree(identity), "folder": folder_tree(identity)} if kind == "dispute" else {}
     with _change(identity, "advisor-" + kind) as (state, _):
@@ -646,6 +645,8 @@ def record_note(identity: RepoIdentity, kind: str, **fields: object) -> JsonObje
             if fields.get("to") == "final":
                 extra["recorded"] = (state.get("final") or {}).get("recorded", 0)
             _disputed(state, **fields, **extra)
+        elif kind == "returned" and fields.get("to") == "final":
+            state["final"] = {**(state.get("final") or {}), "returned": fields["returned"]}
         else:
             state["advisorPreflight"] = {"status": kind, **fields}
     return _live(identity, state)
@@ -750,7 +751,8 @@ def package(identity: RepoIdentity, role: str, directory: str, *, dispute: str |
     result = {"phase": role, "ready": not missing, "missing": missing, "slug": state.get("slug"), "workflowId": state.get("workflowId"),
               "nextAction": action, "passStartOid": state.get("passStartOid"), "activeCandidateTree": candidate,
               "scratchPath": scratch_path(identity, state), "recorded": (state.get("final") or {}).get("recorded", 0), "return": bool(last),
-              "returned": (state.get("advisorPreflight") or {}).get("returned"), "look": look or (state.get("final") or {}).get("look", 1)}
+              "returned": ((state.get("final") or {}) if final else (state.get("advisorPreflight") or {})).get("returned"),
+              "look": look or (state.get("final") or {}).get("look", 1)}
     if missing:
         return result
     if final:  # the pass remembers what it handed out, so its author copies no id; a first package starts its look
@@ -813,7 +815,7 @@ def record_verdict(identity: RepoIdentity, word: str, document: JsonObject) -> J
     every probe pass on the reviewed tree plus its diff, and is then applied to the checkout: the advisor gives one
     with a failing probe, or asks its decision question. A rejected call records nothing."""
     if word not in VERDICTS:
-        raise ValueError("--verdict is commit-ready, fix-before-commit or context-mismatch")
+        raise ValueError("verdict must be commit-ready, fix-before-commit or context-mismatch")
     state = bound_state(identity)
     candidate, handed = active_candidate_tree(identity), state.get("handed")
     if not handed or handed.get("tree") != candidate:
@@ -986,7 +988,8 @@ def _sentence(identity: RepoIdentity, state: JsonObject, *, current: bool) -> st
                 return f"Repair what the quality gate reports, then {again}."
         return f"To judge the probes and run the quality gate on this code, {again}."
     if action == "final-review":
-        return f"For the final advisor's review, {again}."
+        prefix = "The final advisor's last answer could not be used. " if (state.get("final") or {}).get("returned") else ""
+        return f"{prefix}For the final advisor's review, {again}."
     return "Nothing is left to call: the pass is complete while this code and folder stand."
 
 

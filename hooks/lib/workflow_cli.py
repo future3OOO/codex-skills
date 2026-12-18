@@ -19,7 +19,7 @@ from .command_runner import emit_json as _emit_json, interruptible, print_output
 from .repo_identity import RepoIdentity, RepoIdentityError, resolve_repo_identity
 from .state_prune import prune
 from .state_store import active_candidate_tree, atomic_write_json, codex_home, comparison_scope, read_json, repo_state_dir, secure_dir, state_root, utc_timestamp
-from . import workflow_documents as wd, workflow_state as ws
+from . import workflow_state as ws
 from .workflow_state import WorkflowError, _require_state, bound_state, read_workflow
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -54,7 +54,7 @@ def _repo(command: argparse.ArgumentParser, *, instance: bool = False) -> argpar
 
 def parser() -> argparse.ArgumentParser:
     """Every command but the pass's next step, which takes no word: a lead's begin and abandon (dispute is read by
-    main), the read-only views, and the final advisor's record."""
+    main), and the read-only views."""
     result = argparse.ArgumentParser(prog="workflow", description=__doc__)
     commands = result.add_subparsers(dest="command", required=True)
 
@@ -74,11 +74,6 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("--full", action="store_true")
     command.add_argument("--fields", nargs="+", help="comma- or space-separated document fields")
     commands.add_parser("prune", help="report or apply workflow-state retirement").add_argument("--apply", action="store_true")
-
-    command = _repo(commands.add_parser("record", help="record the final advisor's verdict, findings and repair in one call",
-                                        epilog=f"findings: {wd.FINDINGS_SHAPE}", formatter_class=argparse.RawDescriptionHelpFormatter))
-    command.add_argument("--verdict", required=True, help=" | ".join(ws.VERDICTS))
-    command.add_argument("--input", default='{"findings": []}', help="FINDINGS.json: a path, - for stdin, or the JSON itself")
     return result
 
 
@@ -400,9 +395,6 @@ def _dispatch(args: argparse.Namespace, *, evidence_file: bool = False) -> int:
         _emit_json({**value, "document": document if args.full else _compact({key: item for key, item in document.items() if not fields or key in fields})})
     elif args.command == "abandon":  # the workflow tool asks the user and abandons in its own process; a shell call is refused
         ws.abandon(identity, None)
-    elif args.command == "record":
-        result = ws.record_verdict(identity, args.verdict, wd.findings_document(args.input))
-        _emit_json(ws.reply(identity, result.pop("state"), just_bound=True, **result))
     return 0
 
 

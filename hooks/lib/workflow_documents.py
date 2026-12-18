@@ -33,22 +33,16 @@ def _unique(pairs: list[tuple[str, object]]) -> JsonObject:
 FINDINGS_SHAPE = ('{"findings":[{"claim":"what is wrong, and what decides it","probe":"COMMAND"},'
                   '{"claim":"...","decision":"the question to settle"},{"claim":"why","withdraws":"R1"},{"claim":"a report line"}]}'
                   ', and with a repair "repair":"/a/path/outside/the/checkout/repair.diff"')
+VERDICT_SHAPE = ('{"verdict":"commit-ready|fix-before-commit|context-mismatch","findings":'
+                 '[{"claim":"what is wrong, and what decides it","probe":"COMMAND"},'
+                 '{"claim":"...","decision":"the question to settle"},{"claim":"why","withdraws":"F1"},'
+                 '{"claim":"a report line"}],"repair":"/a/path/outside/the/checkout/repair.diff"}')
 
 
-def findings_document(source: str) -> JsonObject:
-    """The final advisor's findings, from a path, `-` or inline JSON: each claim with its probe's
-    command, its decision question, the earlier finding of its own it withdraws, or nothing more (a report line);
-    and the path of one repair diff. Every error is returned at once."""
-    if source.lstrip().startswith("{"):  # inline: the workflow tool gives a command no stdin
-        try:
-            value = json.loads(source, object_pairs_hook=_unique)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"cannot read findings JSON: {exc}") from exc
-    else:
-        value = load_json(source, label="findings", unique=True)
+def _validate_findings(value: object, *, shape: str = FINDINGS_SHAPE) -> JsonObject:
     findings = value.get("findings", []) if isinstance(value, dict) else None
     if not isinstance(findings, list) or set(value) - {"findings", "repair"}:
-        raise ValueError(f"findings take the shape {FINDINGS_SHAPE}")
+        raise ValueError(f"findings take the shape {shape}")
     errors = []
     for position, item in enumerate(findings, 1):
         extra = set(item) & {"probe", "decision", "withdraws"} if isinstance(item, dict) else set()
@@ -60,6 +54,52 @@ def findings_document(source: str) -> JsonObject:
     if errors:
         raise ValueError("; ".join(errors))
     return {"findings": [{key: item[key].strip() for key in item} for item in findings], **({"repair": value["repair"].strip()} if "repair" in value else {})}
+
+
+def findings_document(source: str) -> JsonObject:
+    """The final advisor's findings, from a path, `-` or inline JSON: each claim with its probe's
+    command, its decision question, the earlier finding of its own it withdraws, or nothing more (a report line);
+    and the path of one repair diff. Every error is returned at once."""
+    if source.lstrip().startswith("{"):
+        try:
+            value = json.loads(source, object_pairs_hook=_unique)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"cannot read findings JSON: {exc}") from exc
+    else:
+        value = load_json(source, label="findings", unique=True)
+    return _validate_findings(value)
+
+
+def parse_verdict_reply(text: str, verdicts: tuple[str, ...]) -> tuple[str, JsonObject, str]:
+    """Parse a final-review reply ending with one `WORKFLOW_VERDICT=<JSON>` line (with an optional enclosing code fence)."""
+    lines = text.splitlines(keepends=True)
+    hits = [i for i, line in enumerate(lines) if line.lstrip().startswith("WORKFLOW_VERDICT=")]
+    if not hits:
+        raise ValueError("reply must end with one WORKFLOW_VERDICT=<JSON> line")
+    if len(hits) > 1:
+        raise ValueError("reply has multiple WORKFLOW_VERDICT= lines")
+    idx = hits[0]
+    fenced = idx > 0 and lines[idx - 1].strip().startswith("```")
+    prose_end = idx - 1 if fenced else idx
+    if fenced:
+        close = next((j for j in range(len(lines) - 1, idx, -1) if lines[j].strip()), None)
+        if close is None or lines[close].strip() != "```":
+            raise ValueError("unclosed code fence around WORKFLOW_VERDICT=")
+        payload_lines = lines[idx:close]
+    else:
+        payload_lines = lines[idx:]
+    payload = payload_lines[0].lstrip()[len("WORKFLOW_VERDICT="):] + "".join(payload_lines[1:])
+    try:
+        value = json.loads(payload, object_pairs_hook=_unique)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise ValueError(f"cannot read WORKFLOW_VERDICT JSON: {exc}") from exc
+    if not isinstance(value, dict):
+        raise ValueError(f"WORKFLOW_VERDICT must be a JSON object: {VERDICT_SHAPE}")
+    word = value.get("verdict")
+    if not isinstance(word, str) or word not in verdicts:
+        raise ValueError("verdict must be " + ", ".join(verdicts))
+    doc = _validate_findings({k: v for k, v in value.items() if k != "verdict"}, shape=VERDICT_SHAPE)
+    return word, doc, "".join(lines[:prose_end]).strip()
 
 
 def validate_design_declaration(value: object) -> JsonObject:

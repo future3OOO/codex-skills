@@ -63,11 +63,13 @@ The consult runs in the lead checkout with full execution access and its install
 The wrapper supplies and cleans an original snapshot at passStartOid and a scratch directory
 for the repair diff. This is trusted access.
 
-The final advisor writes its probes into the folder and records its findings, its verdict and
-one repair in one call: the workflow judges the folder, applies an accepted repair to the
-lead's checkout and returns the result. A failing probe comes with its repair, or with a
-decision question when a blocker needs the user or cannot be repaired safely. An advisor that ends without recording is resumed
-once. `context-mismatch` is reserved for candidate/projection identity mismatch and advances nothing.
+The final advisor writes its probes into the folder and ends its reply with `WORKFLOW_VERDICT=<JSON>`
+carrying its verdict, findings and optional repair path: the launcher judges the folder, applies an
+accepted repair to the lead's checkout and returns the result. A failing probe comes with its repair,
+or with a decision question when a blocker needs the user or cannot be repaired safely. An unusable
+reply is returned once in the same session, and a second rejection fails closed with the error carried
+to the resumed visit. `context-mismatch` is reserved for candidate/projection identity mismatch and
+advances nothing.
 
 ## Failure and disposition
 

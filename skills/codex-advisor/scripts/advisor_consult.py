@@ -26,9 +26,9 @@ from hooks.lib._workflow_db import LedgerError, WorkflowError  # noqa: E402
 from hooks.lib.case_runner import FOLDER  # noqa: E402
 from hooks.lib.repo_identity import RepoIdentityError, try_resolve_repo_identity  # noqa: E402
 from hooks.lib.state_store import _flock, atomic_write_bytes, atomic_write_json, comparison_scope, read_json as _read_json_opt, secure_dir, state_root  # noqa: E402
-from hooks.lib.workflow_documents import FINDINGS_SHAPE, validate_design_declaration  # noqa: E402
+from hooks.lib.workflow_documents import VERDICT_SHAPE, parse_verdict_reply, validate_design_declaration  # noqa: E402
 from hooks.lib.workflow_state import (  # noqa: E402
-    ENDED, RECORD, bound_state, evidence_document, package, read_workflow, record_approval, record_note, refresh_context, reply, safe_slug)
+    ENDED, VERDICTS, bound_state, evidence_document, package, read_workflow, record_approval, record_note, record_verdict, refresh_context, reply, safe_slug)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 MAX_PROMPT_CHARS = 1048576
@@ -194,7 +194,7 @@ def launch_spec(provider: str, arguments: list[str], extra_env: dict[str, str] |
                 raise ValueError("native Codex returned an invalid MCP catalog")
             names = {s["name"] for s in servers}
             atomic_write_json(catalog_cache, {"inputs": signature, "names": sorted(names)})
-        selected = {*config["mcp"], *(["workflow"] if environment.get("ADVISOR_PHASE") == "final-review" else [])}
+        selected = set(config["mcp"])
         if missing := selected - names:
             raise ValueError(f"advisor MCPs are not configured: {sorted(missing)}")
         opts = [
@@ -599,9 +599,7 @@ def main(argv: list[str] | None = None) -> int:
                     if not final:
                         hdr = _PREFLIGHT if args.dispute is None else _DISPUTE
                     else:
-                        call = RECORD.format("commit-ready|fix-before-commit|context-mismatch")
-                        call = f"the workflow tool's run with {call}" if provider == "codex" else f"`{SCRIPT_DIR.parents[1]}/repo-production-workflow/scripts/workflow.py` with {call}"
-                        hdr = f"{_FINAL_BASE}\nRecording call, which returns its result: {call}\nFINDINGS.json: {FINDINGS_SHAPE}\n\n=== This consult: " + (
+                        hdr = f"{_FINAL_BASE}\nEnd your final reply with one line `WORKFLOW_VERDICT=<JSON>` (no tool call to record; `repair` optional): {VERDICT_SHAPE}\n\n=== This consult: " + (
                             "a return review\nJudge what changed since you last judged, open findings and any dispute. Enforce the `code-quality` rubric's dispute rule: keep each cost finding open as a failing `floor:` probe (replacing any question or diagnostic) unless a counter-measurement disproves it. Reuse current proof."
                             if cp["return"] else (
                                 "the first final review\nJudge the whole change."
@@ -613,7 +611,7 @@ def main(argv: list[str] | None = None) -> int:
                             ))
                     parts = [
                         f"=== {hdr}\n\n=== Advisor checkpoint binding\nworkflowId: {active_wid}\nphase: {phase}\nnextAction: {cp.get('nextAction')}\npassStartOid: {cp.get('passStartOid')}\nactiveCandidateTree: {cp.get('activeCandidateTree')}\n",
-                        f"Scratch directory, outside the checkout, for a repair diff and FINDINGS.json: {scratch_dir}\nproseWords: {args.budget}\n" + overlay_header,
+                        f"Scratch directory, outside the checkout, for a repair diff: {scratch_dir}\nproseWords: {args.budget}\n" + overlay_header,
                         "\n--- canonical governing design declaration ---\n" + json.dumps(decl, sort_keys=True),
                     ]
                     if design_raw is not None:
@@ -621,11 +619,11 @@ def main(argv: list[str] | None = None) -> int:
                         parts.append(f"\n--- governed-design narrative evidence {meta} ---\n"
                                      + "".join("design> " + ln for ln in design_raw.decode("utf-8", "surrogateescape").splitlines(keepends=True)) + "\n")
                         log(f"codex_advisor_evidence name=governing-design {meta}\n")
-                    if cp.get("returned") and not final and args.dispute is None:
-                        parts.append(f"\n=== the workflow could not use your last answer\nerror: {cp['returned']}\nCorrect the folder in place.\n")
                     if args.dispute is not None:
                         parts.append("\n=== the lead's dispute (verbatim)\n" + "".join(f"dispute> {line}\n" for line in args.dispute.splitlines() or [""]))
                     text, held_map = _held_sections("".join(parts), held_file, mode, log, cp)
+                    if cp.get("returned") and (final or args.dispute is None):
+                        text += f"\n=== the workflow could not use your last answer\nerror: {cp['returned']}\nCorrect {'it' if final else 'the folder'} in place{(' and answer again' if final else '')}.\n"
                     text += "\nNo clock-only or status-polling turns. Wait for command completion.\n"
                     return check_and_log(text, mode, runner), held_map
 
@@ -638,27 +636,35 @@ def main(argv: list[str] | None = None) -> int:
                     raise
                 atomic_write_bytes(held_file, json.dumps(held_map).encode("utf-8"))
                 answers = [answer.strip()]
+                record_result, accepted_answer, accepted_prose = None, None, ""
                 for attempt in (0, 1):  # an answer the workflow cannot use goes back once, in the same session
                     combined = "\n\n".join(filter(None, answers))
                     try:
                         with comparison_scope():
                             if not final:
                                 state = record_approval(identity, combined, design=decl, dispute=args.dispute)
-                            elif (state := read_workflow(identity))["final"].get("recorded", 0) == cp["recorded"]:
-                                raise ValueError("you ended without recording a verdict: record it with the recording call, then reply")
-                            elif args.dispute is not None:
-                                state = record_note(identity, "dispute", text=args.dispute, to="final", answer=combined[:2000])
+                            else:
+                                word, doc, prose = parse_verdict_reply(answers[-1], VERDICTS)
+                                if args.dispute is not None and not prose.strip():
+                                    raise ValueError("a dispute reply must explain your ruling in prose before WORKFLOW_VERDICT=<JSON>")
+                                record_result = record_verdict(identity, word, doc)
+                                state = record_result.pop("state")
+                                accepted_answer, accepted_prose = answers[-1], prose
                         break
                     except (WorkflowError, LedgerError, RepoIdentityError, ValueError, OSError) as exc:
                         if attempt:
-                            if not final and args.dispute is None:  # its next consult opens with what was wrong
-                                record_note(identity, "returned", returned=str(exc)[:4000])
+                            if final or args.dispute is None:  # its next consult opens with what was wrong
+                                record_note(identity, "returned", returned=str(exc)[:4000], **({"to": "final"} if final else {}))
                             raise _ConsultError(str(exc), 2, final_answerless=final) from exc
                         answers.append(runner.ask(f"The workflow could not use your answer:\nerror: {exc}\nCorrect it in place and answer again.\n", out_file).strip())
+                if final and args.dispute is not None:  # post-acceptance: never triggers another verdict attempt
+                    with comparison_scope():
+                        state = record_note(identity, "dispute", text=args.dispute, to="final", answer=accepted_prose[:2000])
                 if final and state.get("nextAction") == "complete":
                     shutil.rmtree(orig_dir.parent, ignore_errors=True)
                 with comparison_scope():  # a final consult's reply is the next step's, which the same workflow call takes
-                    sys.stdout.write(combined + "\n" + ("" if final else json.dumps(reply(identity, state, observations="observe"), sort_keys=True) + "\n"))
+                    sys.stdout.write((accepted_answer if final else combined) + "\n"
+                                     + json.dumps(record_result if final else reply(identity, state, observations="observe"), sort_keys=True) + "\n")
                 sys.stdout.flush()
         log(f"codex_advisor_complete status=0 provider={provider}\n")
         return 0

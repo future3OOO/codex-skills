@@ -111,7 +111,7 @@ typed quality gate. Run the project's own lint, type checks and build as well.
 
 Once every probe and the gate pass, the same `[]` runs the final Codex Advisor in the
 lead checkout as two looks, each a fresh session given the whole change. A look probes,
-records its findings and verdict in one call, and repairs what it finds: its tested
+returns its findings, verdict and any repair path in its final reply, and repairs what it finds: its tested
 repair is applied to the checkout, the probes and the gate run again, and the second
 look judges the result. The call returns to the lead only for a failing probe or gate,
 a repair that could not be applied, a look's open question, which an edit or a
