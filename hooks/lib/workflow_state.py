@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import codecs
 import contextlib
 import functools
 import hashlib
@@ -34,6 +35,12 @@ SLUG_MISMATCH = "--slug does not match the active workflow"
 INSTANCE_MISMATCH = "--workflow-id does not match the active workflow instance"
 VERDICTS = ("commit-ready", "fix-before-commit", "context-mismatch")  # the final advisor's one recording call
 LOOKS = 2  # the final review's fresh advisor sessions, each given the whole change
+
+sys.path.insert(0, str(SKILLS / "production-code/scripts"))
+try:
+    from _quality_gate import path_policy
+finally:
+    sys.path.pop(0)
 
 
 class WorkflowMissing(WorkflowError):
@@ -98,30 +105,116 @@ def _asks(state: JsonObject) -> list[JsonObject]:
     return [entry for entry in open_findings(state) if "decision" in entry]
 
 
-def _same_structure(before: ast.AST, after: ast.AST) -> bool:
-    """One paired walk: equal node types and field values, string constants' text aside. A changed number, bytes,
-    name, call, branch, signature or import is a structural change; comments and positions are not in the tree."""
-    stack = [(before, after)]
+def _ast_risk(before: ast.AST, after: ast.AST, path: str) -> str:
+    """Compare paired trees once. String edits alone stay low anywhere, but count toward body confinement."""
+    functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+    boundaries = {*functions, ast.ClassDef, ast.Lambda, ast.If, ast.IfExp, ast.Match, ast.For, ast.AsyncFor,
+                  ast.While, ast.Try, ast.TryStar, ast.BoolOp, ast.Assert}
+    conditional = {ast.Compare, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp}
+
+    def production():
+        return bool(path) and is_reviewable_path(path) and path_policy.classify_path(path).role == path_policy.ROLE_PRODUCTION
+
+    def boundary(node):
+        # Only chained comparisons and filtered comprehensions have guarded operands.
+        if type(node) is ast.Compare:
+            return len(node.ops) > 1
+        if type(node) in conditional:
+            return any(gen.ifs for gen in node.generators)
+        return type(node) in boundaries
+
+    def collect(root, found):
+        # A replacement can itself contain guards and declarations. Visit them in the
+        # same order as the paired walk, stopping at each protected subtree.
+        pending = [root]
+        while pending:
+            node = pending.pop()
+            if type(node) is list:
+                pending.extend(node)
+            elif isinstance(node, ast.AST):
+                if boundary(node):
+                    found.append(node)
+                else:
+                    for field in node._fields:
+                        pending.append(getattr(node, field))
+
+    stack = [(before, after, None)]
+    untouched = object()
+    changed = untouched
+    structural = False
+    path_budget = 0
     while stack:
-        left, right = stack.pop()
-        if type(left) is not type(right):
-            return False
-        if isinstance(left, ast.AST):
-            if not (isinstance(left, ast.Constant) and type(left.value) is str and type(right.value) is str):
-                stack.extend((getattr(left, name, None), getattr(right, name, None)) for name in left._fields)
-        elif isinstance(left, list):
-            if len(left) != len(right):
-                return False
-            stack.extend(zip(left, right))
-        elif left != right:
-            return False
-    return True
+        if path_budget:
+            path_budget -= 1
+            if not path_budget and not production():
+                return "structure changed"
+        left, right, body = stack.pop()
+        if left is right:
+            continue
+        kind = type(left)
+        paired = kind is type(right)
+        if paired and body is not None:
+            protected = kind in boundaries
+            if kind in conditional:
+                protected = boundary(left)
+                paired = protected == boundary(right)
+            if paired and protected:
+                body[0].append(left)
+                body[1].append(right)
+                continue
+        if paired:
+            if kind is list:
+                if len(left) == len(right):
+                    for a, b in zip(left, right):
+                        stack.append((a, b, body))
+                    continue
+            elif isinstance(left, ast.AST):
+                if kind is ast.Constant and type(left.value) is str and type(right.value) is str:
+                    if left.value != right.value or left.kind != right.kind:
+                        if changed is untouched:
+                            changed = body
+                        elif changed is not body:
+                            if structural:
+                                return "structure changed"
+                            changed = None
+                    continue
+                for field in left._fields:
+                    a, b = getattr(left, field), getattr(right, field)
+                    if a is b or type(a) is list and not a and not b:
+                        continue
+                    owner = body
+                    if field == "body" and kind in functions:
+                        # Compare this body's protected subtrees in order, after its ordinary
+                        # nodes. Sibling insertions/deletions can shift them even at equal length.
+                        owner = ([], [])
+                        stack.append((*owner, None))
+                    stack.append((a, b, owner))
+                continue
+            elif left == right:
+                continue
+        if body is None or changed is not untouched and changed is not body:
+            return "structure changed"
+        changed = body
+        if not structural:
+            # A warm path classification costs roughly 16 comparisons. Give nearby edits
+            # that much room to prove full first, but never search excluded replacements.
+            path_budget = 16
+            structural = True
+        if isinstance(left, (ast.AST, list)) or isinstance(right, (ast.AST, list)):
+            if path_budget and not production():
+                return "structure changed"
+            path_budget = 0
+            collect(left, body[0])
+            collect(right, body[1])
+    if path_budget and not production():
+        return "structure changed"
+    return "one function body" if structural else "string constants only"
 
 
 @functools.lru_cache(maxsize=64)
 def _risk(identity: RepoIdentity, start: str, candidate: str) -> tuple[str, str]:
     """How much review the actual change from `start` to `candidate` needs; both are immutable, so this is computed once.
-    Low: one modified Python file, same mode, whose syntax trees differ only in string constants. Pending: no change."""
+    Only one modified Python file with unchanged mode can take the short route."""
     changes = _git(identity, "diff", "--raw", "--no-renames", "--no-abbrev", start, candidate).decode().splitlines()
     if not changes:
         return "pending", "no change yet"
@@ -129,14 +222,21 @@ def _risk(identity: RepoIdentity, start: str, candidate: str) -> tuple[str, str]
         return "full", f"{len(changes)} changed paths"
     meta, path = changes[0].split("\t", 1)
     old_mode, new_mode, old_blob, new_blob, status = meta[1:].split()
-    if status != "M" or old_mode != new_mode or not path.endswith(".py"):
+    quoted = path.startswith('"')
+    if status != "M" or old_mode != new_mode or not path.endswith('.py"' if quoted else '.py'):
         return "full", f"{path}: {status} {old_mode} -> {new_mode}"
+    # Git C-quotes special names in --raw output. Use the literal name for path policy,
+    # without changing the old status verdict on quoted paths outside the new class.
+    name = os.fsdecode(codecs.escape_decode(path[1:-1].encode())[0]) if quoted else path
     sources = read_blobs(Path(identity.root), [old_blob, new_blob])
     try:
-        same = _same_structure(ast.parse(sources[old_blob] or ""), ast.parse(sources[new_blob] or ""))
+        reason = _ast_risk(ast.parse(sources[old_blob] or ""), ast.parse(sources[new_blob] or ""),
+                           name if old_mode in ("100644", "100755") else "")
     except (SyntaxError, ValueError, RecursionError):  # the parser recurses per nesting level of an expression
-        return "full", f"{path}: does not parse"
-    return ("low", f"{path}: string constants only") if same else ("full", f"{path}: structure changed")
+        reason = "does not parse"
+    if quoted and reason != "one function body":
+        return "full", f"{path}: {status} {old_mode} -> {new_mode}"
+    return ("low" if reason in ("one function body", "string constants only") else "full"), f"{path}: {reason}"
 
 
 def diff_risk(identity: RepoIdentity, state: JsonObject, candidate: str) -> tuple[str, str]:
