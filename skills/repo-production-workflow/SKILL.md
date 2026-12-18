@@ -21,8 +21,14 @@ Follow AGENTS.md's Production Repo Workflow section for isolation. Every call go
 through the workflow tool, runs to its end and returns the result: there is nothing
 to wait on or poll.
 
-- `["begin", "--slug", "<task>"]` starts a pass. In a
-  fresh session it records the opening message verbatim; add `--intent-file` with the
+- `["begin", "--slug", "<task>"]` tries the fast path first on a fresh task.
+  For a clean checkout and a nonempty request, it generates and verifies edits
+  in a private checkout and applies them only after the quality gate passes.
+  On success, `nextAction` is `complete`. Stop there. No workflow pass is created.
+  A failed attempt, a missing request or a same-task resume uses the normal workflow.
+  Use plain `begin` unless the user asks to opt out with `--no-fast` or
+  `WORKFLOW_NO_FAST=1`. In a fresh session the opening message supplies the
+  request verbatim. Add `--intent-file` with the
   verbatim body of a document it names. Deep in a session, or outside Codex, pass the
   task's exact requirements, in the user's words, with `--intent-file`.
 - `[]` runs the next step. After `--`, pass only user instructions given after
@@ -120,7 +126,9 @@ a repair that could not be applied, a look's open question, which an edit or a
 
 ### 7. Completion
 
-Completion is a state, with no call left: every probe passes, the
+A fast completion reports the applied tree and model usage directly. It creates
+no ledger or probe folder and needs no follow-up call. For the normal pass,
+completion is a state, with no call left: every probe passes, the
 gate passes, no finding is open, and the code and folder are exactly those the final
 advisor's second look judged clean, those its applied repair left, or those on which the lead's
 fix closed its last finding. The reply that reaches it says so; open the final report

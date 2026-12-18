@@ -26,7 +26,10 @@ from urllib.request import url2pathname
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 TOOL = {"name": "run", "description": "Run the active workflow pass's next step in this session's checkout to its end and return its whole output. "
-        "`args`: empty for the next step; `begin --slug NAME` starts a pass, `dispute TEXT` asks its last judge, `abandon` ends it.",
+        "Start with `begin --slug NAME` as written. Fresh tasks try the fast path first. Stop on nextAction=complete "
+        "after verified edits pass the gate. Otherwise follow the returned next step. Only opt out with --no-fast or "
+        "WORKFLOW_NO_FAST=1 when the user explicitly asks. Empty args advance a pass, `dispute TEXT` asks the last "
+        "judge, and `abandon` ends it.",
         "inputSchema": {"type": "object", "properties": {
             "cwd": {"type": "string"}, "args": {"type": "array", "items": {"type": "string"}}}}}
 
@@ -67,6 +70,8 @@ def serve() -> None:
     from hooks.lib.workflow_state import LedgerError, abandon
 
     environment = dict(entry.split("=", 1) for entry in os.fsdecode(Path(f"/proc/{os.getppid()}/environ").read_bytes()).split("\0") if "=" in entry)
+    if "WORKFLOW_NO_FAST" in os.environ:
+        environment["WORKFLOW_NO_FAST"] = os.environ["WORKFLOW_NO_FAST"]
     os.environ.update(environment)  # what this process reads itself, as abandon does, comes from where every command's does
     messages = os.fdopen(os.dup(0), "rb")
     os.dup2(os.pipe()[0], 0)  # what every command inherits as stdin; the write end stays open, and only here, for as long as this process lives

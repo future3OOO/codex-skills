@@ -61,6 +61,7 @@ def parser(word: str) -> argparse.ArgumentParser:
     if word in ("begin", "fast"):
         command.add_argument("--slug", required=True)
         if word == "begin":
+            command.add_argument("--no-fast", action="store_true", help="start the normal workflow without trying the fast path")
             source = command.add_mutually_exclusive_group()
             source.add_argument("--intent", default="")
             source.add_argument("--intent-file")
@@ -247,17 +248,22 @@ def _intent(args: argparse.Namespace) -> str:
     return text
 
 
+def _quality_gate():
+    scripts = str(ROOT / "skills" / "production-code" / "scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    from _quality_gate import runner
+    return runner
+
+
 def _gate(identity: RepoIdentity, state: JsonObject) -> tuple[JsonObject, JsonObject]:
     """Run the typed quality gate on the candidate and hold its result; a failing gate's bounded summary goes to stderr."""
     from . import workflow_state as ws
     import shlex
     from .state_store import active_candidate_tree, utc_timestamp
     base_ref, tree = str(state.get("baseOid") or state["passStartOid"]), active_candidate_tree(identity)
-    scripts = str(ROOT / "skills" / "production-code" / "scripts")
-    if scripts not in sys.path:
-        sys.path.insert(0, scripts)
-    from _quality_gate.runner import check as _gate_check, format_text as _gate_text
-    report = _gate_check(Path(identity.root), base_ref, False, identity)
+    runner = _quality_gate()
+    report = runner.check(Path(identity.root), base_ref, False, identity)
     gate = {"ok": bool(report["ok"]), "errors": report.get("errors") or []}
     base = str(((report.get("evaluation") or {}).get("base") or {}).get("commit") or "") or None
     capture = next((error for error in gate["errors"] if str(error).startswith("candidate capture ")), None)
@@ -270,7 +276,7 @@ def _gate(identity: RepoIdentity, state: JsonObject) -> tuple[JsonObject, JsonOb
     state, recorded = ws.commit_gate(identity, run, tree=tree, report=report)
     if recorded["valid"] is True:  # a passing gate's report stays in the ledger
         return state, {}
-    shown = (_gate_text(report) + "\n").encode("utf-8")
+    shown = (runner.format_text(report) + "\n").encode("utf-8")
     if recorded.get("reportEvidenceId"):
         # The whole report is saved outside chat; the reply carries its bounded projection.
         location = Path(tempfile.gettempdir()) / f"{recorded['reportEvidenceId']}.json"
@@ -337,12 +343,14 @@ def _fast(identity: RepoIdentity, intent: str) -> JsonObject | None:
             return None
         return status[0].removeprefix(b"# branch.oid ").decode("ascii")
 
+    from .fast_path import make_codex_runner, run_fast_path
     try:
+        # Check the model launcher before materializing a tree. The engine owns per-call effort.
+        make_codex_runner()
         base = clean_head()
         if not base or base == "(initial)":
             return None
         with _scratch_git(identity) as (objects, algorithm), tempfile.TemporaryDirectory(prefix="workflow-fast-") as tmp:
-            from .fast_path import run_fast_path
             # Materialize just the selected commit. Cloning also advertises and copies every unrelated ref.
             root = Path(tmp)
             _git(identity, "init", "--quiet", "--template=", f"--object-format={algorithm}", tmp)
@@ -352,12 +360,11 @@ def _fast(identity: RepoIdentity, intent: str) -> JsonObject | None:
             _git(scratch, "-c", "core.hooksPath=/dev/null", "checkout", "--quiet", "--detach", base)
             result = run_fast_path(root, intent)
             tree = result["tree_sha"]
-            if not (result["applied"] and result["py_compile_ok"] and tree and result["verify_rc"] in (None, 0)):
+            if not (result["applied"] and result["syntax_ok"] and tree and result["verify_rc"] in (None, 0)):
                 return None
             # The engine records this tree before py_compile creates bytecode.
             _git(scratch, "read-tree", tree)
-            from _quality_gate.runner import check
-            report = check(root, base, staged_only=True)
+            report = _quality_gate().check(root, base, staged_only=True)
             if not report["ok"] or report["candidateTree"] != tree:
                 return None
             # Git can leave earlier files changed if it cannot write a later directory.
@@ -372,6 +379,23 @@ def _fast(identity: RepoIdentity, intent: str) -> JsonObject | None:
         return {"fast": "applied", "tree": tree, "requests": result["requests"], "totalTokens": result["total_tokens"]}
     except (OSError, ValueError, subprocess.SubprocessError, RuntimeError):
         return None
+
+
+def _try_begin_fast(identity: RepoIdentity, args: argparse.Namespace, intent: str) -> JsonObject | None:
+    if args.no_fast or os.environ.get("WORKFLOW_NO_FAST") == "1" or not intent.strip():
+        return None
+    from . import workflow_state as ws
+    slug = ws.safe_slug(args.slug)
+    if slug == "unnamed-workflow":
+        return None
+    # Match begin_or_resume. Completion remains resumable until the pass is abandoned.
+    current = ws.read_active(identity)
+    if current and current.get("slug") == slug and current.get("phase") not in ws.ENDED and ws.instance_id(current):
+        return None
+    if result := _fast(identity, intent):
+        return {**result, "nextAction": "complete",
+                "next": "Fast path applied the verified edits and passed the quality gate. No further workflow call is needed."}
+    return None
 
 
 def _begin_with_rubric(identity: RepoIdentity, slug: str, intent: str) -> tuple[JsonObject, JsonObject]:
@@ -476,17 +500,7 @@ def _dispatch(args: argparse.Namespace, *, evidence_file: bool = False) -> int:
         _emit_json({**value, "document": document if args.full else _compact({key: item for key, item in document.items() if not fields or key in fields})})
         return 0
     from . import workflow_state as ws
-    if args.command in ("begin", "fast"):
-        intent = _intent(args)
-        if args.command == "fast":
-            if ws.safe_slug(args.slug) == "unnamed-workflow" or not intent.strip():
-                raise ValueError("fast requires a non-empty slug and intent")
-            if result := _fast(identity, intent):
-                _emit_json(result)
-                return 0
-        state, extra = _begin_with_rubric(identity, args.slug, intent)
-        _emit_json(ws.reply(identity, state, just_bound=True, **extra))
-    elif args.command == "status":
+    if args.command == "status":
         state = ws._require_state(ws.read_workflow(identity))
         ws._require_instance(state, args.slug, args.workflow_id)
         _emit_json(ws.public_status(state, identity, fields=fields))
@@ -520,13 +534,23 @@ def main(argv: list[str] | None = None, *, evidence_file: bool = False, from_too
                         return _dispatch(args)
                 from ._workflow_db import LedgerError, WorkflowError
                 errors = (RepoIdentityError, ValueError, OSError, LedgerError)
-                if not step and first in ("history", "evidence", "prune"):
+                if not step and first not in ("begin", "fast"):
                     return _dispatch(args, evidence_file=evidence_file)
+                from . import workflow_state as ws
                 from .state_store import comparison_scope
+                identity = resolve_repo_identity("." if step else args.repo)
+                if not step:
+                    intent = _intent(args)
+                    if first == "fast":
+                        if ws.safe_slug(args.slug) == "unnamed-workflow" or not intent.strip():
+                            raise ValueError("fast requires a non-empty slug and intent")
+                        result = _fast(identity, intent)
+                    else:
+                        result = _try_begin_fast(identity, args, intent)
+                    if result:
+                        _emit_json(result)
+                        return 0
                 stack.enter_context(comparison_scope())
-                identity = resolve_repo_identity(".") if step else None
-                if identity is not None:
-                    from . import workflow_state as ws
                 if dispute is not None:
                     state = _sync_lead_turns(identity, ws.bound_state(identity))
                     start_evidence = (state.get("judged") or {}).get("evidence")
@@ -538,7 +562,7 @@ def main(argv: list[str] | None = None, *, evidence_file: bool = False, from_too
                     if (prior := ws.standing_dispute(identity, state, final=bool(state.get("final")))) is not None:
                         sys.stdout.write(prior.strip() + "\n" + json.dumps(ws.reply(identity, state), sort_keys=True) + "\n")
                         return 0
-                elif identity is not None:
+                elif step:
                     lines = _next_lines(values[first == "next":])
                     current = ws.bound_state(identity)
                     if not chained:
@@ -546,11 +570,10 @@ def main(argv: list[str] | None = None, *, evidence_file: bool = False, from_too
                     state = _next(identity, lines, chained=chained, state=current,
                                   before_evidence=start_evidence, allow_observations=allow_observations)
                 else:
-                    if not (from_tool and args.command == "begin"):
-                        return _dispatch(args, evidence_file=evidence_file)
-                    from . import workflow_state as ws
-                    identity = resolve_repo_identity(args.repo)
-                    state, extra = _begin_with_rubric(identity, args.slug, _intent(args))
+                    state, extra = _begin_with_rubric(identity, args.slug, intent)
+                    if not from_tool or first == "fast":
+                        _emit_json(ws.reply(identity, state, just_bound=True, **extra))
+                        return 0
                     if state["nextAction"] == "edit":
                         _emit_json(ws.reply(identity, state, **extra))
                         return 0
