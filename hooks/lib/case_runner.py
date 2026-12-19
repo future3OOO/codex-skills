@@ -454,7 +454,7 @@ ctrl=int(sys.argv[1]);share=int(sys.argv[2]);over=0;session=sys.argv[3]
 pid=os.fork()
 if pid==0:
     os.close(ctrl)
-    os.execv(sys.argv[4],sys.argv[4:])
+    os.execvp(sys.argv[4],sys.argv[4:])
 def owned():
     found=[os.getpid()]
     for parent in found:
@@ -511,20 +511,81 @@ def check(signum,frame):
     signal.setitimer(signal.ITIMER_REAL,max(.1,50*(time.monotonic()-started)))
 signal.signal(signal.SIGALRM,check)
 signal.setitimer(signal.ITIMER_REAL,.1)
-cpu=0.;status=None
+cpu=0.;status=None;peak=blocks=0
 while True:
     try: child,result,usage=os.wait4(-1,0)
     except ChildProcessError: break
     cpu+=usage.ru_utime+usage.ru_stime
+    peak=max(peak,usage.ru_maxrss*1024)
+    blocks+=usage.ru_oublock
     if child==pid: status=os.waitstatus_to_exitcode(result)
 signal.setitimer(signal.ITIMER_REAL,0)
-os.write(ctrl,b"[%r,%d]\\n"%(cpu,over))
+with open("/proc/self/io") as f:
+    io=dict(line.split() for line in f)
+os.write(ctrl,b"[%r,%d,%d,%d,%s,%s]\\n"%(cpu,over,peak,blocks*512,io["syscw:"].encode(),io["wchar:"].encode()))
 os.close(ctrl)
 if status<0:
     if status!=-signal.SIGKILL: signal.signal(-status,signal.SIG_DFL)
     os.kill(os.getpid(),-status)
 sys.exit(status)
 '''
+
+
+SIZES = ((8, 8), (32, 8), (8, 32))
+_METRICS = ("cpuSeconds", "over", "peakBytes", "blockWriteBytes", "writes", "writeBytes")
+
+
+def usage_fields(lines):
+    return dict(zip(_METRICS, json.loads(lines[-1]) if lines else [None, 0]))
+
+
+def stored(root):
+    import stat
+    files = {}
+    for folder, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if d != ".git"]
+        for name in names:
+            path = Path(folder) / name
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode):
+                files[str(path)] = (info.st_size, info.st_mtime_ns, info.st_ino, info.st_ctime_ns)
+    return files
+
+
+def storage(before, after, initial):
+    count = written = retained = 0
+    for path, entry in after.items():
+        if before.get(path) != entry:
+            count += 1
+            written += entry[0]
+        if initial.get(path) != entry:
+            retained += entry[0]
+    return {"filesWritten": count, "rewrittenBytes": written, "storedBytes": retained}
+
+
+def growth(samples):
+    """Compare independent axes, never a probe's ceiling. Keep the raw observations too."""
+    base, active, unused = samples
+    notes, problems = [], []
+    for axis, larger in (("active", active), ("unused", unused)):
+        same = base["digest"] == larger["digest"]
+        if axis == "unused" and not same:
+            problems.append("unused state changed the preserved output")
+        if base.get("costUnit") != larger.get("costUnit"):
+            problems.append(f"inconsistent {axis} work units")
+        for key in ("cost", "rowsRead", "rowsRewritten", "setup", "deferred", "filesWritten",
+                    "rewrittenBytes", "storedBytes", "writes", "writeBytes", "blockWriteBytes",
+                    "cpuSeconds", "seconds", "peakBytes"):
+            if (key in base) != (key in larger):
+                problems.append(f"missing {axis} {key}")
+            if key not in base or key not in larger or larger[key] <= base[key]:
+                continue
+            note = f"{axis} 8→32 {key} {base[key]}→{larger[key]} output={'equal' if same else 'changed'}"
+            notes.append(note)
+            if same and key in ("cost", "rowsRead", "rowsRewritten", "setup", "deferred",
+                                "filesWritten", "rewrittenBytes", "storedBytes"):
+                problems.append(note)
+    return notes, problems
 
 
 def _difference(expected: object, actual: object, path: str = "result") -> str | None:
@@ -578,6 +639,16 @@ def _protocol(raw: bytes, stderr: bytes) -> JsonObject:
                     fields["costUnit"] = matched[2].decode("ascii")
         except ValueError:
             fields["protocolError"] = f"invalid WORKFLOW_{field.upper()}"
+    for key, name in (("rowsRead", b"WORKFLOW_ROWS_READ="), ("rowsRewritten", b"WORKFLOW_ROWS_REWRITTEN="),
+                      ("setup", b"WORKFLOW_SETUP="), ("deferred", b"WORKFLOW_DEFERRED=")):
+        value = _printed(raw, name)
+        if value is None and (value := _printed(stderr, name)) is None:
+            continue
+        if (len(value) <= 20 and value.isdigit()
+                and sum(s.count(b"\n" + name) + s.startswith(name) for s in (raw, stderr)) == 1):
+            fields[key] = int(value)
+        else:
+            fields["protocolError"] = f"invalid {name.decode()}"
     return fields
 
 
@@ -655,6 +726,7 @@ def _execute_case(identity: RepoIdentity, root: Path, command: list[str], timeou
             runtime_upper.mkdir()
             runtime_work.mkdir()
             binding.extend(("--overlay-src", str(runtime), "--overlay", str(runtime_upper), str(runtime_work), str(runtime)))
+        baseline = stored(root) if "WORKFLOW_ACTIVE" in environment else None
         ctrl_r, ctrl_w = os.pipe()
         os.set_blocking(ctrl_r, False)
         buf, saw_session = bytearray(), False
@@ -688,16 +760,25 @@ def _execute_case(identity: RepoIdentity, root: Path, command: list[str], timeou
             drain()
             os.close(ctrl_r)
         lines = [line for line in buf.splitlines() if line and line != b"S"]
-        cpu = json.loads(lines[-1]) if lines else [None, 0]
+        arm.update(usage_fields(lines))
         output = join_streams(raw, err)
-        arm.update(cpuSeconds=cpu[0], output=_tail(output)[-OUTPUT_KEPT:])
+        arm["output"] = _tail(output)[-OUTPUT_KEPT:]
+        if baseline is not None:
+            after = stored(root)
+            after.update(stored(private_tmp))
+            for index in range(len(runtimes)):
+                after.update(stored(base / f"runtime-{index}"))
+            arm.update(storage(baseline, after, baseline))
+            if "result" in arm:
+                result = json.dumps(arm["result"], sort_keys=True).encode()
+                arm.update(digest=hashlib.sha256(result).hexdigest(), outputBytes=len(result))
         if head:
             arm["observation"] = output[:1600].decode("utf-8", "replace")
         elif len(output) > OUTPUT_KEPT:  # the retained tail can omit project counts
             arm["observation"] = native_output(output)
-        if cpu[1]:
+        if over := arm.pop("over"):
             arm["outcome"] = "incomplete"
-            arm["error"] = f"memory: the run held {cpu[1] >> 20} MB over its {memory >> 20} MB share"
+            arm["error"] = f"memory: the run held {over >> 20} MB over its {memory >> 20} MB share"
         if saw_session:
             arm["session"] = True
         if (output or head) and (cache_root := (_EXECUTION.get() or {}).get("cache_root")) is not None:  # a compact package names it
@@ -1013,6 +1094,9 @@ def _cost(rows: list[JsonObject]) -> JsonObject:
         else:
             suffix = ""
         summary = f"original {_format_count(pair[0], units[0])}, now {_format_count(pair[1], units[1])}" + suffix
+        for side in ("original", "candidate"):
+            if notes := row.get(side + "Growth"):
+                summary += f"; {side}: " + "; ".join(notes)
         return f"{row['command']}: {summary}" if len(measured) > 1 else summary
     return {"line": "; ".join(map(format_row, measured))}
 
@@ -1058,7 +1142,8 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
     scope, versions = _EXECUTION.get(), tuple(dict.fromkeys((original, tree)))
     approved_owners = case_owners(identity, floor_folder)
     folder, errors, probes, manifest = read_folder(identity, versions, floor_folder=approved_owners, extra=extra)
-    rows = [{"kind": kind, "command": command} for kind, command in manifest]
+    rows = [{"kind": kind, "command": command, "size": size} for kind, command in manifest
+            for size in (SIZES if kind == "floor" else (None,))]
     document = {"original": original, "tree": tree, "folder": folder, "errors": errors, "rows": rows}
     # what a run rests on in its checkout: the version, and each probe file beside it
     if errors:
@@ -1077,7 +1162,7 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
     if cache is not None and "cache_root" not in scope:  # this pass's kept trees, held under its lock
         scope["resources"].enter_context(_flock(secure_dir(cache).with_suffix(".lock")))
         scope.update(cache_root=cache, finish=_finish_kept_trees, kept={})
-    known = {arm["key"]: arm for row in previous for arm in row.get("arms", ())}
+    known = {arm["key"]: arm for row in previous for sample in row.get("samples", (row,)) for arm in sample.get("arms", ())}
     previous_commands = {row["command"]: row for row in previous if "command" in row and row.get("kind") != "observe"}
     previous_layouts = {}
     kept_runs = cache / "interrupted.json" if cache is not None else None
@@ -1099,6 +1184,10 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
             row_laid = unit_laid[owner_folder] if isolated else laid
         try:
             words, environment = probe_command(identity, ["/bin/sh", "-c", row["command"]] if is_observe else row["command"])
+            if row["size"]:
+                active, unused = map(str, row["size"])
+                environment = dict(environment, WORKFLOW_ACTIVE=active, WORKFLOW_UNUSED=unused)
+                words = [word.replace("{active}", active).replace("{unused}", unused) for word in words]
             row["named"] = not is_observe and bool(_named_probes(identity, words, row_probes))
             if row["kind"] == "change" and not row["named"]:
                 raise Unstartable(NAMES_NONE)
@@ -1107,7 +1196,10 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
             row.update(verdict="fail", version="original", why=str(exc))
             continue
         def arm_key(base: str) -> str:
-            return hashlib.sha256(json.dumps([base, words, MAX_CASE_SECONDS, rests]).encode()).hexdigest()
+            parts = [base, words, MAX_CASE_SECONDS, rests]
+            if row["size"]:
+                parts.append(row["size"])
+            return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
         row["keys"] = [arm_key(row_laid[version]) for version in (original, tree)]
         for key, version in zip(row["keys"], (original, tree)):
             if key in pending:
@@ -1145,11 +1237,11 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
                 scope["memory"] = _memory_available() // min(len(cpus), 8)
             _require_overlay(_executable(identity, "bwrap", environment))
             alone[key] = partial(_after, scope["first"].get(row_laid[version]) if state["wait"] else None, identity, state, words,
-                                 MAX_CASE_SECONDS, environment, scope["cancel"], first=row_laid[version] not in scope["first"],
+                                 MAX_CASE_SECONDS, environment, scope["cancel"], first=not row["size"] and row_laid[version] not in scope["first"],
                                  scope=scope, profile_tools=profile_tools)
             pending[key] = scope["pool"].submit(alone[key], scope["memory"], tuple(scope["objects"].items()))
             pending_folders[key] = row_folder
-            if state["wait"]:
+            if state["wait"] and not row["size"]:
                 scope["first"].setdefault(row_laid[version], pending[key])
     for key, execute in alone.items():  # a run that did not finish beside others, or for memory, runs once more alone
         result = pending[key].result()
@@ -1165,6 +1257,46 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
             row["kind"] = "kept" if arms[0]["outcome"] == "passed" else "change"
         row.update(arms=arms, **({"verdict": "fail", "version": "original", "why": NAMES_NONE} if row["kind"] == "change" and not named
                                  else verdict(row["kind"], *arms)))
+    grouped = []
+    stream = iter(rows)
+    for row in stream:
+        if not row["size"]:
+            row.pop("size")
+            grouped.append(row)
+            continue
+        samples = [row, next(stream), next(stream)]
+        combined = dict(row, samples=samples)
+        grouped.append(combined)
+        failure = next((s for s in samples if s["verdict"] != "pass"), None)
+        if failure:
+            combined.update(failure)
+        if any(len(s.get("arms", ())) != 2 for s in samples):
+            continue
+        for index, side in enumerate(("original", "candidate")):
+            runs = [s["arms"][index] for s in samples]
+            if any(not r.get("digest") or r.get("result") in (None, "", [], {}) or "cost" not in r
+                   or not r.get("peakBytes") or r.get("cpuSeconds") is None for r in runs):
+                if not failure:
+                    combined.update(verdict="fail", version=side, why="missing floor result, work count or rusage at both sizes")
+                break
+            notes, problems = growth(runs)
+            combined[side + "Growth"] = notes
+            if failure:
+                continue
+            if not index:
+                problems = [p for p in problems if "8→32" not in p]
+            else:
+                for sample in samples:
+                    left, right = sample["arms"]
+                    if left["digest"] != right["digest"]:
+                        problems.append(f"preserved output differs at {sample['size']}")
+                    if left.get("costUnit") != right.get("costUnit") or any(
+                            k in left and k not in right for k in ("rowsRead", "rowsRewritten", "setup", "deferred")):
+                        problems.append(f"incomparable work at {sample['size']}")
+            if problems:
+                combined.update(verdict="fail", version=side, why="unexplained growth: " + "; ".join(problems))
+                failure = combined
+    rows[:] = grouped
     cost = _cost(rows)
     returned[0] = True
     if interrupted:  # this judgment's rows are now the newest runs; an older stopped run must never outrank them

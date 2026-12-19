@@ -76,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
         max_total_lines=args.max_lines,
     )
     print(json.dumps(result, indent=2))
-    ok = bool(result["applied"]) and bool(result["syntax_ok"]) and result["verify_rc"] in (None, 0)
+    ok = not result.get("failure_stage") and result["applied"] and result["syntax_ok"] and result["verify_rc"] in (None, 0)
     return 0 if ok else 1
 
 

@@ -767,7 +767,9 @@ CHANNELS = (
 
 def _arm_observation(arm: JsonObject, passed: bool, *, observe: bool = False) -> JsonObject:
     """Existing per-command observation from one executed arm, shared across lead, looks and disputes without re-running."""
-    keys = ("cost", "costUnit", "cpuSeconds", "seconds", "log", *(("exitCode",) if observe else ()))
+    keys = ("cost", "costUnit", "cpuSeconds", "seconds", "peakBytes", "writes", "writeBytes", "blockWriteBytes",
+            "filesWritten", "rewrittenBytes", "storedBytes", "rowsRead", "rowsRewritten", "setup", "deferred",
+            "digest", "log", *(("exitCode",) if observe else ()))
     view = {key: arm[key] for key in keys if arm.get(key) is not None}
     native = arm["observation"] if "observation" in arm else native_output((arm.get("output") or "").encode("utf-8"))
     if native or observe:
@@ -779,9 +781,12 @@ def _arm_observation(arm: JsonObject, passed: bool, *, observe: bool = False) ->
 
 
 def _probe_views(rows: list[JsonObject]) -> list[JsonObject]:
-    return [{"probe": f"{row['kind']}: {row['command']}", **{key: row[key] for key in ("verdict", "version", "why") if key in row},
+    return [{"probe": f"{row['kind']}: {row['command']}",
+             **{key: row[key] for key in ("verdict", "version", "why", "originalGrowth", "candidateGrowth") if key in row},
+             **({"active": sample["size"][0], "unused": sample["size"][1]} if sample.get("size") else {}),
              **{side: _arm_observation(arm, row["verdict"] == "pass", observe=row.get("kind") == "observe")
-                for side, arm in zip(("original", "candidate"), row.get("arms", ()))}} for row in rows]
+                for side, arm in zip(("original", "candidate"), sample.get("arms", ()))}}
+            for row in rows for sample in row.get("samples", (row,))]
 
 
 def _factor_log_dir(views: list[JsonObject]) -> tuple[list[JsonObject], str | None]:

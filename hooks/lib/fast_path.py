@@ -51,7 +51,7 @@ _STRIP_ENV_KEYS = (
     "CODEX_ADVISOR_ACTIVE",
 )
 _TOOL_CALL_TYPES = ("function_call", "custom_tool_call", "local_shell_call", "web_search_call")
-_SOURCE_EXTS = (".py", ".go", ".js", ".ts", ".tsx", ".jsx", ".mjs", ".cjs", ".rs")
+_SOURCE_EXTS = (".py", ".go", ".js", ".ts", ".tsx", ".jsx", ".mjs", ".cjs", ".rs", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".java", ".rb", ".cs", ".swift", ".kt")
 _EXCLUDED_DIRS = frozenset({
     "vendor", "node_modules", "__pycache__", "target", "dist", "build",
     "third_party", "testdata", "fixtures",
@@ -59,7 +59,7 @@ _EXCLUDED_DIRS = frozenset({
 _TASK_TOKEN_RE = re.compile(r"[A-Za-z0-9_./-]{3,}")
 _DIFF_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _OUTLINE_SPAN_RE = re.compile(r"^(\s*)(.+?)\s+(\d+)-(\d+)$")
-_PROFILE_SITE_RE = re.compile(r"([A-Za-z0-9_./\\-]+\.(?:py|go|js|ts|tsx|jsx|mjs|cjs|rs)):(\d+)")
+_PROFILE_SITE_RE = re.compile(r"([A-Za-z0-9_./\\-]+\.[A-Za-z0-9_]+):(\d+)")
 _GO_TEST_FUNC_RE = re.compile(r"^func\s+(Test[A-Za-z0-9_]+)\s*\(")
 
 _GO_FUNC_RE = re.compile(r"^func\s+(\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\(([^)]*)\)")
@@ -94,18 +94,17 @@ SELECTOR_PREAMBLE = (
     "affected test methods (target <= 800 lines total unless truly necessary), skipping unrelated "
     "callers, helpers, or surrounding boilerplate—never skip directly affected test methods. "
     "Select callers, owners and inputs exposing scale and change.\n"
-    "For a runtime change to an operation with a repository-local Python entry point, append one read-only "
-    "workload that exercises the requested behavior through its real caller. Omit the block for docs, "
-    "configuration or trivial edits, or with no such entry point.\n"
+    "For runtime work append the real deterministic caller in the repository's own toolchain, including "
+    "its interpreter if needed. Omit build if unnecessary. No shell, network, generated harness or thresholds.\n"
     "<<<PROFILE_CMD\n"
-    '{"argv":["relative/cli.py","subcommand","arg"]}\n'
+    '{"build":["go","build","-o","app","./cmd/app"],"argv":["./app","query","a","{active}"],'
+    '"warm":["./app","query","b","{active}"],"edit_file":"data/input.txt","unused_file":"data/other.txt"}\n'
     "<<<END_PROFILE_CMD\n"
-    "Use the task's actual arguments and inputs when provided. Use a script or [-m, dotted.module, ...], "
-    "no shell or interpreter prefix. Follow the CLI outline (* marks required options). No network. "
-    "Disable optional external integrations. The current directory is the repository root and HOME is "
-    "/sandbox/home. The engine measures separate cold, repeat and warm invocations, and one more after an "
-    "edit only where it measured saved state: for that, add an edit_file field naming a tracked input from "
-    "the outline whose change should affect the next result. Do not generate harness code.\n\n"
+    "Use actual arguments, not the example. warm varies the request; edit_file is a tracked text input "
+    "consumed by argv. Optional edit is [unique old text,new text]. Use {active} for the active input "
+    "size and {unused} for unrelated state size where the caller supports them; otherwise unused_file "
+    "names a tracked independent input to replicate beside itself. The runner chooses sizes and phases. "
+    "Use deterministic preserved outputs. Working directory /sandbox/repo, HOME /sandbox/home.\n\n"
 )
 
 WRITER_PREAMBLE = (
@@ -143,7 +142,8 @@ REVIEWER_PREAMBLE = (
     "bugs introduced at any modified or deleted condition, guard, or branch.\n"
     "2. Missing focused boundary coverage in an existing test suite. Never introduce a suite; use throwaway probes instead.\n"
     "{performance}\n"
-    "Repair waste. Missing proof forbids CLEAN.\n\n"
+    "Repair waste. Missing proof forbids CLEAN. Explain scaling by measured required output or work, "
+    "not a passing ceiling. Inspect setup, retained state, rows read or rewritten and deferred work.\n\n"
     "Output protocol (STRICT):\n"
     "- Whenever the change touches parser, lexer, grammar, delimiter, matching, or branch logic, ALWAYS "
     "include a focused throwaway differential probe covering CR (\\r), LF (\\n), tab (\\t), and a valid "
@@ -687,18 +687,24 @@ def _safe_rel_path(raw: str) -> str | None:
 
 
 def _profile_spec(value: object) -> bool:
-    if not isinstance(value, dict) or value.keys() not in ({"argv"}, {"argv", "edit_file"}):
+    commands = {"argv", "warm", "build"}
+    if not isinstance(value, dict) or "argv" not in value or value.keys() - commands - {"edit_file", "unused_file", "edit"}:
         return False
-    if "edit_file" in value and (not isinstance(value["edit_file"], str) or not _safe_rel_path(value["edit_file"])):
-        return False
-    args = value["argv"]
-    if not isinstance(args, list) or not 1 <= len(args) <= 32:
-        return False
-    if any(not isinstance(x, str) or len(x) > 256 or "\0" in x for x in args):
-        return False
-    if args[0] == "-m":
-        return len(args) > 1 and all(part.isidentifier() for part in args[1].split("."))
-    return not args[0].startswith("-") and args[0].endswith(".py") and bool(_safe_rel_path(args[0]))
+    for key in commands & value.keys():
+        args = value[key]
+        if not isinstance(args, list) or not 1 <= len(args) <= 32 or any(
+                not isinstance(x, str) or len(x) > 256 or "\0" in x for x in args):
+            return False
+        executable = args[0].removeprefix("./")
+        if (not executable or not _safe_rel_path(executable) or args[0].startswith("-")
+                or Path(executable).name in {"sh", "bash", "dash", "zsh"}):
+            return False
+    for key in ("edit_file", "unused_file"):
+        if key in value and (not isinstance(value[key], str) or not _safe_rel_path(value[key])):
+            return False
+    edit = value.get("edit")
+    return "edit" not in value or (isinstance(edit, list) and len(edit) == 2 and edit[0] != edit[1]
+            and all(isinstance(x, str) and len(x) <= 256 and "\0" not in x for x in edit) and bool(edit[0]))
 
 
 def parse_selector_reply(text: str) -> tuple[list[tuple[str, int, int]], dict | None, str]:
@@ -740,169 +746,125 @@ def parse_ranges(text: str) -> list[tuple[str, int, int]]:
     return parse_selector_reply(text)[0]
 
 
-# One isolated interpreter per invocation. Keep application output and profiler objects
-# inside the namespace. python -m cProfile would swallow a nonzero SystemExit.
-_PROFILE_STEP = r"""
-import cProfile, json, os, runpy, stat, subprocess, sys, time
-from pathlib import Path
-
-phase, edit, *args = sys.argv[1:]
-laid = os.fsdecode(sys.stdin.buffer.read()).split("\0")
-inputs = dict(zip(laid[::2], map(int, laid[1::2])))
-if phase == "cold":
-    subprocess.run(["git", "init", "-q", "--template="], check=True)
-    subprocess.run(["git", "add", "-f", "."], check=True)
-    subprocess.run(["git", "-c", "user.name=Profile", "-c", "user.email=profile@localhost",
-                    "commit", "-qm", "Candidate"], check=True)
-elif phase == "edit_refresh":
-    with open(edit, "a", encoding="utf-8") as f:
-        f.write("\n# profile refresh\n" if edit.endswith(".py") else "\n")
-    inputs[os.path.abspath(edit)] = os.stat(edit).st_mtime_ns
-
-out = os.dup(1)
-os.dup2(2, 1)
-sys.path.insert(0, os.getcwd())
-profile = cProfile.Profile()
-# Observe the entry main (including a delegated main) without wrapping it or
-# counting work after it returns. PY_UNWIND covers a successful sys.exit.
-marks = []
-monitor = getattr(sys, "monitoring", None)
-def enter(code, offset):
-    global entry
-    if code.co_name == "main":
-        frame = sys._getframe(1)
-        if "__main__" in (frame.f_globals.get("__name__"), (frame.f_back or frame).f_globals.get("__name__")):
-            entry = frame
-            marks.append(sum(e.callcount for e in profile.getstats()))
-            monitor.set_events(4, monitor.events.PY_UNWIND)
-            monitor.set_local_events(4, code, monitor.events.PY_RETURN)
-    return monitor.DISABLE
-def leave(code, offset, result):
-    global entry
-    if sys._getframe(1) is entry:
-        marks.append(sum(e.callcount for e in profile.getstats()))
-        entry = None
-        monitor.set_events(4, 0)
-        monitor.set_local_events(4, code, 0)
-if monitor:
-    monitor.use_tool_id(4, "profile entry")
-    monitor.register_callback(4, monitor.events.PY_START, enter)
-    monitor.register_callback(4, monitor.events.PY_RETURN, leave)
-    monitor.register_callback(4, monitor.events.PY_UNWIND, leave)
-    monitor.set_events(4, monitor.events.PY_START)
-start = time.process_time_ns()
-try:
-    with profile:
-        if args[0] == "-m":
-            sys.argv = args[1:]
-            runpy.run_module(args[1], run_name="__main__", alter_sys=True)
-        else:
-            sys.argv = args
-            sys.path.insert(0, os.path.dirname(os.path.abspath(args[0])))
-            runpy.run_path(args[0], run_name="__main__")
-except SystemExit as exc:
-    if exc.code not in (None, 0):
-        raise
-cpu = (time.process_time_ns() - start) // 1000
-os.chdir("/sandbox/repo")
-entries = profile.getstats()
-sites = []
-for entry in entries:
-    if isinstance(entry.code, str) or not entry.code.co_filename:
-        continue
-    path = os.path.relpath(entry.code.co_filename, "/sandbox/repo")
-    if path.endswith(".py") and not path.startswith("../"):
-        sites.append((round(entry.inlinetime * 1000000), entry.callcount, path, entry.code.co_firstlineno))
-# Count what the operation saved in the shared workspace: files it added or rewrote,
-# not inputs as laid in, Git metadata or interpreter bytecode caches.
-usage = 0
-for folder, dirs, names in os.walk("/sandbox"):
-    dirs[:] = [name for name in dirs if name not in (".git", "__pycache__")]
-    for name in names:
-        path = os.path.join(folder, name)
-        info = os.lstat(path)
-        if stat.S_ISREG(info.st_mode) and inputs.get(path) != info.st_mtime_ns:
-            usage += info.st_size
-os.write(out, json.dumps([sum(e.callcount for e in entries), cpu, usage, sorted(sites, reverse=True)[:5], marks]).encode())
-"""
-
-
 def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], timeout_s: float) -> tuple[str, str]:
-    """Profile the current candidate without exposing the caller's filesystem, environment or network."""
-    deadline = time.monotonic() + min(15, timeout_s)
-    bwrap = shutil.which("bwrap")
-    if not bwrap or not _profile_spec(spec):
-        return "", "automatic profile unavailable or invalid"
+    from hooks.lib.case_runner import SIZES, _CPU_SUPERVISOR, _protocol, growth, storage, stored, usage_fields
+    import hashlib
+    if not _profile_spec(spec) or not (bwrap := shutil.which("bwrap")):
+        return "", "missing sandbox or invalid caller"
     root = Path(repo_root).resolve()
-    args = spec["argv"]
-    edit = _safe_rel_path(spec["edit_file"]) if "edit_file" in spec else ""
+    deadline = time.monotonic() + min(30, timeout_s)
+    rows, problems, notes = {}, [], []
     try:
-        listing = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z"], timeout=deadline - time.monotonic())
-        tracked = set(os.fsdecode(listing).split("\0"))
-        if edit and edit not in tracked:
-            return "", "profile edit must be tracked"
-        if args[0] == "-m":
-            module = args[1].replace(".", "/")
-            entries = {module + ".py", module + "/__main__.py"}
-            run_args = args
+        tracked = set(os.fsdecode(subprocess.check_output(["git", "ls-files", "-z"], cwd=root,
+                      timeout=deadline - time.monotonic())).split("\0")) - {""}
+        argv = spec["argv"]
+        edit = _safe_rel_path(spec.get("edit_file", "")) or next(
+            (p for p in map(_safe_rel_path, reversed(argv[1:])) if p in tracked), None)
+        unused = _safe_rel_path(spec.get("unused_file", ""))
+        if edit not in tracked or unused and (unused not in tracked or unused == edit):
+            return "", "missing independent tracked input for change or scale"
+        for p in (edit, unused):
+            if p and (not (root / p).is_file() or (root / p).resolve() != root / p):
+                return "", "profile inputs must be local regular files"
+        original = (root / edit).read_bytes()
+        if "edit" in spec:
+            old, new = (s.encode() for s in spec["edit"])
+            if original.count(old) != 1:
+                return "", "tracked edit is not unique"
+            changed = original.replace(old, new)
         else:
-            entry = _safe_rel_path(args[0])
-            entries = {entry}
-            run_args = [entry, *args[1:]]
-
-        tracked.update(touched_files)
-        if not any((root / name).is_file() and (root / name).resolve() == root / name
-                   for name in entries if name in tracked):
-            return "", "profile entry and edit must be local regular files"
-        with tempfile.TemporaryDirectory(prefix="fast-profile-") as td:
-            repo = Path(td) / "repo"
-            (Path(td) / "home").mkdir()
-            files = {}
-            for rel in tracked:
-                if time.monotonic() >= deadline:
-                    return "", "automatic profile timed out"
-                src = root / rel
-                if not rel or _safe_rel_path(rel) != rel or not src.is_file() or src.resolve() != src:
-                    continue
-                dest = repo / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy(src, dest)
-                files[rel] = dest.stat().st_mtime_ns
-            if files.keys().isdisjoint(entries) or (edit and edit not in files):
-                return "", "profile entry and edit must be local regular files"
-            if edit:
-                (repo / edit).read_text(encoding="utf-8")
-            manifest = os.fsencode("\0".join(f"/sandbox/repo/{rel}\0{stamp}" for rel, stamp in files.items()))
-            cmd = [bwrap, "--unshare-all", "--new-session", "--die-with-parent", "--ro-bind", "/usr", "/usr",
-                   "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
-                   "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind", td, "/sandbox",
-                   "--chdir", "/sandbox/repo", "--", "/usr/bin/python3", "-I", "-B", "-c", _PROFILE_STEP]
-            rows, main_rows, hotspots = [], [], []
-            for phase in ("cold", "repeat", "warm", "edit_refresh"):
-                start = time.monotonic()
-                proc = subprocess.run(
-                    [*cmd, phase, edit, *run_args], env={"PATH": "/usr/bin:/bin", "HOME": "/sandbox/home", "LC_ALL": "C.UTF-8"},
-                    input=manifest, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=deadline - start,
-                )
-                if proc.returncode:
-                    return "", f"automatic profile {phase} exited {proc.returncode}"
-                calls, cpu, size, sites, marks = json.loads(proc.stdout)
-                if len(marks) == 2:
-                    main_rows.append(f"main {phase} calls={marks[1] - marks[0]:d} startup={marks[0]:d}")
-                if phase == "cold":
-                    cold = calls
-                rows.append(f"{phase} rc=0 calls={calls:d} vs_cold={calls/max(1,cold):.2f} "
-                            f"wall_ms={(time.monotonic()-start)*1000:.1f} cpu_ms={cpu/1000:.1f} store_bytes={size:d}")
-                for us, count, path, line in sites:
-                    if path in files and re.fullmatch(r"[\w./-]+", path):
-                        hotspots.append(f"{phase} {path}:{line:d} {count:d} calls {us:d}us self")
-                if phase == "warm" and not (edit and size):
-                    break
-            return "\n".join(rows + main_rows + hotspots).encode()[:2500].decode("utf-8", "ignore"), ""
-    except subprocess.TimeoutExpired:
-        return "", "automatic profile timed out"
-    except (OSError, subprocess.CalledProcessError, ValueError, TypeError, RecursionError):
-        return "", "automatic profile could not run"
+            changed = original + b"\n"
+        seed_data = (root / unused).read_bytes() if unused else None
+        paths = sorted(tracked | set(touched_files))
+        for request in (argv, spec.get("warm", argv)):
+            if not any("{active}" in arg for arg in request):
+                problems.append("missing independent active-size variation")
+            if not unused and not any("{unused}" in arg for arg in request):
+                problems.append("missing independent unused-state variation")
+        for active, count in SIZES:
+            with tempfile.TemporaryDirectory(prefix="fast-profile-") as td:
+                repo = Path(td) / "repo"
+                (Path(td) / "home").mkdir()
+                for rel in paths:
+                    if time.monotonic() >= deadline:
+                        return "", "measurement timed out laying out tracked inputs"
+                    src = root / rel
+                    if _safe_rel_path(rel) != rel or not src.is_file() or src.resolve() != src:
+                        continue
+                    dest = repo / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dest)
+                if unused:
+                    seed = repo / unused
+                    for i in range(count):
+                        with seed.with_name(f"workflow_{i}_{seed.name}").open("xb") as f:
+                            f.write(seed_data)
+                cmd = [bwrap, "--unshare-all", "--new-session", "--die-with-parent", "--ro-bind", "/usr", "/usr",
+                       "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                       "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind", td, "/sandbox",
+                       "--chdir", "/sandbox/repo", "--"]
+                env = dict(PATH="/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin", HOME="/sandbox/home",
+                           LC_ALL="C.UTF-8", PYTHONDONTWRITEBYTECODE="1", WORKFLOW_ACTIVE=str(active), WORKFLOW_UNUSED=str(count),
+                           GIT_AUTHOR_DATE="2000-01-01T00:00:00Z", GIT_COMMITTER_DATE="2000-01-01T00:00:00Z")
+                def run(args, data=b"", fds=()):
+                    return subprocess.run([*cmd, *args], env=env, input=data, capture_output=True, check=True,
+                                          pass_fds=fds, timeout=deadline - time.monotonic())
+                run(["git", "init", "-q", "--template="])
+                run(["git", "add", "-f", "."])
+                run(["git", "-c", "user.name=Profile", "-c", "user.email=profile@localhost", "commit", "-qm", "Profile"])
+                initial = before = stored(td)
+                phases = (["build"] if "build" in spec else []) + ["cold", "repeat", "warm", "edit_refresh", "deferred"]
+                for phase in phases:
+                    if phase == "edit_refresh":
+                        path = str(repo / edit)
+                        if before.get(path) != initial.get(path):
+                            return "", "caller modified the tracked change input"
+                        run(["python3", "-I", "-S", "-c", "import sys;open(sys.argv[1],'wb').write(sys.stdin.buffer.read())", edit], changed)
+                        before = stored(td)
+                        initial[path] = before[path]
+                    args = spec.get(phase, argv) if phase in ("build", "warm") else argv
+                    args = [s.replace("{active}", str(active)).replace("{unused}", str(count)) for s in args]
+                    if phase == "warm" and args == cold_args:
+                        problems.append("missing varied warm request")
+                    if phase == "cold":
+                        cold_args = args
+                    with tempfile.TemporaryFile() as ctrl:
+                        start = time.monotonic()
+                        proc = run(["python3", "-I", "-S", "-c", _CPU_SUPERVISOR, str(ctrl.fileno()),
+                                    str(1 << 31), "", *args], fds=(ctrl.fileno(),))
+                        elapsed = time.monotonic() - start
+                        ctrl.seek(0)
+                        row = usage_fields(ctrl.read().splitlines())
+                    if row.pop("over") or not row.get("peakBytes"):
+                        return "", f"{phase}: missing rusage or memory limit"
+                    after = stored(td)
+                    row.update(storage(before, after, initial), seconds=round(elapsed, 6))
+                    before = after
+                    fields = _protocol(proc.stdout, proc.stderr)
+                    if "protocolError" in fields:
+                        return "", fields["protocolError"]
+                    declared = "result" in fields
+                    result = fields.pop("result", None)
+                    output = json.dumps(result, sort_keys=True, allow_nan=False).encode() if declared else proc.stdout
+                    if phase != "build" and (not output.strip() or declared and result in (None, "", [], {})):
+                        problems.append(f"{phase}: missing preserved output")
+                    row.update(fields, digest=hashlib.sha256(output).hexdigest(), outputBytes=len(output), declared=declared)
+                    rows.setdefault(phase, []).append(row)
+                for a, b in (("cold", "repeat"), ("edit_refresh", "deferred")):
+                    if rows[a][-1]["digest"] != rows[b][-1]["digest"]:
+                        problems.append(f"unstable output: {a}/{b}")
+                if rows["cold"][-1]["digest"] == rows["edit_refresh"][-1]["digest"]:
+                    problems.append("tracked edit has no demonstrated effect")
+        for phase, samples in rows.items():
+            seen, failed = growth(samples)
+            notes.extend(f"{phase}: {s}" for s in seen)
+            if phase != "build":
+                problems.extend(f"{phase}: {s}" for s in failed)
+        persistent = any(r["filesWritten"] and r["rewrittenBytes"] for p in ("cold", "repeat", "warm") for r in rows[p])
+        return json.dumps(dict(sizes=SIZES, persistent=persistent, phases=rows, growth=notes,
+                               missing=list(dict.fromkeys(problems))), separators=(",", ":")), ""
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, RecursionError) as exc:
+        return "", f"measurement failed: {type(exc).__name__}"
 
 
 def normalize_ranges(
@@ -1613,45 +1575,41 @@ def parse_profile_hotspots(
     return (prod_sites + test_sites)[:max_sites]
 
 
-_COST_PHASES = ("cold", "warm", "edit_refresh")
-
-
-def _phase_counts(profile: str) -> dict[str, int]:
-    return {phase: int(n) for phase, n in re.findall(
-        r"^(cold|repeat|warm|edit_refresh) rc=0 calls=([0-9]+) ", profile, re.MULTILINE
-    )}
+def _evidence_error(baseline: str, candidate: str) -> str:
+    try:
+        base, current = map(json.loads, (baseline, candidate))
+        before, after = base["phases"], current["phases"]
+        from hooks.lib.case_runner import SIZES
+        errors = list(current["missing"])
+        errors.extend("original: " + s for s in base["missing"] if "8→32" not in s)
+        if before.keys() != after.keys() or base["sizes"] != current["sizes"] or tuple(map(tuple, base["sizes"])) != SIZES:
+            return "missing matching caller sequence"
+        for phase in ("cold", "repeat", "warm", "edit_refresh", "deferred"):
+            if len(before[phase]) != len(SIZES) or len(after[phase]) != len(SIZES):
+                return f"missing {phase} scale evidence"
+            for left, right in zip(before[phase], after[phase]):
+                if not left["digest"] or left["digest"] != right["digest"] or left.get("declared") != right.get("declared"):
+                    errors.append(f"{phase}: preserved output differs")
+                for row in (left, right):
+                    if not row.get("peakBytes") or any(row.get(k) is None for k in
+                            ("cpuSeconds", "seconds", "writes", "writeBytes", "filesWritten", "storedBytes", "rewrittenBytes")):
+                        return f"missing {phase} runner observations"
+                if left.get("costUnit") != right.get("costUnit") or any(
+                        k in left and k not in right for k in ("cost", "rowsRead", "rowsRewritten", "setup", "deferred")):
+                    errors.append(f"{phase}: incomparable work")
+        for cold, edit in zip(after["cold"], after["edit_refresh"]):
+            if cold["rewrittenBytes"] or cold.get("rowsRewritten"):
+                for key in ("rowsRewritten", "rewrittenBytes", "filesWritten"):
+                    if cold.get(key, 0) and edit.get(key, 0) >= cold[key]:
+                        errors.append(f"unexplained refresh: {key} {edit[key]} >= cold {cold[key]}")
+        return "; ".join(dict.fromkeys(errors))
+    except (ValueError, KeyError, TypeError):
+        return "missing runner observations"
 
 
 def _profile_delta(baseline: str, candidate: str) -> str:
-    before, after = _phase_counts(baseline), _phase_counts(candidate)
-    if not {"cold", "repeat", "warm"} <= before.keys() & after.keys():
-        return ""
-    rows = ["=== PROFILE DELTA (original -> candidate, calls) ==="]
-    for phase, count in before.items():
-        if phase in after:
-            rows.append(f"{phase} {count} -> {after[phase]} ({after[phase]-count:+d})")
-    if "edit_refresh" not in after:
-        return "\n".join(rows)
-    if 5 * after["edit_refresh"] >= 2 * after["cold"]:
-        rows.append("FULL REBUILD: one edit costs at least 40% of cold.")
-    inside = {phase: int(n) for phase, n in re.findall(r"^main (cold|warm) calls=(\d+) ", candidate, re.MULTILINE)}
-    if len(inside) == 2 and 4 * inside["warm"] >= inside["cold"]:
-        rows.append("WARM HIGH: warm main work is at least 25% of cold main work.")
-    return "\n".join(rows)
-
-
-def _repair_regression(before: str, after: str) -> str:
-    writer, repair = _phase_counts(before), _phase_counts(after)
-    shared = writer.keys() & repair.keys()
-    if not {"cold", "repeat", "warm"} <= shared:
-        return ""
-    phases = _COST_PHASES if "edit_refresh" in shared else ("cold", "warm")
-    for phase in phases:
-        if 10 * repair[phase] > 11 * writer[phase]:
-            return f"{phase} calls regressed from {writer[phase]} to {repair[phase]}"
-    old, new = (sum(counts[p] for p in phases) for counts in (writer, repair))
-    label = "cold, warm and edit" if "edit_refresh" in shared else "cold and warm"
-    return f"total {label} calls regressed from {old} to {new}" if new > old else ""
+    return "=== ORIGINAL (compare corresponding phase and size) ===\n" + baseline + "\n" + (
+        _evidence_error(baseline, candidate) or "Preserved outputs equal; inspect residual growth.")
 
 
 def _hotspot_context(root: Path, profile_output: str, covered: dict[str, list[tuple[int, int]]],
@@ -2091,11 +2049,7 @@ def run_fast_path(
         # Call 1: Tool-less context selector
         sel_prompt = f"{SELECTOR_PREAMBLE}=== TASK ===\n{task.strip()}\n\n=== REPOSITORY OUTLINE ===\n{outline}"
         call1 = selector_runner("selector", sel_prompt, work / "call1")
-        profile_spec, spec_error = None, ""
-        if review and profile_cmd is None:
-            raw_ranges, profile_spec, spec_error = parse_selector_reply(call1.reply)
-        else:
-            raw_ranges = parse_ranges(call1.reply)
+        raw_ranges, profile_spec, spec_error = parse_selector_reply(call1.reply)
         calls: list[CallUsage] = [call1]
 
         extracted = ""
@@ -2142,25 +2096,16 @@ def run_fast_path(
             apply_error = "selector returned no valid path:start-end ranges"
         else:
             try:
-                if profile_spec is None:
-                    extracted, normalized_ranges, truncated_ranges = _select_ranges(root, raw_ranges, max_total_lines)
+                extracted, normalized_ranges, truncated_ranges = _select_ranges(root, raw_ranges, max_total_lines)
+                if profile_spec:
+                    profile_baseline, profile_error = run_auto_profile(root, profile_spec, (), profile_timeout_s)
                 else:
-                    from concurrent.futures import ThreadPoolExecutor
-                    with ThreadPoolExecutor(max_workers=1) as pool:
-                        base = pool.submit(run_auto_profile, root, profile_spec, (), profile_timeout_s)
-                        extracted, normalized_ranges, truncated_ranges = _select_ranges(root, raw_ranges, max_total_lines)
-                        profile_baseline, profile_error = base.result()
+                    profile_error = spec_error or "missing real caller and measurement evidence"
+                if profile_error:
+                    extracted += "\n=== MISSING EVIDENCE ===\n" + profile_error + "\n"
                 if profile_baseline:
                     (work / "profile_baseline.txt").write_text(profile_baseline + "\n", encoding="utf-8")
-                    covered = {}
-                    remaining = max_total_lines
-                    for path, start, end in normalized_ranges:
-                        covered.setdefault(path, []).append((start, end))
-                        remaining -= end - start + 1
-                    extra = _hotspot_context(root, profile_baseline, covered, min(1200, remaining), "ORIGINAL")
                     extracted += "\n=== ORIGINAL RUNTIME PROFILE ===\n" + profile_baseline + "\n"
-                    if extra:
-                        extracted += "\n".join(extra) + "\n"
                 extracted_bytes = len(extracted.encode("utf-8"))
                 (work / "extracted.txt").write_text(extracted, encoding="utf-8")
             except FastPathError as exc:
@@ -2214,29 +2159,25 @@ def run_fast_path(
 
         # Call 3: Fresh tool-less adversarial reviewer & direct structured patcher
         if review and not stage:
-            auto = profile_cmd is None and profile_spec is not None
-            if profile_cmd:
-                profile_before, profile_error = run_profile_cmd(root, profile_cmd, timeout_s=profile_timeout_s)
-            elif auto:
-                profile_before, error = run_auto_profile(root, profile_spec, touched_files, profile_timeout_s)
-                profile_error = profile_error or error
-                profile_after = profile_before
-            elif profile_cmd is None:
-                profile_error = spec_error
-            if profile_before:
-                (work / "profile_before.txt").write_text(profile_before + "\n", encoding="utf-8")
-                profile_hotspots = [f"{p}:{ln}" for p, ln in parse_profile_hotspots(root, profile_before)]
-
             def measure_repair(files: Sequence[str]) -> str:
                 nonlocal profile_error
-                if not auto or not profile_before:
+                if not profile_spec:
                     return ""
-                measured, error = run_auto_profile(root, profile_spec, files, profile_timeout_s)
-                profile_error = profile_error or error
+                measured, failure = run_auto_profile(root, profile_spec, files, profile_timeout_s)
+                profile_error = failure or _evidence_error(profile_baseline, measured)
                 return measured
 
-            review_ctx = build_review_context(root, touched_files, profile_output=profile_before,
-                                              baseline_profile=profile_baseline)
+            profile_after = profile_before = measure_repair(touched_files)
+            if profile_before:
+                (work / "profile_before.txt").write_text(profile_before + "\n", encoding="utf-8")
+            review_ctx = build_review_context(root, touched_files)
+            review_ctx += "\n=== ORIGINAL ===\n" + profile_baseline + "\n=== CANDIDATE ===\n" + profile_before + "\n"
+            if profile_error:
+                review_ctx += "\nMISSING OR FAILED EVIDENCE: " + profile_error + "\n"
+            if profile_cmd:
+                detail, diagnostic = run_profile_cmd(root, profile_cmd, timeout_s=profile_timeout_s)
+                profile_hotspots = [f"{p}:{ln}" for p, ln in parse_profile_hotspots(root, detail)]
+                review_ctx += "\nSupplemental profiler:\n" + detail + diagnostic + "\n"
             (work / "review_context.txt").write_text(review_ctx, encoding="utf-8")
             rev_prompt = f"{REVIEWER_PREAMBLE.format(performance=performance)}=== TASK ===\n{task.strip()}\n\n{review_ctx}"
             call3 = reviewer_runner("reviewer", rev_prompt, work / "call3")
@@ -2257,7 +2198,9 @@ def run_fast_path(
                 if not review_reverted:
                     cleaned_patch = strip_outer_fence(patch_body).strip()
                     if not cleaned_patch or cleaned_patch.upper() == "CLEAN":
-                        review_status = "clean"
+                        if not cleaned_patch:
+                            review_error = "missing reviewer verdict"
+                        review_status = "unverified" if profile_error or review_error else "clean"
                     else:
                         pre_targets = _candidate_patch_targets(patch_body)
                         snap = _snapshot_files(root, list(dict.fromkeys([*touched_files, *pre_targets])))
@@ -2274,7 +2217,7 @@ def run_fast_path(
                                 review_error = str(post_verify["syntax_error"] or post_verify["verify_output"] or "post-review verification failed")
                             else:
                                 measured = measure_repair(combined_touched)
-                                review_error = _repair_regression(profile_before, measured)
+                                review_error = profile_error
                             if review_error:
                                 _restore_snapshot(root, snap)
                                 review_status = "reverted"
@@ -2294,6 +2237,8 @@ def run_fast_path(
                         probe_results = []
                         if not review_error:
                             review_error = f"probe skipped: {exc}"
+                    if len(probe_results) != len(probes):
+                        review_error = review_error or "incomplete differential evidence"
                     failing = [pr for pr in probe_results if not pr.matched]
                     probe_mismatches = len(failing)
                     if failing:
@@ -2321,10 +2266,10 @@ def run_fast_path(
                                     problem = v3b["syntax_error"] or v3b["verify_output"] or "probe repair failed verification"
                                 else:
                                     try:
-                                        rerun = check_probes([f.spec for f in failing])
+                                        rerun = check_probes(probes)
                                         remaining = sum(not pr.matched for pr in rerun)
-                                        if remaining >= len(failing):
-                                            problem = f"probe repair left {remaining}/{len(failing)} mismatches"
+                                        if remaining or len(rerun) != len(probes):
+                                            problem = f"probe repair matched {len(rerun) - remaining}/{len(probes)} probes"
                                     except FastPathError as exc:
                                         problem = str(exc)
                                 if problem is not None:
@@ -2339,11 +2284,11 @@ def run_fast_path(
                                     tree_sha = r3b.tree_sha
                                     verify_res = v3b
 
-            if profile_cmd and review_status == "repaired":
-                profile_after, after_err = run_profile_cmd(root, profile_cmd, timeout_s=profile_timeout_s)
-                profile_error = profile_error or after_err
             if profile_after:
                 (work / "profile_after.txt").write_text(profile_after + "\n", encoding="utf-8")
+            if profile_error or review_error or probe_mismatches and not probe_repaired:
+                stage, error = "evidence", profile_error or review_error or "unresolved differential mismatch"
+                review_status = "unverified"
 
         while quality_gate is not None and not stage:
             try:
@@ -2356,6 +2301,20 @@ def run_fast_path(
             if retried:
                 break
             stage, error = retry()
+            if review and not stage:
+                profile_after = measure_repair(touched_files)
+                (work / "profile_after.txt").write_text(profile_after + "\n", encoding="utf-8")
+                if probes:
+                    try:
+                        results = check_probes(probes)
+                        if len(results) != len(probes) or not all(r.matched for r in results):
+                            review_error = "quality repair failed differential verification"
+                    except FastPathError as exc:
+                        review_error = str(exc) or "missing differential evidence"
+                if profile_error or review_error:
+                    stage, error, review_status = "evidence", profile_error or review_error, "unverified"
+                else:
+                    review_status = "repaired"
 
         wall_s = round(time.monotonic() - t_total, 2)
         result: dict[str, object] = {
