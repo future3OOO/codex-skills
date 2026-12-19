@@ -709,6 +709,16 @@ def run_case(snapshot: RepoIdentity, command: list[str], timeout: float, environ
     return arm, raw, err
 
 
+def project_runtimes(root: Path, tools) -> list[Path]:
+    dependencies = root / "node_modules"
+    runtimes = [dependencies] if dependencies.is_dir() else []
+    for runtime in dict.fromkeys((root / name).parent.parent for name in tools):
+        if (runtime != root and runtime.is_relative_to(root) and ".." not in runtime.parts
+                and runtime not in runtimes and (runtime / "pyvenv.cfg").is_file()):
+            runtimes.append(runtime)
+    return runtimes
+
+
 def _execute_case(identity: RepoIdentity, root: Path, command: list[str], timeout: float, environment: dict[str, str],
                   cancel, memory: int, objects, *, overlay=None, profile_tools: tuple[str, ...] | None = None) -> JsonObject:
     head = profile_tools is not None
@@ -729,12 +739,7 @@ def _execute_case(identity: RepoIdentity, root: Path, command: list[str], timeou
         else:
             binding.extend(("--bind", str(root), identity.root))
         binding.extend(arg for key, value in env.items() if runner_env.get(key) != value for arg in ("--setenv", key, value))
-        dependencies = Path(identity.root) / "node_modules"
-        runtimes = [dependencies] if dependencies.is_dir() else []
-        for runtime in dict.fromkeys(Path(name).parent.parent for name in profile_tools or actual[:1]):
-            if runtime.is_relative_to(identity.root) and (runtime / "pyvenv.cfg").is_file():
-                runtimes.append(runtime)
-        for index, runtime in enumerate(runtimes):
+        for index, runtime in enumerate(project_runtimes(Path(identity.root), profile_tools or actual[:1])):
             runtime_upper = base / f"runtime-{index}"
             runtime_work = base / f"runtime-work-{index}"
             runtime_upper.mkdir()

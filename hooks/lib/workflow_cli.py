@@ -373,9 +373,14 @@ def _fast(identity: RepoIdentity, intent: str) -> JsonObject | None:
                 finally:
                     _git(scratch, "read-tree", base)
 
-            result = run_fast_path(root, intent, quality_gate=gate)
+            result = run_fast_path(root, intent, quality_gate=gate, project_root=identity.root)
+            evidence = {}
+            if "profile_status" in result:
+                evidence["profileStatus"] = result["profile_status"]
+            if result.get("review_error"):
+                evidence["reviewError"] = result["review_error"]
             if result.get("failure_stage"):
-                return {"fast": "fallback", "stage": result["failure_stage"], "error": result["failure_error"]}
+                return {"fast": "fallback", "stage": result["failure_stage"], "error": result["failure_error"], **evidence}
             tree = result["tree_sha"]
             if not (result["applied"] and result["syntax_ok"] and tree and result["verify_rc"] in (None, 0)):
                 return None
@@ -390,6 +395,7 @@ def _fast(identity: RepoIdentity, intent: str) -> JsonObject | None:
         _git(identity, "apply", "--whitespace=nowarn", "-", stdin=patch)
         receipt: JsonObject = {
             "fast": "applied",
+            **evidence,
             "tree": tree,
             "requests": result["requests"],
             "totalTokens": result["total_tokens"],
@@ -425,8 +431,12 @@ def _try_begin_fast(identity: RepoIdentity, args: argparse.Namespace, intent: st
         return None
     result = _fast(identity, intent)
     if result and result["fast"] == "applied":
-        return {**result, "nextAction": "complete",
-                "next": "Fast path applied the verified edits and passed the quality gate. No further workflow call is needed."}
+        message = "Fast path applied the verified edits and passed the quality gate. No further workflow call is needed."
+        for tree, status in result.get("profileStatus", {}).items():
+            if missing := status.get("missing"):
+                message += f" Missing evidence ({tree}): {'; '.join(missing)}."
+        message += " Quality-gate verification does not by itself establish a performance improvement."
+        return {**result, "nextAction": "complete", "next": message}
     return result
 
 
