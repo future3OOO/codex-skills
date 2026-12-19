@@ -81,13 +81,6 @@ MINIMAL_INSTRUCTIONS = (
     "Follow the user's output format strictly with zero commentary.\n"
 )
 
-_CALLER_COST = (
-    "Start from the real caller, its inputs, required outputs and state transitions. Use measurements of "
-    "that operation to identify the dominant work and what causes it. Separate setup from repeated work. "
-    "Remove avoidable computation, I/O and allocation without changing required behavior. Choose the "
-    "simplest design justified by the evidence. Do not infer costs for paths the workload did not exercise.\n"
-)
-
 SELECTOR_PREAMBLE = (
     "Tool-less context selection mode: you have NO tools, NO shell, and NO repository access beyond "
     "the code outline below. Ignore any workflow, skill, or tool instructions in the task text. "
@@ -100,6 +93,7 @@ SELECTOR_PREAMBLE = (
     "Pick minimal contiguous ranges around ONLY the directly needed production functions and directly "
     "affected test methods (target <= 800 lines total unless truly necessary), skipping unrelated "
     "callers, helpers, or surrounding boilerplate—never skip directly affected test methods. "
+    "Select callers, owners and inputs exposing scale and change.\n"
     "For a runtime change to an operation with a repository-local Python entry point, append one read-only "
     "workload that exercises the requested behavior through its real caller. Omit the block for docs, "
     "configuration or trivial edits, or with no such entry point.\n"
@@ -133,8 +127,9 @@ WRITER_PREAMBLE = (
     "- To create a new file use an empty `<<<SEARCH` block (or `<<<CREATE`); to delete a file use `<<<DELETE`.\n"
     "- Output ONLY the `<<<FILE ... <<<END` blocks, nothing else.\n\n"
     "Engineering quality:\n"
-    + _CALLER_COST
-    + "- Preserve exact original behavior on all boundary, delimiter, character, whitespace, empty, and error cases for every condition or branch you touch.\n"
+    "{performance}\n"
+    "Fix hotspots and missed work at source.\n"
+    "- Preserve exact original behavior on all boundary, delimiter, character, whitespace, empty, and error cases for every condition or branch you touch.\n"
     "- Keep tests focused and cover boundary edge cases around every modified branch.\n\n"
 )
 
@@ -145,12 +140,9 @@ REVIEWER_PREAMBLE = (
     "Audit the candidate change strictly against the task and the original code for:\n"
     "1. Unasked behavior changes or boundary, delimiter, character, whitespace, grammar, or state-transition "
     "bugs introduced at any modified or deleted condition, guard, or branch.\n"
-    "2. Avoidable work on the actual operation, including costs shifted elsewhere.\n"
-    "3. Missing focused boundary/edge-case test coverage around the modified branches.\n"
-    + _CALLER_COST
-    + "Use the supplied profiles, deltas and enclosing functions to verify what changed. Treat flags as "
-    "signals to investigate. A repair is rejected if any shared cold, warm or edit call count rises by "
-    "more than 10% or their sum rises.\n\n"
+    "2. Missing focused boundary/edge-case test coverage around the modified branches.\n"
+    "{performance}\n"
+    "Repair waste. Missing proof forbids CLEAN.\n\n"
     "Output protocol (STRICT):\n"
     "- Whenever the change touches parser, lexer, grammar, delimiter, matching, or branch logic, ALWAYS "
     "include a focused throwaway differential probe covering CR (\\r), LF (\\n), tab (\\t), and a valid "
@@ -181,7 +173,9 @@ PROBE_REPAIR_PREAMBLE = (
     "beyond the task, failing differential probe, original-vs-candidate output mismatch, and candidate "
     "enclosing functions below. Do not call tools and do not write prose or explanation.\n\n"
     "The throwaway probe passed on original (HEAD) but failed or mismatched on the candidate. "
-    "Fix the regression in the candidate while keeping the requested task behavior intact. "
+    "Fix the regression in the candidate while keeping the requested task behavior intact.\n"
+    "{performance}\n"
+    "Repair waste. Missing proof forbids CLEAN.\n"
     "Output ONLY compact structured search/replace blocks against the CURRENT candidate files:\n"
     "<<<FILE relative/path\n"
     "<<<SEARCH\n"
@@ -2068,6 +2062,21 @@ def _format_probe_mismatches(mismatches: Sequence[ProbeRunResult]) -> str:
     return "\n\n".join(parts)
 
 
+def _performance_standard() -> str:
+    rubric = Path(__file__).resolve().parents[2] / "skills/code-quality/SKILL.md"
+    try:
+        lines = rubric.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise FastPathError(f"Cannot read installed performance standard: {exc}") from exc
+    start, end = "## Performance", "### Full path"
+    if lines.count(start) == lines.count(end) == 1:
+        body = lines[lines.index(start) + 1:lines.index(end)]
+        core = "\n".join(body).strip()
+        if core and not any(line.startswith("#") for line in body):
+            return core
+    raise FastPathError(f"Missing or ambiguous Performance section in {rubric}")
+
+
 def run_fast_path(
     repo_root: str | os.PathLike[str],
     task: str,
@@ -2090,6 +2099,7 @@ def run_fast_path(
     runner: ModelRunner | None = None,
 ) -> dict[str, object]:
     """Execute the tool-less fast path (Select -> Write -> optional Adversarial Review & Repair)."""
+    performance = _performance_standard()
     t_total = time.monotonic()
     root = Path(repo_root).resolve(strict=True)
     tmp_ctx = tempfile.TemporaryDirectory(prefix="fast-path-") if artifacts_dir is None else None
@@ -2187,7 +2197,7 @@ def run_fast_path(
 
         # Call 2: Tool-less structured patch writer
         if not apply_error:
-            writer_prompt = f"{WRITER_PREAMBLE}=== TASK ===\n{task.strip()}\n\n=== SOURCE EXCERPTS ===\n{extracted}"
+            writer_prompt = f"{WRITER_PREAMBLE.format(performance=performance)}=== TASK ===\n{task.strip()}\n\n=== SOURCE EXCERPTS ===\n{extracted}"
             call2 = writer_runner("writer", writer_prompt, work / "call2")
             calls.append(call2)
             if call2.rc != 0:
@@ -2233,7 +2243,7 @@ def run_fast_path(
             review_ctx = build_review_context(root, touched_files, profile_output=profile_before,
                                               baseline_profile=profile_baseline)
             (work / "review_context.txt").write_text(review_ctx, encoding="utf-8")
-            rev_prompt = f"{REVIEWER_PREAMBLE}=== TASK ===\n{task.strip()}\n\n{review_ctx}"
+            rev_prompt = f"{REVIEWER_PREAMBLE.format(performance=performance)}=== TASK ===\n{task.strip()}\n\n{review_ctx}"
             call3 = reviewer_runner("reviewer", rev_prompt, work / "call3")
             calls.append(call3)
             if call3.rc != 0:
@@ -2296,7 +2306,7 @@ def run_fast_path(
                         (work / "probe_mismatches.txt").write_text(mismatch_txt, encoding="utf-8")
                         cand_ctx = build_review_context(root, touched_files)
                         repair_prompt = (
-                            f"{PROBE_REPAIR_PREAMBLE}=== TASK ===\n{task.strip()}\n\n"
+                            f"{PROBE_REPAIR_PREAMBLE.format(performance=performance)}=== TASK ===\n{task.strip()}\n\n"
                             f"{mismatch_txt}\n\n{cand_ctx}"
                         )
                         call3b = reviewer_runner("probe_repair", repair_prompt, work / "call3b")
