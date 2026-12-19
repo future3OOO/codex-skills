@@ -946,18 +946,28 @@ def restore_floor(identity: RepoIdentity, author_folder: str | CaseOwners | None
         _write_entry(folder_root, "manifest", "100644", updated.encode())
 
 
-def verdict(kind: str, original: JsonObject, tree: JsonObject) -> JsonObject:
+def verdict(kind: str, original: JsonObject, tree: JsonObject, *, require_result: bool = False) -> JsonObject:
     """The one rule. A `change` probe fails on the original and passes on the tree; a `kept` probe passes on both;
     an `observe` or `floor` row passes on the tree (original decides nothing); a printed WORKFLOW_RESULT is
     the same on both, and a `change` probe prints a non-empty one on the original; a run that timed out or was killed
     for memory decides nothing.
     `version` names the side a verdict other than pass comes from: the original's makes a probe unfit for approval."""
-    for version, arm in (("original", original), ("candidate", tree)):
+    result_hint = "print WORKFLOW_RESULT=<JSON> with the non-empty preserved outputs on both versions"
+    arms = (("original", original), ("candidate", tree))
+    for version, arm in arms:
         if arm["outcome"] == "incomplete":
             return {"verdict": "incomplete", "version": version, "why": "did not finish: " + str(arm.get("error") or "it ran past its limit")}
         if arm.get("protocolError"):
-            return {"verdict": "fail", "version": version, "why": "prints an " + arm["protocolError"]}
-    if kind == "change" and ("result" not in original or original["result"] in EMPTY_RESULTS):  # it hides unrun cases
+            why = "prints an " + arm["protocolError"]
+            if require_result and arm["protocolError"] == "invalid WORKFLOW_RESULT":
+                why += ": " + result_hint
+            return {"verdict": "fail", "version": version, "why": why}
+    if require_result:
+        for version, arm in arms:
+            if "result" not in arm or arm["result"] in EMPTY_RESULTS:
+                return {"verdict": "fail", "version": version,
+                        "why": f"prints no or an empty WORKFLOW_RESULT on the {version}: {result_hint}"}
+    elif kind == "change" and ("result" not in original or original["result"] in EMPTY_RESULTS):  # it hides unrun cases
         return {"verdict": "fail", "version": "original",
                 "why": "prints no or an empty WORKFLOW_RESULT on the original: collect every case, print the kept outputs (or the case names) "
                        "before asserting, then report every mismatch together"}
@@ -968,10 +978,10 @@ def verdict(kind: str, original: JsonObject, tree: JsonObject) -> JsonObject:
         return {"verdict": "fail", "version": "candidate", "why": "fails on the candidate"}
     if kind == "observe":
         return {"verdict": "pass"}
-    if ("result" in original) != ("result" in tree):
+    if not require_result and ("result" in original) != ("result" in tree):
         return {"verdict": "fail", "version": "candidate", "why": "WORKFLOW_RESULT is printed on one version only, the "
                 + ("original" if "result" in original else "candidate") + ": print what both versions keep before asserting what changes"}
-    if "result" in original and (found := _difference(original["result"], tree["result"])):
+    if (require_result or "result" in original) and (found := _difference(original["result"], tree["result"])):
         return {"verdict": "fail", "version": "candidate", "why": "WORKFLOW_RESULT differs at " + found}
     if (kind == "floor" and "cost" in original and "cost" in tree
             and str(original.get("costUnit") or "").lower() != str(tree.get("costUnit") or "").lower()):

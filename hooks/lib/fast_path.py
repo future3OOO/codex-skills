@@ -152,7 +152,8 @@ REVIEWER_PREAMBLE = (
     "(HEAD) vs candidate (do NOT include inputs whose behavior the task explicitly asked to change):\n"
     "<<<PROBE_FILE relative/new_temp_probe_path\n"
     "probe source code (must NOT overwrite any existing file)\n"
-    "<<<PROBE_CMD shell command that prints deterministic output and exits 0\n"
+    "<<<PROBE_CMD shell command that prints WORKFLOW_RESULT=<JSON> on one line and exits 0 on both versions; "
+    "the JSON must contain the non-empty, deterministic outputs of all preserved cases\n"
     "<<<END_PROBE\n"
     "- If no genuine defect or avoidable hot-path/incremental waste remains, output literally:\n"
     "CLEAN\n"
@@ -1982,7 +1983,7 @@ def run_differential_probes(
                     tree, c_out, c_err = case_runner.run_case(cand[0], [*cand[1], probe.cmd], timeout_s, cand[2])
                     base, o_out, o_err = pending.result()
                     kind = "change" if base["outcome"] == "failed" else "kept"
-                    decision = case_runner.verdict(kind, base, tree)
+                    decision = case_runner.verdict(kind, base, tree, require_result=True)
                     results.append(ProbeRunResult(
                         spec=probe,
                         orig_rc=base["exitCode"],
