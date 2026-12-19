@@ -13,9 +13,100 @@ diff, contract and concrete proof. The Hard Production Invariants govern proof, 
 
 ## Performance
 
-Drive marginal cost per success to zero. Target 100x faster and cheaper wherever feasible (at least 10x by default, 100x on performance requests). Original = baseline only. Derive theoretical minimum work, bytes and time. Trace caller to bare metal for every avoidable cost. Measure what profiles miss. Charge setup, storage, deferred work, inference, tokens and dollars.
-Delete dominant work first. Rethink architecture, algorithms, representation and execution model. Reuse across lifetimes and update only affected data. Eliminate redundant scans, copies, serialization, I/O, allocations, GC, branches, synchronization and stalls. Pack for caches, batch, parallelize and vectorize. Challenge language, runtime, compiler and hardware.
-Preserve required behavior, security and reliability. Reject regressions, gaming and shifted waste. Measure cold, repeat, varied warm, change and sustained load against minimums, quantify every gap and fix until all remaining work is proven necessary.
+Treat performance, computational efficiency and cost as fundamental architectural requirements. Pursue order-of-magnitude improvements. Target 100x performance gains and drive marginal execution costs towards zero wherever physically and computationally feasible.
+
+Reason from first principles. Disregard conventional performance expectations and establish the theoretical minimum resources required to achieve the intended outcome.
+
+Before optimising, establish:
+
+- What is the absolute minimum work required?
+- What are the theoretical limits of latency, throughput, memory and computational complexity?
+- What is the current measured performance relative to those limits?
+- Where are we paying unnecessary computational, financial or architectural costs?
+- What would the architecture look like if it had to be 100x faster and 100x cheaper?
+- What work could disappear entirely?
+
+### Eliminate Before Optimising
+
+Prioritise improvements in descending order of leverage:
+
+1. Eliminate unnecessary work entirely.
+2. Reduce algorithmic and computational complexity.
+3. Eliminate redundant computation, data movement and storage.
+4. Precompute, reuse, cache or incrementally update results.
+5. Optimise data structures, representation and memory layout.
+6. Exploit concurrency, parallelism, batching and vectorisation.
+7. Optimise runtime, compiler and hardware-level execution.
+8. Apply micro-optimisations to empirically verified bottlenecks.
+
+### Drive Execution Towards Bare Metal
+
+Inspect every layer of the execution path. Challenge the necessity and cost of every abstraction, dependency, allocation, transformation and intermediate operation.
+
+Where applicable, aggressively pursue:
+
+- Zero redundant computation.
+- Zero unnecessary heap allocations and garbage collection.
+- Zero-copy data processing.
+- Zero unnecessary serialisation and deserialisation.
+- Zero unnecessary network and disk I/O.
+- Zero avoidable synchronisation, contention and blocking.
+- Cache-friendly, contiguous and data-oriented memory layouts.
+- SIMD, hardware intrinsics and processor-level parallelism.
+- Branch-efficient execution and compiler optimisation.
+- Constant-time or amortised constant-time operations.
+- Incremental computation over full recomputation.
+- Near-zero marginal infrastructure and inference costs.
+
+Evaluate whether changing the algorithm, representation, execution model, language, runtime or hardware fundamentally changes the performance ceiling.
+
+### Architectural Efficiency
+
+Trace every material cost back to its architectural owner. Resolve inefficiencies at their source. Deepen modules, simplify interfaces, consolidate responsibilities and eliminate unnecessary indirection, orchestration, duplication and ceremony.
+
+Design fast paths around the dominant workload. Keep exceptional complexity outside critical execution paths.
+
+Do not accept existing architecture, frameworks, libraries or industry standards as inherent performance constraints. Require measurable justification for every material layer of overhead.
+
+### Empirical Verification
+
+Benchmark before, during and after optimisation using representative workloads and reproducible conditions.
+
+Measure relevant metrics including:
+
+- End-to-end latency, including p50, p95 and p99.
+- Throughput and scalability.
+- CPU cycles, utilisation and instruction count.
+- Memory footprint, allocations and bandwidth.
+- Cache misses and branch mispredictions.
+- Network, storage and I/O overhead.
+- Computational and financial cost per successful operation.
+
+Distinguish cold-start, warm-state and sustained performance. Apply Amdahl's Law to prioritise improvements with the greatest end-to-end impact.
+
+Reject optimisations that merely relocate costs, manipulate benchmarks or compromise correctness, reliability, security or required functionality.
+
+### Challenge the Performance Ceiling
+
+When incremental improvements produce diminishing returns, zoom out and reconsider the entire problem from first principles.
+
+- Are we optimising an operation that should not exist?
+- Is a fundamentally different algorithm or architecture available?
+- Can we change the representation to make the expensive operation trivial?
+- Can we move computation out of the critical path?
+- Can we eliminate an entire layer of execution?
+- What currently prevents another 10x or 100x improvement?
+- Is that limitation fundamental, architectural or merely assumed?
+
+Pursue structural breakthroughs before accepting incremental gains. Preserve verified improvements and continuously reassess the dominant bottleneck.
+
+Treat 100x improvement as a design target requiring empirical demonstration. Where constrained by fundamental limits, quantify those limits, the remaining achievable headroom and the evidence establishing them.
+
+The fastest operation is the one that never executes.
+The cheapest resource is the one never consumed.
+The simplest architecture is the one that achieves the objective with the least necessary work.
+
+Maximise useful output per CPU cycle, byte, token, dollar and unit of time.
 
 ### Full path
 

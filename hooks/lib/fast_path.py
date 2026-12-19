@@ -19,6 +19,7 @@ import io
 import json
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
@@ -93,13 +94,24 @@ SELECTOR_PREAMBLE = (
     "its interpreter if needed. Omit build if unnecessary. No shell, network, generated harness or thresholds.\n"
     "<<<PROFILE_CMD\n"
     '{"build":["go","build","-o","app","./cmd/app"],"argv":["./app","query","a","{active}"],'
-    '"warm":["./app","query","b","{active}"],"edit_file":"data/input.txt","unused_file":"data/other.txt"}\n'
+    '"warm":["./app","query","b","{active}"],"edit_file":"data/input.txt","unused_file":"data/other.txt",'
+    '"profiler":["time","./app","query","a","{active}"],"profiler_stream":"stderr"}\n'
     "<<<END_PROFILE_CMD\n"
     "Use actual arguments, not the example. warm varies the request; edit_file is a tracked text input "
     "consumed by argv. Optional edit is [unique old text,new text]. Use {active} for the active input "
     "size and {unused} for unrelated state size where the caller supports them; otherwise unused_file "
     "names a tracked independent input to replicate beside itself. The runner chooses sizes and phases. "
-    "Use deterministic preserved outputs. Working directory /sandbox/repo, HOME /sandbox/home.\n\n"
+    "Use deterministic preserved outputs. Working directory /sandbox/repo, HOME /sandbox/home.\n"
+    "In that same JSON object include profiler: one argv array profiling the same operation using "
+    "the repository's native profiler; use an instrumented or timed run only if unavailable. "
+    "Keep argv and warm unchanged. "
+    "The profiler must emit a human-readable report sorted most expensive first, not a raw profile file. "
+    "ISOLATE the report from normal program output: use the operation's own output option where supported "
+    "(e.g. python -m cProfile -s cumtime script.py ... --out /tmp/packet.json), or select a separate "
+    "report stream with \"profiler_stream\":\"stderr\" (default stdout), or use a report-producing command. "
+    "Never put program JSON or other ordinary output on the report stream. Check the operation's "
+    "output flags in the outline. Only the first 32 report rows (4096 bytes maximum) are retained. "
+    "Use the same size placeholders and command restrictions as argv.\n\n"
 )
 
 WRITER_PREAMBLE = (
@@ -624,19 +636,22 @@ def _safe_rel_path(raw: str) -> str | None:
     return "/".join(parts)
 
 
+def _profile_argv(args: object) -> bool:
+    if not isinstance(args, list) or not 1 <= len(args) <= 32 or any(
+            not isinstance(x, str) or len(x) > 256 or "\0" in x for x in args):
+        return False
+    executable = args[0].removeprefix("./")
+    return bool(executable and _safe_rel_path(executable) and not args[0].startswith("-")
+                and Path(executable).name not in {"sh", "bash", "dash", "zsh"})
+
+
 def _profile_spec(value: object) -> bool:
     commands = {"argv", "warm", "build"}
-    if not isinstance(value, dict) or "argv" not in value or value.keys() - commands - {"edit_file", "unused_file", "edit"}:
+    if not isinstance(value, dict) or "argv" not in value or value.keys() - commands - {
+            "edit_file", "unused_file", "edit", "profiler", "profiler_stream"}:
         return False
-    for key in commands & value.keys():
-        args = value[key]
-        if not isinstance(args, list) or not 1 <= len(args) <= 32 or any(
-                not isinstance(x, str) or len(x) > 256 or "\0" in x for x in args):
-            return False
-        executable = args[0].removeprefix("./")
-        if (not executable or not _safe_rel_path(executable) or args[0].startswith("-")
-                or Path(executable).name in {"sh", "bash", "dash", "zsh"}):
-            return False
+    if not all(_profile_argv(value[key]) for key in commands & value.keys()):
+        return False
     for key in ("edit_file", "unused_file"):
         if key in value and (not isinstance(value[key], str) or not _safe_rel_path(value[key])):
             return False
@@ -684,6 +699,36 @@ def parse_ranges(text: str) -> list[tuple[str, int, int]]:
     return parse_selector_reply(text)[0]
 
 
+def _top_profile_rows(cmd, env, stream, deadline) -> str:
+    """Drain the isolated, cost-sorted report under the caller deadline, retaining only its top rows."""
+    if stream not in ("stdout", "stderr") or time.monotonic() >= deadline:
+        return ""
+    output = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    output[stream] = subprocess.PIPE
+    report = bytearray()
+    try:
+        with subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, **output) as proc:
+            pipe = getattr(proc, stream)
+            try:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not select.select([pipe], [], [], remaining)[0]:
+                        return ""
+                    chunk = os.read(pipe.fileno(), 65536)
+                    if not chunk:
+                        break
+                    if len(report) < 4096:
+                        report.extend(chunk[:4096 - len(report)])
+                if proc.wait(timeout=deadline - time.monotonic()):
+                    return ""
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+    return "\n".join(report.decode("utf-8", errors="replace").splitlines()[:32]).strip()
+
+
 def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], timeout_s: float) -> tuple[str, str]:
     from hooks.lib.case_runner import SIZES, compare_work, measure, stored
     if not _profile_spec(spec) or not (bwrap := shutil.which("bwrap")):
@@ -691,6 +736,7 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
     root = Path(repo_root).resolve()
     deadline = time.monotonic() + min(30, timeout_s)
     rows, problems, notes = {}, [], []
+    hotspots = ""
     try:
         tracked = set(os.fsdecode(subprocess.check_output(["git", "ls-files", "-z"], cwd=root,
                       timeout=deadline - time.monotonic())).split("\0")) - {""}
@@ -752,6 +798,12 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
                 run(["git", "-c", "user.name=Profile", "-c", "user.email=profile@localhost", "commit", "-qm", "Profile"])
                 initial = before = stored(td)
                 phases = (["build"] if "build" in spec else []) + ["cold", "repeat", "warm", "edit_refresh", "deferred"]
+                def command(args):
+                    args = [s.replace("{active}", str(active)).replace("{unused}", str(count)) for s in args]
+                    if args[0] in ("c++", "/usr/bin/c++", "/bin/c++"):
+                        args[0] = "g++"
+                    return args
+
                 for phase in phases:
                     if phase == "edit_refresh":
                         path = str(repo / edit)
@@ -760,10 +812,7 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
                         run(["python3", "-I", "-S", "-c", "import sys;open(sys.argv[1],'wb').write(sys.stdin.buffer.read())", edit], changed)
                         before = stored(td)
                         initial[path] = before[path]
-                    args = spec.get(phase, argv) if phase in ("build", "warm") else argv
-                    args = [s.replace("{active}", str(active)).replace("{unused}", str(count)) for s in args]
-                    if args[0] in ("c++", "/usr/bin/c++", "/bin/c++"):
-                        args[0] = "g++"
+                    args = command(spec.get(phase, argv) if phase in ("build", "warm") else argv)
                     if phase == "warm" and args == cold_args:
                         problems.append("missing varied warm request")
                     if phase == "cold":
@@ -777,6 +826,9 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
                         problems.append(f"unstable output: {a}/{b}")
                 if rows["cold"][-1]["digest"] == rows["edit_refresh"][-1]["digest"]:
                     problems.append("tracked edit has no demonstrated effect")
+                if (active, count) == SIZES[-1] and _profile_argv(spec.get("profiler")):
+                    args = command(spec["profiler"])
+                    hotspots = _top_profile_rows([*cmd, *args], env, spec.get("profiler_stream", "stdout"), deadline)
         excess, incomparable = [], []
         for phase, (base, active, unused) in rows.items():
             for axis, sample in (("active", active), ("unused", unused)):
@@ -786,8 +838,11 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
                 else:
                     compare_work(base, sample, label, notes, excess, active=axis == "active")
         persistent = any(r["rewrittenBytes"] for p in ("cold", "repeat", "warm") for r in rows[p])
-        return json.dumps(dict(sizes=SIZES, persistent=persistent, phases=rows, growth=notes,
-                               missing=list(dict.fromkeys(problems)), excess=excess, notComparable=incomparable), separators=(",", ":")), ""
+        result = dict(sizes=SIZES, persistent=persistent, phases=rows, growth=notes,
+                      missing=list(dict.fromkeys(problems)), excess=excess, notComparable=incomparable)
+        if hotspots:
+            result["advisoryHotspots"] = hotspots
+        return json.dumps(result, separators=(",", ":")), ""
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, RecursionError) as exc:
         return "", f"measurement failed: {type(exc).__name__}"
 
@@ -1891,7 +1946,7 @@ def _performance_standard() -> str:
     if lines.count(start) == lines.count(end) == 1:
         body = lines[lines.index(start) + 1:lines.index(end)]
         core = "\n".join(body).strip()
-        if core and not any(line.startswith("#") for line in body):
+        if core and not any(line.startswith("#") and not line.startswith("### ") for line in body):
             return core
     raise FastPathError(f"Missing or ambiguous Performance section in {rubric}")
 
