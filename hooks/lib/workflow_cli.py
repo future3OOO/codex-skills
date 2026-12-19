@@ -358,14 +358,26 @@ def _fast(identity: RepoIdentity, intent: str) -> JsonObject | None:
             (root / ".git/objects/info/alternates").write_bytes(os.fsencode(objects) + b"\n")
             _git(scratch, "config", "core.symlinks", "false")
             _git(scratch, "-c", "core.hooksPath=/dev/null", "checkout", "--quiet", "--detach", base)
-            result = run_fast_path(root, intent)
+            def gate(tree: str) -> str:
+                # Gate exactly the tree captured before verification generated any files.
+                _git(scratch, "read-tree", tree)
+                try:
+                    runner = _quality_gate()
+                    report = runner.check(root, base, staged_only=True)
+                    if not report["ok"]:
+                        formatter = getattr(runner, "format_text", None)
+                        return (formatter and formatter(report)) or json.dumps(report, default=str)
+                    if report["candidateTree"] != tree:
+                        return f"quality gate candidate tree mismatch: expected {tree}, got {report['candidateTree']}"
+                    return ""
+                finally:
+                    _git(scratch, "read-tree", base)
+
+            result = run_fast_path(root, intent, quality_gate=gate)
+            if result.get("failure_stage"):
+                return {"fast": "fallback", "stage": result["failure_stage"], "error": result["failure_error"]}
             tree = result["tree_sha"]
             if not (result["applied"] and result["syntax_ok"] and tree and result["verify_rc"] in (None, 0)):
-                return None
-            # The engine records this tree before py_compile creates bytecode.
-            _git(scratch, "read-tree", tree)
-            report = _quality_gate().check(root, base, staged_only=True)
-            if not report["ok"] or report["candidateTree"] != tree:
                 return None
             # Git can leave earlier files changed if it cannot write a later directory.
             for path in changed_paths(scratch, base, tree):
@@ -411,10 +423,11 @@ def _try_begin_fast(identity: RepoIdentity, args: argparse.Namespace, intent: st
     current = ws.read_active(identity)
     if current and current.get("slug") == slug and current.get("phase") not in ws.ENDED and ws.instance_id(current):
         return None
-    if result := _fast(identity, intent):
+    result = _fast(identity, intent)
+    if result and result["fast"] == "applied":
         return {**result, "nextAction": "complete",
                 "next": "Fast path applied the verified edits and passed the quality gate. No further workflow call is needed."}
-    return None
+    return result
 
 
 def _begin_with_rubric(identity: RepoIdentity, slug: str, intent: str) -> tuple[JsonObject, JsonObject]:
@@ -566,7 +579,7 @@ def main(argv: list[str] | None = None, *, evidence_file: bool = False, from_too
                         result = _fast(identity, intent)
                     else:
                         result = _try_begin_fast(identity, args, intent)
-                    if result:
+                    if result and result["fast"] == "applied":
                         _emit_json(result)
                         return 0
                 stack.enter_context(comparison_scope())
@@ -590,6 +603,8 @@ def main(argv: list[str] | None = None, *, evidence_file: bool = False, from_too
                                   before_evidence=start_evidence, allow_observations=allow_observations)
                 else:
                     state, extra = _begin_with_rubric(identity, args.slug, intent)
+                    if result:
+                        extra["fastFallback"] = result
                     if not from_tool or first == "fast":
                         _emit_json(ws.reply(identity, state, just_bound=True, **extra))
                         return 0

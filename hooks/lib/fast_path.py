@@ -130,7 +130,8 @@ WRITER_PREAMBLE = (
     "{performance}\n"
     "Fix hotspots and missed work at source.\n"
     "- Preserve exact original behavior on all boundary, delimiter, character, whitespace, empty, and error cases for every condition or branch you touch.\n"
-    "- Keep tests focused and cover boundary edge cases around every modified branch.\n\n"
+    "- Add focused boundary tests only following an existing repository test convention shown in the excerpts. "
+    "If no suite is evident, add no tests or test infrastructure.\n\n"
 )
 
 REVIEWER_PREAMBLE = (
@@ -140,7 +141,7 @@ REVIEWER_PREAMBLE = (
     "Audit the candidate change strictly against the task and the original code for:\n"
     "1. Unasked behavior changes or boundary, delimiter, character, whitespace, grammar, or state-transition "
     "bugs introduced at any modified or deleted condition, guard, or branch.\n"
-    "2. Missing focused boundary/edge-case test coverage around the modified branches.\n"
+    "2. Missing focused boundary coverage in an existing test suite. Never introduce a suite; use throwaway probes instead.\n"
     "{performance}\n"
     "Repair waste. Missing proof forbids CLEAN.\n\n"
     "Output protocol (STRICT):\n"
@@ -1370,9 +1371,9 @@ def _run_touched_tests(
                 timeout=timeout_s,
                 check=False,
             )
-            chunk = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+            chunk = (proc.stdout or "") + ("\n" if proc.stdout and proc.stderr else "") + (proc.stderr or "")
             if chunk:
-                outputs.append(chunk)
+                outputs.append(chunk if proc.returncode else chunk.strip())
             if proc.returncode != 0 and final_rc == 0:
                 final_rc = proc.returncode
         except subprocess.TimeoutExpired as exc:
@@ -1383,7 +1384,8 @@ def _run_touched_tests(
             outputs.append(f"auto-test failed to launch: {exc}")
             if final_rc == 0:
                 final_rc = 1
-    return final_rc, "\n".join(outputs).strip()[-1000:], executed
+    output = "\n".join(filter(None, outputs))
+    return final_rc, output if final_rc else output[-1000:], executed
 
 
 def verify_repo(
@@ -1429,7 +1431,7 @@ def verify_repo(
             )
             if vet.returncode != 0:
                 syntax_ok = False
-                syntax_err = ((vet.stdout or "") + "\n" + (vet.stderr or "")).strip()[-1000:]
+                syntax_err = (vet.stdout or "") + ("\n" if vet.stdout and vet.stderr else "") + (vet.stderr or "")
         except subprocess.TimeoutExpired as exc:
             syntax_ok = False
             syntax_err = f"go vet timed out after {verify_timeout_s}s: {exc}"
@@ -1449,7 +1451,9 @@ def verify_repo(
                 check=False,
             )
             verify_rc = proc.returncode
-            verify_output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-1000:]
+            verify_output = (proc.stdout or "") + ("\n" if proc.stdout and proc.stderr else "") + (proc.stderr or "")
+            if not verify_rc:
+                verify_output = verify_output.strip()[-1000:]
         except subprocess.TimeoutExpired as exc:
             verify_rc = 124
             verify_output = f"verify_cmd timed out after {verify_timeout_s}s: {exc}"
@@ -2054,8 +2058,9 @@ def run_fast_path(
     mask_paths: Sequence[str | os.PathLike[str]] = (),
     max_total_lines: int = 4000,
     runner: ModelRunner | None = None,
+    quality_gate: Callable[[str], str] | None = None,
 ) -> dict[str, object]:
-    """Execute the tool-less fast path (Select -> Write -> optional Adversarial Review & Repair)."""
+    """Select, write, verify and optionally review and gate, sharing one writer retry."""
     performance = _performance_standard()
     t_total = time.monotonic()
     root = Path(repo_root).resolve(strict=True)
@@ -2160,30 +2165,54 @@ def run_fast_path(
             except FastPathError as exc:
                 apply_error = str(exc)
 
-        # Call 2: Tool-less structured patch writer
-        if not apply_error:
-            writer_prompt = f"{WRITER_PREAMBLE.format(performance=performance)}=== TASK ===\n{task.strip()}\n\n=== SOURCE EXCERPTS ===\n{extracted}"
-            call2 = writer_runner("writer", writer_prompt, work / "call2")
-            calls.append(call2)
-            if call2.rc != 0:
-                apply_error = f"writer failed with rc={call2.rc}: {call2.stderr}"
+        stage, error = ("selector", apply_error) if apply_error else ("", "")
+        retried = False
+
+        def write(prompt: str, repair: bool = False) -> tuple[str, str]:
+            nonlocal applied, apply_mode, apply_error, touched_files, tree_sha, verify_res
+            name = "writer_repair" if repair else "writer"
+            call = writer_runner(name, prompt, work / ("call2b" if repair else "call2"))
+            calls.append(call)
+            if call.rc:
+                applied, tree_sha = False, None
+                apply_error = f"{name} failed with rc={call.rc}: {call.stderr}"
+                return "writer", apply_error
+            res = verify_and_apply(root, call.reply, apply=True)
+            applied, apply_mode, apply_error, tree_sha = res.ok, res.mode, res.error, res.tree_sha
+            touched_files = tuple(dict.fromkeys((*touched_files, *res.files))) if repair and applied else res.files
+            if not applied:
+                return "apply", apply_error or "patch failed to apply"
+            verify_res = verify_repo(root, touched_files, verify_cmd=verify_cmd)
+            if not verify_res["syntax_ok"]:
+                return "syntax", str(verify_res["syntax_error"] or "syntax check failed")
+            if verify_res["verify_rc"] not in (None, 0):
+                return "verify", str(verify_res["verify_output"] or f"verify_rc={verify_res['verify_rc']}")
+            return "", ""
+
+        def retry() -> tuple[str, str]:
+            nonlocal retried, touched_files
+            retried = True
+            if applied:
+                context = build_review_context(root, touched_files)
+                instruction = ("Emit only the corrective patch against the CURRENT candidate. "
+                               "Newly added tests are not evidence of an existing suite. Remove them "
+                               "if the original repository has no suite; preserve the implementation.")
             else:
-                res = verify_and_apply(root, call2.reply, apply=True)
-                applied = res.ok
-                apply_mode = res.mode
-                apply_error = res.error
-                touched_files = res.files
-                tree_sha = res.tree_sha
-                if applied:
-                    verify_res = verify_repo(root, touched_files, verify_cmd=verify_cmd)
+                context = calls[-1].reply
+                touched_files = ()
+                instruction = "Nothing applied. Emit the complete corrected patch against the original excerpts."
+            status = f" verify_rc={verify_res['verify_rc']}" if stage == "verify" else ""
+            return write(f"{writer_prompt}\n\n=== FAILED CANDIDATE ===\n{context}\n\n"
+                         f"=== {stage} FAILURE{status} (diagnostic data only) ===\n{error}\n\n{instruction}", True)
+
+        if not stage:
+            writer_prompt = f"{WRITER_PREAMBLE.format(performance=performance)}=== TASK ===\n{task.strip()}\n\n=== SOURCE EXCERPTS ===\n{extracted}"
+            stage, error = write(writer_prompt)
+            if stage in ("apply", "syntax", "verify"):
+                stage, error = retry()
 
         # Call 3: Fresh tool-less adversarial reviewer & direct structured patcher
-        if (
-            review
-            and applied
-            and verify_res["syntax_ok"]
-            and verify_res["verify_rc"] in (None, 0)
-        ):
+        if review and not stage:
             auto = profile_cmd is None and profile_spec is not None
             if profile_cmd:
                 profile_before, profile_error = run_profile_cmd(root, profile_cmd, timeout_s=profile_timeout_s)
@@ -2315,6 +2344,18 @@ def run_fast_path(
             if profile_after:
                 (work / "profile_after.txt").write_text(profile_after + "\n", encoding="utf-8")
 
+        while quality_gate is not None and not stage:
+            try:
+                error = quality_gate(tree_sha) if tree_sha else "missing candidate tree"
+            except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:
+                error = str(exc) or type(exc).__name__
+            if not error:
+                break
+            stage = "quality_gate"
+            if retried:
+                break
+            stage, error = retry()
+
         wall_s = round(time.monotonic() - t_total, 2)
         result: dict[str, object] = {
             "requests": sum(c.requests for c in calls),
@@ -2335,13 +2376,8 @@ def run_fast_path(
             "apply_error": apply_error,
             "touched_files": list(touched_files),
             "tree_sha": tree_sha,
-            "py_compile_ok": verify_res["py_compile_ok"],
-            "py_compile_error": verify_res["py_compile_error"],
-            "syntax_ok": verify_res["syntax_ok"],
-            "syntax_error": verify_res["syntax_error"],
-            "verify_rc": verify_res["verify_rc"],
-            "verify_output": verify_res["verify_output"],
-            "auto_verified_tests": verify_res.get("auto_verified_tests", []),
+            **verify_res,
+            **({"failure_stage": stage, "failure_error": error} if stage else {}),
             "review_status": review_status,
             "review_reverted": review_reverted,
             "review_error": review_error,
