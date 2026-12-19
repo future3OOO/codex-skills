@@ -1876,55 +1876,6 @@ def parse_review_reply(text: str, *, max_probes: int = 3) -> tuple[str, list[Pro
     return "".join(outside).strip(), probes
 
 
-def _extract_workflow_result_json(stdout: str) -> tuple[bool, object]:
-    for line in stdout.splitlines():
-        if line.startswith("WORKFLOW_RESULT="):
-            raw = line[len("WORKFLOW_RESULT=") :].strip()
-            try:
-                return True, json.loads(raw)
-            except json.JSONDecodeError:
-                return False, None
-    return False, None
-
-
-def _run_probe_shell(
-    work_dir: Path,
-    cmd: str,
-    *,
-    bwrap_bin: str | None,
-    mask_dir: Path | None,
-    active_masks: Sequence[str],
-    timeout_s: int,
-) -> tuple[int, str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in _STRIP_ENV_KEYS}
-    env["PYTHONPATH"] = str(work_dir) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    if bwrap_bin is not None and mask_dir is not None and active_masks:
-        full_cmd = [bwrap_bin, "--die-with-parent", "--dev-bind", "/", "/"]
-        for masked in active_masks:
-            full_cmd.extend(["--ro-bind", str(mask_dir), masked])
-        full_cmd.extend(["--chdir", str(work_dir), "--", "/bin/sh", "-c", cmd])
-        use_shell = False
-    else:
-        full_cmd = cmd
-        use_shell = True
-    try:
-        proc = subprocess.run(
-            full_cmd,
-            shell=use_shell,
-            cwd=str(work_dir),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
-        return proc.returncode, proc.stdout, proc.stderr
-    except subprocess.TimeoutExpired:
-        return 124, "", f"probe timed out after {timeout_s}s"
-    except OSError as exc:
-        return 1, "", f"probe launch failed: {exc}"
-
-
 def run_differential_probes(
     repo_root: str | os.PathLike[str],
     probes: Sequence[ProbeSpec],
@@ -1935,6 +1886,11 @@ def run_differential_probes(
     """Run throwaway probes on original (HEAD) vs candidate; always cleans up probe files."""
     if not probes:
         return []
+    from concurrent.futures import ThreadPoolExecutor
+    from hooks.lib import case_runner
+    from hooks.lib.command_runner import probe_command
+    from hooks.lib.repo_identity import CanonicalRoot, RepoIdentity, resolve_repo_identity
+
     root = Path(repo_root).resolve(strict=True)
     seen_paths: set[str] = set()
     for probe in probes:
@@ -1976,6 +1932,7 @@ def run_differential_probes(
         mask_dir.mkdir()
         with tarfile.open(fileobj=io.BytesIO(archive.stdout), mode="r:") as tf:
             tf.extractall(orig_dir, filter="tar")
+        del archive
 
         try:
             for probe in probes:
@@ -1995,44 +1952,44 @@ def run_differential_probes(
                 cand_target.write_text(probe.content, encoding="utf-8")
                 created_files.append(cand_target)
 
+            identity = resolve_repo_identity(root)
+            original = RepoIdentity(CanonicalRoot(str(orig_dir)), identity.key)
+            binding = []
+            if bwrap_bin is not None:
+                binding = [bwrap_bin, "--die-with-parent", "--dev-bind", "/", "/"]
+                for masked in active_masks:
+                    binding.extend(["--ro-bind", str(mask_dir), masked])
+
+            def prepare(snapshot):
+                words, env = probe_command(snapshot, ["/bin/sh", "-c"])
+                env = {k: v for k, v in env.items() if k not in _STRIP_ENV_KEYS}
+                if binding:
+                    words = [*binding, "--chdir", snapshot.root, "--", *words]
+                return snapshot, words, env
+
+            def diagnostic(data: bytes, limit: int) -> str:
+                return data[:4 * limit].decode(errors="replace").replace("\r\n", "\n").replace("\r", "\n")[:limit]
+
+            orig, cand = prepare(original), prepare(identity)
             results: list[ProbeRunResult] = []
-            for probe in probes:
-                o_rc, o_out, o_err = _run_probe_shell(
-                    orig_dir, probe.cmd, bwrap_bin=bwrap_bin, mask_dir=mask_dir, active_masks=active_masks, timeout_s=timeout_s
-                )
-                c_rc, c_out, c_err = _run_probe_shell(
-                    root, probe.cmd, bwrap_bin=bwrap_bin, mask_dir=mask_dir, active_masks=active_masks, timeout_s=timeout_s
-                )
-                matched = True
-                reason = ""
-                if o_rc != 0:
-                    reason = f"probe exited {o_rc} on original"
-                elif c_rc != 0:
-                    matched = False
-                    reason = f"probe passed on original (rc=0) but failed on candidate (rc={c_rc})"
-                else:
-                    has_oj, oj = _extract_workflow_result_json(o_out)
-                    has_cj, cj = _extract_workflow_result_json(c_out)
-                    if has_oj and has_cj:
-                        if oj != cj:
-                            matched = False
-                            reason = "WORKFLOW_RESULT JSON mismatch between original and candidate"
-                    elif o_out.strip() != c_out.strip():
-                        matched = False
-                        reason = "stdout mismatch between original and candidate"
-                results.append(
-                    ProbeRunResult(
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                for probe in probes:
+                    pending = pool.submit(case_runner.run_case, orig[0], [*orig[1], probe.cmd], timeout_s, orig[2])
+                    tree, c_out, c_err = case_runner.run_case(cand[0], [*cand[1], probe.cmd], timeout_s, cand[2])
+                    base, o_out, o_err = pending.result()
+                    kind = "change" if base["outcome"] == "failed" else "kept"
+                    decision = case_runner.verdict(kind, base, tree)
+                    results.append(ProbeRunResult(
                         spec=probe,
-                        orig_rc=o_rc,
-                        orig_stdout=o_out[:2000],
-                        orig_stderr=o_err[:1000],
-                        cand_rc=c_rc,
-                        cand_stdout=c_out[:2000],
-                        cand_stderr=c_err[:1000],
-                        matched=matched,
-                        mismatch_reason=reason,
-                    )
-                )
+                        orig_rc=base["exitCode"],
+                        orig_stdout=diagnostic(o_out, 2000),
+                        orig_stderr=diagnostic(o_err, 1000),
+                        cand_rc=tree["exitCode"],
+                        cand_stdout=diagnostic(c_out, 2000),
+                        cand_stderr=diagnostic(c_err, 1000),
+                        matched=decision["verdict"] == "pass",
+                        mismatch_reason="" if decision["verdict"] == "pass" else decision.get("why", ""),
+                    ))
             return results
         finally:
             for fpath in reversed(created_files):
@@ -2164,6 +2121,14 @@ def run_fast_path(
         probe_count = 0
         probe_mismatches = 0
         probe_repaired = False
+        probe_wall_s: list[float] = []
+
+        def check_probes(specs: Sequence[ProbeSpec]) -> list[ProbeRunResult]:
+            started = time.monotonic()
+            try:
+                return run_differential_probes(root, specs, mask_paths=mask_paths)
+            finally:
+                probe_wall_s.append(round(time.monotonic() - started, 6))
 
         if call1.rc != 0:
             apply_error = f"selector failed with rc={call1.rc}: {call1.stderr}"
@@ -2294,7 +2259,7 @@ def run_fast_path(
                 if probes and not review_reverted:
                     probe_count = len(probes)
                     try:
-                        probe_results = run_differential_probes(root, probes, mask_paths=mask_paths)
+                        probe_results = check_probes(probes)
                     except FastPathError as exc:
                         probe_results = []
                         if not review_error:
@@ -2326,7 +2291,7 @@ def run_fast_path(
                                     problem = v3b["syntax_error"] or v3b["verify_output"] or "probe repair failed verification"
                                 else:
                                     try:
-                                        rerun = run_differential_probes(root, [f.spec for f in failing], mask_paths=mask_paths)
+                                        rerun = check_probes([f.spec for f in failing])
                                         remaining = sum(not pr.matched for pr in rerun)
                                         if remaining >= len(failing):
                                             problem = f"probe repair left {remaining}/{len(failing)} mismatches"
@@ -2381,6 +2346,7 @@ def run_fast_path(
             "review_reverted": review_reverted,
             "review_error": review_error,
             "probe_count": probe_count,
+            "probe_wall_s": probe_wall_s,
             "probe_mismatches": probe_mismatches,
             "probe_repaired": probe_repaired,
             "profile_baseline": profile_baseline,

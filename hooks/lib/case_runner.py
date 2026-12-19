@@ -611,6 +611,19 @@ def native_output(output: bytes) -> str:
     return (records if len(notes) > 801 and records else notes).decode("utf-8", "replace").rstrip()
 
 
+def run_case(snapshot: RepoIdentity, command: list[str], timeout: float, environment: dict[str, str],
+             *, cancel=None, pass_fds=(), head=False) -> tuple[JsonObject, bytes, bytes]:
+    """Run a prepared command and interpret its complete streams before bounding diagnostics."""
+    started = time.perf_counter()
+    raw, err, code, timed_out = _run(command, snapshot, timeout, env=environment, cancel=cancel,
+                                     split=True, pass_fds=pass_fds)
+    arm = {"outcome": "incomplete" if timed_out else "passed" if code == 0 else "failed",
+           "exitCode": code, "timedOut": timed_out, "seconds": round(time.perf_counter() - started, 3)}
+    if not head:
+        arm.update(_protocol(raw, err))
+    return arm, raw, err
+
+
 def _execute_case(identity: RepoIdentity, root: Path, command: list[str], timeout: float, environment: dict[str, str],
                   cancel, memory: int, objects, *, overlay=None, profile_tools: tuple[str, ...] | None = None) -> JsonObject:
     head = profile_tools is not None
@@ -642,7 +655,6 @@ def _execute_case(identity: RepoIdentity, root: Path, command: list[str], timeou
             runtime_upper.mkdir()
             runtime_work.mkdir()
             binding.extend(("--overlay-src", str(runtime), "--overlay", str(runtime_upper), str(runtime_work), str(runtime)))
-        started = time.perf_counter()
         ctrl_r, ctrl_w = os.pipe()
         os.set_blocking(ctrl_r, False)
         buf, saw_session = bytearray(), False
@@ -668,24 +680,23 @@ def _execute_case(identity: RepoIdentity, root: Path, command: list[str], timeou
             return spent >= SESSION_SECONDS or not saw_session
         stop = SimpleNamespace(is_set=should_stop)
         try:
-            raw, err, code, timed_out = _run([*binding, "--chdir", identity.root, "--", sys.executable, "-I", "-S", "-c", _CPU_SUPERVISOR,
-                                              str(ctrl_w), str(memory), SESSION_LOG.pattern, *actual],
-                                             snapshot, max(timeout, SESSION_SECONDS), env=runner_env, cancel=stop, split=True, pass_fds=(ctrl_w,))
+            arm, raw, err = run_case(snapshot, [*binding, "--chdir", identity.root, "--", sys.executable, "-I", "-S", "-c",
+                                                _CPU_SUPERVISOR, str(ctrl_w), str(memory), SESSION_LOG.pattern, *actual],
+                                     max(timeout, SESSION_SECONDS), runner_env, cancel=stop, pass_fds=(ctrl_w,), head=head)
         finally:
             os.close(ctrl_w)
             drain()
             os.close(ctrl_r)
         lines = [line for line in buf.splitlines() if line and line != b"S"]
         cpu = json.loads(lines[-1]) if lines else [None, 0]
-        outcome = "incomplete" if timed_out or cpu[1] else "passed" if code == 0 else "failed"
         output = join_streams(raw, err)
-        arm = {"outcome": outcome, "exitCode": code, "timedOut": timed_out, "seconds": round(time.perf_counter() - started, 3),
-               "cpuSeconds": cpu[0], "output": _tail(output)[-OUTPUT_KEPT:], **({} if head else _protocol(raw, err))}
+        arm.update(cpuSeconds=cpu[0], output=_tail(output)[-OUTPUT_KEPT:])
         if head:
             arm["observation"] = output[:1600].decode("utf-8", "replace")
         elif len(output) > OUTPUT_KEPT:  # the retained tail can omit project counts
             arm["observation"] = native_output(output)
         if cpu[1]:
+            arm["outcome"] = "incomplete"
             arm["error"] = f"memory: the run held {cpu[1] >> 20} MB over its {memory >> 20} MB share"
         if saw_session:
             arm["session"] = True
