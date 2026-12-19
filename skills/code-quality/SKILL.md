@@ -19,17 +19,14 @@ Preserve required behavior, security and reliability. Reject regressions, gaming
 
 ### Full path
 
-At preflight measure the real caller, arguments and state from fresh start through steady use. Separate setup, identical and distinct inputs. Vary active and unused state independently at two real scales, checking output size. Set floor: ceilings for total work and growth at required work, strictly below original waste wherever present. Assert exact runtime or boundary counts, never private names, banned calls or timer thresholds. Print one WORKFLOW_COST=<count> per run. Verify latency, throughput, footprint and cost per success separately. Remeasure after repairs. Use repository inputs first. Generate only missing cases. Confirm unused additions leave the original result unchanged. Count process starts and syncs.
+Set floor: ceilings for total work and growth at required work, strictly below original waste wherever present. Assert exact runtime or boundary counts, never private names, banned calls or timer thresholds. Print one WORKFLOW_COST=<count> per run. Vary active and unused state independently at two real scales, checking output size. Confirm unused additions leave the original result unchanged.
 
 A `floor:` probe passes on the candidate (and passes on the original too when no avoidable work remains). Only its author can change it; a lead cannot loosen a floor or argue it away over wording, scope, or probe style without a measurement proving that removing the work costs more. Every cost finding in review is a failing `floor:` probe, never a fraction, never a question, and never a passing probe; under dispute, keep every cost finding open — replacing any earlier question or weak probe with a failing `floor:` probe — unless shown a measurement proving that removing the work costs more.
-
-Rank outcomes: correct required behavior, then the caller's operational cost (work, queries, scans, latency, payload, retries), then structural simplicity, judged in review. Deleting help text, comments or annotations lowers a count, not a cost.
 
 ## Seven principles
 
 ### 1. Minimal whole-system cost
 
-- Does the design reach the caller's floor, leaving no avoidable work class?
 - Did it remove code it made obsolete?
 - Did it avoid one-off wrappers, pass-through modules, and speculative options?
 
