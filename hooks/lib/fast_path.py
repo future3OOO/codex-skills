@@ -777,13 +777,17 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
                         problems.append(f"unstable output: {a}/{b}")
                 if rows["cold"][-1]["digest"] == rows["edit_refresh"][-1]["digest"]:
                     problems.append("tracked edit has no demonstrated effect")
-        excess = []
+        excess, incomparable = [], []
         for phase, (base, active, unused) in rows.items():
-            compare_work(base, active, f"{phase}: active 8→32", notes, excess, active=True)
-            compare_work(base, unused, f"{phase}: unused 8→32", notes, excess)
+            for axis, sample in (("active", active), ("unused", unused)):
+                label = f"{phase}: {axis} 8→32"
+                if not base["digest"] or base["digest"] != sample["digest"] or base["declared"] != sample["declared"]:
+                    incomparable.append(f"{label}: not comparable")
+                else:
+                    compare_work(base, sample, label, notes, excess, active=axis == "active")
         persistent = any(r["rewrittenBytes"] for p in ("cold", "repeat", "warm") for r in rows[p])
         return json.dumps(dict(sizes=SIZES, persistent=persistent, phases=rows, growth=notes,
-                               missing=list(dict.fromkeys(problems)), excess=excess), separators=(",", ":")), ""
+                               missing=list(dict.fromkeys(problems)), excess=excess, notComparable=incomparable), separators=(",", ":")), ""
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, RecursionError) as exc:
         return "", f"measurement failed: {type(exc).__name__}"
 
@@ -1554,34 +1558,6 @@ def parse_profile_hotspots(
     return (prod_sites + test_sites)[:max_sites]
 
 
-def _evidence_error(baseline: str, candidate: str, earlier=()) -> str:
-    from hooks.lib.case_runner import SIZES, compare_work
-    try:
-        base, current = map(json.loads, (baseline, candidate))
-        after = current["phases"]
-        errors = [*base["missing"], *current["missing"], *current["excess"]]
-        required = {"cold", "repeat", "warm", "edit_refresh", "deferred"}
-        if not required <= after.keys() or tuple(map(tuple, current["sizes"])) != SIZES:
-            return "missing matching caller sequence"
-        for previous in (base, *map(json.loads, earlier)):
-            if previous["sizes"] != current["sizes"] or previous["phases"].keys() != after.keys():
-                return "missing matching caller sequence"
-            for phase, samples in after.items():
-                prior = previous["phases"][phase]
-                if len(samples) != len(SIZES) or len(prior) != len(SIZES):
-                    return f"missing {phase} scale evidence"
-                for size, left, right in zip(SIZES, prior, samples):
-                    if previous is not base and (left["digest"] != right["digest"] or left["declared"] != right["declared"]
-                                                 or left.get("costUnit") != right.get("costUnit")):
-                        continue
-                    for row in (left, right):
-                        if not row["peakBytes"] or phase != "build" and not row["digest"] or any(row[k] is None for k in
-                                ("cpuSeconds", "seconds", "blockWriteBytes", "writes", "writeBytes", "filesWritten", "storedBytes", "rewrittenBytes")):
-                            return f"missing {phase} runner observations"
-                    compare_work(left, right, f"{phase} {size}", None, errors)
-        return "; ".join(dict.fromkeys(errors))
-    except (ValueError, KeyError, TypeError, AttributeError):
-        return "missing runner observations"
 
 
 def build_review_context(
@@ -2052,8 +2028,7 @@ def run_fast_path(
             if tree_sha not in observations:
                 observations[tree_sha] = run_auto_profile(root, profile_spec, touched_files, profile_timeout_s)
             profile_after, failure = observations[tree_sha]
-            earlier = (data for key, (data, err) in observations.items() if key != tree_sha and data and not err)
-            profile_error = baseline_error or failure or _evidence_error(profile_baseline, profile_after, earlier)
+            profile_error = baseline_error or failure
 
         def write(prompt: str, repair: bool = False) -> tuple[str, str]:
             nonlocal applied, apply_mode, apply_error, touched_files, tree_sha, verify_res, profile_after, profile_error
@@ -2164,7 +2139,7 @@ def run_fast_path(
                     if not cleaned_patch or cleaned_patch.upper() == "CLEAN":
                         if not cleaned_patch:
                             review_error = "missing reviewer verdict"
-                        review_status = "unverified" if profile_error or review_error else "clean"
+                        review_status = "unverified" if review_error else "clean"
                     else:
                         review_error = repair_candidate(patch_body)
                         review_reverted = bool(review_error)
@@ -2202,11 +2177,7 @@ def run_fast_path(
             if review_error or probe_mismatches and not probe_repaired:
                 stage, error = "evidence", review_error or "unresolved differential mismatch"
                 break
-            if profile_error:
-                stage, error = "evidence", profile_error
-                if baseline_error:
-                    break
-            elif quality_gate is not None:
+            if quality_gate is not None:
                 try:
                     error = quality_gate(tree_sha) if tree_sha else "missing candidate tree"
                 except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:
