@@ -67,7 +67,7 @@ is edited in place, and each review's diff covers the folder like code.
 
 A probe prints `WORKFLOW_RESULT=<JSON>` for what both versions keep, before asserting
 what changes: the two values must be equal, and a `change` probe whose original run
-prints none is not approved. A real-caller behavior probe may also print
+prints none, or an empty one, is not approved. A real-caller behavior probe may also print
 existing native counts and an optional `WORKFLOW_COST=<count>` (with an optional unit
 word); the engine captures per-command resource observations and shares them once across
 lead and both review looks so reviewers reuse them without bespoke cost scripts. A

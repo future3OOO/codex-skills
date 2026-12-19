@@ -284,7 +284,9 @@ _FOLDER = (
     f"Probes in {FOLDER}/ at repo-relative paths, one `manifest` line each: "
     "`change: COMMAND` fails original, passes candidate; `kept: COMMAND` passes both; "
     "`floor: COMMAND` passes on candidate (original may pass or fail). "
-    "Print WORKFLOW_RESULT=<JSON> for kept outputs only (no counts/timings) before asserts; `change` names a probe file or directory. "
+    "A change probe runs every case and records what each returned, then prints WORKFLOW_RESULT=<JSON> of the kept outputs (no counts/timings; "
+    "the names of the cases it ran when nothing is kept), and only then asserts the expected changes, reporting every mismatch together; "
+    "`change` names a probe file or directory. "
     "Each command runs from the root of a clean checkout of tracked files with the probes laid in (of untracked files only dependencies "
     "installed at the root remain; /tmp is private) and prints at most one `WORKFLOW_COST=<count>`. "
 )
