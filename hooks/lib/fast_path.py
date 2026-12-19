@@ -15,6 +15,7 @@ Pipeline:
 from __future__ import annotations
 
 import ast
+import functools
 import io
 import json
 import os
@@ -84,6 +85,11 @@ _PERSISTENCE = (
     "Measure persistence across fresh OS processes. Reuse unchanged data from disk, invalidate only affected "
     "entries after a single file edit, and verify cold, repeat, warm and refresh costs. A process-local cache "
     "cannot make the next CLI invocation cheaper. Avoid rebuilding a whole store for one changed file.\n"
+    "Use measured hotspots to eliminate the dominant repeated work. When warm calls are high, batch "
+    "lookups and avoid materializing unrelated data. When edit cost approaches cold, persist unchanged "
+    "records and update only changed inputs and their dependents. Preserve freshness and output exactly.\n"
+    "Optimize warm queries independently of cold cost. Include long and varied requests: avoid switching "
+    "to full scans, repeated tokenization, per-row work or one query per term. Keep repairs focused.\n"
 )
 
 SELECTOR_PREAMBLE = (
@@ -148,10 +154,13 @@ REVIEWER_PREAMBLE = (
     "3. Missing focused boundary/edge-case test coverage around the modified branches.\n"
     + _PERSISTENCE
     + "If RUNTIME PROFILE and PROFILED HOTSPOT ENCLOSING FUNCTIONS sections are provided, prioritize eliminating "
-    "the measured dominant hotspots and redundant rebuilds/lookups while preserving exact required behavior.\n\n"
+    "the measured dominant hotspots and redundant rebuilds/lookups while preserving exact required behavior. "
+    "Fix any flagged full rebuild or high warm cost. A repair is rejected if cold, warm or edit calls rise by "
+    "more than 10% individually, or their sum rises.\n\n"
     "Output protocol (STRICT):\n"
     "- Whenever the change touches parser, lexer, grammar, delimiter, matching, or branch logic, ALWAYS "
-    "include 1 focused throwaway differential probe (up to 3) to verify that PRESERVED boundary, "
+    "include a focused throwaway differential probe covering CR (\\r), LF (\\n), tab (\\t), and a valid "
+    "prefix of a longer token, including embedded whitespace. Use up to 3 probes to verify that PRESERVED boundary, "
     "delimiter, whitespace, character, and state-transition cases produce identical output on original "
     "(HEAD) vs candidate (do NOT include inputs whose behavior the task explicitly asked to change):\n"
     "<<<PROBE_FILE relative/new_temp_probe_path\n"
@@ -759,6 +768,33 @@ out = os.dup(1)
 os.dup2(2, 1)
 sys.path.insert(0, os.getcwd())
 profile = cProfile.Profile()
+# Observe the entry main (including a delegated main) without wrapping it or
+# counting work after it returns. PY_UNWIND covers a successful sys.exit.
+marks = []
+monitor = getattr(sys, "monitoring", None)
+def enter(code, offset):
+    global entry
+    if code.co_name == "main":
+        frame = sys._getframe(1)
+        if "__main__" in (frame.f_globals.get("__name__"), (frame.f_back or frame).f_globals.get("__name__")):
+            entry = frame
+            marks.append(sum(e.callcount for e in profile.getstats()))
+            monitor.set_events(4, monitor.events.PY_UNWIND)
+            monitor.set_local_events(4, code, monitor.events.PY_RETURN)
+    return monitor.DISABLE
+def leave(code, offset, result):
+    global entry
+    if sys._getframe(1) is entry:
+        marks.append(sum(e.callcount for e in profile.getstats()))
+        entry = None
+        monitor.set_events(4, 0)
+        monitor.set_local_events(4, code, 0)
+if monitor:
+    monitor.use_tool_id(4, "profile entry")
+    monitor.register_callback(4, monitor.events.PY_START, enter)
+    monitor.register_callback(4, monitor.events.PY_RETURN, leave)
+    monitor.register_callback(4, monitor.events.PY_UNWIND, leave)
+    monitor.set_events(4, monitor.events.PY_START)
 start = time.process_time_ns()
 try:
     with profile:
@@ -783,7 +819,7 @@ for entry in entries:
     if path.endswith(".py") and not path.startswith("../"):
         sites.append((round(entry.inlinetime * 1000000), entry.callcount, path, entry.code.co_firstlineno))
 usage = sum(p.lstat().st_size for p in Path("/sandbox").rglob("*") if ".git" not in p.parts and p.is_file())
-os.write(out, json.dumps([sum(e.callcount for e in entries), cpu, usage, sorted(sites, reverse=True)[:5]]).encode())
+os.write(out, json.dumps([sum(e.callcount for e in entries), cpu, usage, sorted(sites, reverse=True)[:5], marks]).encode())
 """
 
 
@@ -830,7 +866,7 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
                    "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                    "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind", td, "/sandbox",
                    "--chdir", "/sandbox/repo", "--", "/usr/bin/python3", "-I", "-B", "-c", _PROFILE_STEP]
-            rows, hotspots = [], []
+            rows, main_rows, hotspots = [], [], []
             for phase in ("cold", "repeat", "warm", "edit_refresh"):
                 start = time.monotonic()
                 proc = subprocess.run(
@@ -839,7 +875,9 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
                 )
                 if proc.returncode:
                     return "", f"automatic profile {phase} exited {proc.returncode}"
-                calls, cpu, size, sites = json.loads(proc.stdout)
+                calls, cpu, size, sites, marks = json.loads(proc.stdout)
+                if len(marks) == 2:
+                    main_rows.append(f"main {phase} calls={marks[1] - marks[0]:d} startup={marks[0]:d}")
                 if phase == "cold":
                     cold = calls
                 rows.append(f"{phase} rc=0 calls={calls:d} vs_cold={calls/max(1,cold):.2f} "
@@ -847,7 +885,7 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
                 for us, count, path, line in sites:
                     if path in files and re.fullmatch(r"[\w./-]+", path):
                         hotspots.append(f"{phase} {path}:{line:d} {count:d} calls {us:d}us self")
-            return "\n".join(rows + hotspots).encode()[:2500].decode("utf-8", "ignore"), ""
+            return "\n".join(rows + main_rows + hotspots).encode()[:2500].decode("utf-8", "ignore"), ""
     except subprocess.TimeoutExpired:
         return "", "automatic profile timed out"
     except (OSError, subprocess.CalledProcessError, ValueError, TypeError, RecursionError):
@@ -992,6 +1030,7 @@ def _resolve_binary(name: str) -> str:
     raise FastPathError(f"required binary not found: {name}")
 
 
+@functools.cache
 def _disabled_skills_config() -> str | None:
     """Build documented ``skills.config`` entries disabling host skills for tool-less runs."""
     names: set[str] = set()
@@ -1021,7 +1060,7 @@ def make_codex_runner(
     model: str = "gpt-6.3-astra",
     effort: str = "low",
     mask_paths: Sequence[str | os.PathLike[str]] = (),
-    timeout_s: int = 300,
+    timeout_s: int | None = None,
 ) -> ModelRunner:
     """Build an isolated tool-less ``codex exec`` runner with optional ``bwrap`` read-only masks."""
     codex_bin = _resolve_binary("codex")
@@ -1114,21 +1153,20 @@ def make_codex_runner(
         else:
             cmd = codex_cmd
 
+        limit = timeout_s if timeout_s is not None else (600 if name == "reviewer" else 300)
         t0 = time.monotonic()
-        proc = subprocess.run(
-            cmd,
-            input=prompt,
-            env=env,
-            cwd=str(empty_cwd),
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                cmd, input=prompt, env=env, cwd=str(empty_cwd), capture_output=True,
+                text=True, timeout=limit, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            proc = None
         wall_s = round(time.monotonic() - t0, 2)
-        (call_dir / "exec.stdout").write_text(proc.stdout, encoding="utf-8")
-        (call_dir / "exec.stderr").write_text(proc.stderr, encoding="utf-8")
-        reply = out_msg.read_text(encoding="utf-8") if out_msg.is_file() else ""
+        if proc is not None:
+            (call_dir / "exec.stdout").write_text(proc.stdout, encoding="utf-8")
+            (call_dir / "exec.stderr").write_text(proc.stderr, encoding="utf-8")
+        reply = out_msg.read_text(encoding="utf-8") if proc is not None and out_msg.is_file() else ""
 
         rollouts = sorted((ch / "sessions").rglob("rollout-*.jsonl"), key=lambda p: p.stat().st_mtime)
         agg = {
@@ -1144,7 +1182,7 @@ def make_codex_runner(
             base_instr_bytes = max(base_instr_bytes, u["base_instructions_bytes"])
         return CallUsage(
             name=name,
-            rc=proc.returncode,
+            rc=proc.returncode if proc is not None else 124,
             wall_s=wall_s,
             requests=agg["requests"],
             tool_calls=agg["tool_calls"],
@@ -1156,7 +1194,7 @@ def make_codex_runner(
             reply=reply,
             base_instructions_bytes=base_instr_bytes,
             rollout_files=tuple(str(r) for r in rollouts),
-            stderr=proc.stderr[-500:] if proc.returncode != 0 else "",
+            stderr=(f"timed out after {limit}s" if proc is None else proc.stderr[-500:] if proc.returncode else ""),
         )
 
     return _run
@@ -1559,11 +1597,82 @@ def parse_profile_hotspots(
     return (prod_sites + test_sites)[:max_sites]
 
 
+_COST_PHASES = ("cold", "warm", "edit_refresh")
+
+
+def _phase_counts(profile: str) -> dict[str, int]:
+    return {phase: int(n) for phase, n in re.findall(
+        r"^(cold|repeat|warm|edit_refresh) rc=0 calls=([0-9]+) ", profile, re.MULTILINE
+    )}
+
+
+def _profile_delta(baseline: str, candidate: str) -> str:
+    before, after = _phase_counts(baseline), _phase_counts(candidate)
+    if len(before) != 4 or len(after) != 4:
+        return ""
+    rows = ["=== PROFILE DELTA (original -> candidate, calls) ==="]
+    for phase, count in before.items():
+        rows.append(f"{phase} {count} -> {after[phase]} ({after[phase]-count:+d})")
+    if 5 * after["edit_refresh"] >= 2 * after["cold"]:
+        rows.append("FULL REBUILD: one edit costs at least 40% of cold.")
+    inside = {phase: int(n) for phase, n in re.findall(r"^main (cold|warm) calls=(\d+) ", candidate, re.MULTILINE)}
+    if len(inside) == 2 and 4 * inside["warm"] >= inside["cold"]:
+        rows.append("WARM HIGH: warm main work is at least 25% of cold main work.")
+    return "\n".join(rows)
+
+
+def _repair_regression(before: str, after: str) -> str:
+    writer, repair = _phase_counts(before), _phase_counts(after)
+    if not all(p in writer and p in repair for p in _COST_PHASES):
+        return ""
+    for phase in _COST_PHASES:
+        if 10 * repair[phase] > 11 * writer[phase]:
+            return f"{phase} calls regressed from {writer[phase]} to {repair[phase]}"
+    old, new = (sum(counts[p] for p in _COST_PHASES) for counts in (writer, repair))
+    return f"total cold, warm and edit calls regressed from {old} to {new}" if new > old else ""
+
+
+def _hotspot_context(root: Path, profile_output: str, covered: dict[str, list[tuple[int, int]]],
+                     limit: int, label: str) -> list[str]:
+    hotspot_sites = parse_profile_hotspots(root, profile_output)
+    by_file: dict[str, list[tuple[int, int]]] = {}
+    for rel, ln in hotspot_sites:
+        by_file.setdefault(rel, []).append((ln, ln))
+    hotspot_parts: list[str] = []
+    hbudget = limit
+    for rel, ivs in by_file.items():
+        if hbudget <= 0:
+            break
+        src = (root / rel).read_text(encoding="utf-8", errors="replace")
+        hspans = _parse_enclosing_spans(rel, src, ivs)
+        existing = covered.get(rel, [])
+        fresh = []
+        for start, end in hspans:
+            for first, last in sorted(existing):
+                if first > end:
+                    break
+                if first > start:
+                    fresh.append((start, first - 1))
+                start = max(start, last + 1)
+            if start <= end:
+                fresh.append((start, end))
+        if fresh:
+            txt, used = _format_numbered_spans(rel, src, fresh, hbudget)
+            if txt:
+                hotspot_parts.append(txt)
+                hbudget -= used
+    if not hotspot_parts:
+        return []
+    return [f"=== PROFILED HOTSPOT ENCLOSING FUNCTIONS ({label}) ===\n" + "\n\n".join(hotspot_parts)]
+
+
+
 def build_review_context(
     repo_root: str | os.PathLike[str],
     touched_files: Sequence[str],
     *,
     profile_output: str = "",
+    baseline_profile: str = "",
     max_side_lines: int = 1500,
     max_hotspot_lines: int = 1200,
 ) -> str:
@@ -1633,6 +1742,7 @@ def build_review_context(
             cap = min(len(clines), max(1, cand_budget))
             body = [f"{ln}|{clines[ln - 1]}" for ln in range(1, cap + 1)]
             diff_parts.append(f"=== NEW FILE: {rel} ({len(clines)}L) ===\n" + "\n".join(body))
+            cand_spans_by_file[rel] = [(1, cap)]
             cand_budget = max(0, cand_budget - cap)
 
     sections: list[str] = []
@@ -1644,30 +1754,9 @@ def build_review_context(
         sections.append("=== CANDIDATE ENCLOSING FUNCTIONS (CURRENT) ===\n" + "\n\n".join(cand_parts))
     if profile_output.strip():
         sections.append("=== RUNTIME PROFILE (BEFORE REVIEW) ===\n" + profile_output.strip())
-        hotspot_sites = parse_profile_hotspots(root, profile_output)
-        by_file: dict[str, list[tuple[int, int]]] = {}
-        for rel, ln in hotspot_sites:
-            by_file.setdefault(rel, []).append((ln, ln))
-        hotspot_parts: list[str] = []
-        hbudget = max_hotspot_lines
-        for rel, ivs in by_file.items():
-            if hbudget <= 0:
-                break
-            src = (root / rel).read_text(encoding="utf-8", errors="replace")
-            hspans = _parse_enclosing_spans(rel, src, ivs)
-            existing = cand_spans_by_file.get(rel, [])
-            fresh = [
-                (s, e)
-                for s, e in hspans
-                if not any(es <= s and e <= ee for es, ee in existing)
-            ]
-            if fresh:
-                txt, used = _format_numbered_spans(rel, src, fresh, hbudget)
-                if txt:
-                    hotspot_parts.append(txt)
-                    hbudget -= used
-        if hotspot_parts:
-            sections.append("=== PROFILED HOTSPOT ENCLOSING FUNCTIONS (CURRENT) ===\n" + "\n\n".join(hotspot_parts))
+        if baseline_profile and (delta := _profile_delta(baseline_profile, profile_output)):
+            sections.append(delta)
+        sections.extend(_hotspot_context(root, profile_output, cand_spans_by_file, max_hotspot_lines, "CURRENT"))
     return "\n\n".join(sections) + ("\n" if sections else "")
 
 
@@ -1961,9 +2050,9 @@ def run_fast_path(
     task: str,
     *,
     model: str = "gpt-6.3-astra",
-    effort: str = "low",
+    effort: str = "medium",
     selector_model: str | None = None,
-    selector_effort: str | None = None,
+    selector_effort: str | None = "low",
     review: bool = True,
     review_model: str | None = None,
     review_effort: str = "medium",
@@ -2034,6 +2123,7 @@ def run_fast_path(
         review_status = "skipped"
         review_reverted = False
         review_error = ""
+        profile_baseline = ""
         profile_before = ""
         profile_after = ""
         profile_error = ""
@@ -2048,7 +2138,25 @@ def run_fast_path(
             apply_error = "selector returned no valid path:start-end ranges"
         else:
             try:
-                extracted, normalized_ranges, truncated_ranges = _select_ranges(root, raw_ranges, max_total_lines)
+                if profile_spec is None:
+                    extracted, normalized_ranges, truncated_ranges = _select_ranges(root, raw_ranges, max_total_lines)
+                else:
+                    from concurrent.futures import ThreadPoolExecutor
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        base = pool.submit(run_auto_profile, root, profile_spec, (), profile_timeout_s)
+                        extracted, normalized_ranges, truncated_ranges = _select_ranges(root, raw_ranges, max_total_lines)
+                        profile_baseline, profile_error = base.result()
+                if profile_baseline:
+                    (work / "profile_baseline.txt").write_text(profile_baseline + "\n", encoding="utf-8")
+                    covered = {}
+                    remaining = max_total_lines
+                    for path, start, end in normalized_ranges:
+                        covered.setdefault(path, []).append((start, end))
+                        remaining -= end - start + 1
+                    extra = _hotspot_context(root, profile_baseline, covered, min(1200, remaining), "ORIGINAL")
+                    extracted += "\n=== ORIGINAL RUNTIME PROFILE ===\n" + profile_baseline + "\n"
+                    if extra:
+                        extracted += "\n".join(extra) + "\n"
                 extracted_bytes = len(extracted.encode("utf-8"))
                 (work / "extracted.txt").write_text(extracted, encoding="utf-8")
             except FastPathError as exc:
@@ -2082,19 +2190,31 @@ def run_fast_path(
             if profile_cmd:
                 profile_before, profile_error = run_profile_cmd(root, profile_cmd, timeout_s=profile_timeout_s)
             elif auto:
-                profile_before, profile_error = run_auto_profile(root, profile_spec, touched_files, profile_timeout_s)
+                profile_before, error = run_auto_profile(root, profile_spec, touched_files, profile_timeout_s)
+                profile_error = profile_error or error
+                profile_after = profile_before
             elif profile_cmd is None:
                 profile_error = spec_error
             if profile_before:
                 (work / "profile_before.txt").write_text(profile_before + "\n", encoding="utf-8")
                 profile_hotspots = [f"{p}:{ln}" for p, ln in parse_profile_hotspots(root, profile_before)]
-            review_ctx = build_review_context(root, touched_files, profile_output=profile_before)
+
+            def measure_repair(files: Sequence[str]) -> str:
+                nonlocal profile_error
+                if not auto or not profile_before:
+                    return ""
+                measured, error = run_auto_profile(root, profile_spec, files, profile_timeout_s)
+                profile_error = profile_error or error
+                return measured
+
+            review_ctx = build_review_context(root, touched_files, profile_output=profile_before,
+                                              baseline_profile=profile_baseline)
             (work / "review_context.txt").write_text(review_ctx, encoding="utf-8")
             rev_prompt = f"{REVIEWER_PREAMBLE}=== TASK ===\n{task.strip()}\n\n{review_ctx}"
             call3 = reviewer_runner("reviewer", rev_prompt, work / "call3")
             calls.append(call3)
             if call3.rc != 0:
-                review_status = "reverted"
+                review_status = "timeout" if call3.rc == 124 else "reverted"
                 review_reverted = True
                 review_error = f"reviewer failed with rc={call3.rc}: {call3.stderr}"
             else:
@@ -2123,11 +2243,16 @@ def run_fast_path(
                             combined_touched = tuple(dict.fromkeys([*touched_files, *r_res.files]))
                             post_verify = verify_repo(root, combined_touched, verify_cmd=verify_cmd)
                             if not post_verify["syntax_ok"] or post_verify["verify_rc"] not in (None, 0):
+                                review_error = str(post_verify["syntax_error"] or post_verify["verify_output"] or "post-review verification failed")
+                            else:
+                                measured = measure_repair(combined_touched)
+                                review_error = _repair_regression(profile_before, measured)
+                            if review_error:
                                 _restore_snapshot(root, snap)
                                 review_status = "reverted"
                                 review_reverted = True
-                                review_error = str(post_verify["syntax_error"] or post_verify["verify_output"] or "post-review verification failed")
                             else:
+                                profile_after = measured
                                 review_status = "repaired"
                                 touched_files = combined_touched
                                 tree_sha = r_res.tree_sha
@@ -2178,6 +2303,8 @@ def run_fast_path(
                                     _restore_snapshot(root, snap3b)
                                     review_error = str(problem)
                                 else:
+                                    # A confirmed correctness fix must not revert to a known mismatch.
+                                    profile_after = measure_repair(touched3b)
                                     probe_repaired = True
                                     review_status = "repaired"
                                     touched_files = touched3b
@@ -2187,8 +2314,6 @@ def run_fast_path(
             if profile_cmd and review_status == "repaired":
                 profile_after, after_err = run_profile_cmd(root, profile_cmd, timeout_s=profile_timeout_s)
                 profile_error = profile_error or after_err
-            elif auto and profile_before:
-                profile_after, profile_error = run_auto_profile(root, profile_spec, touched_files, profile_timeout_s)
             if profile_after:
                 (work / "profile_after.txt").write_text(profile_after + "\n", encoding="utf-8")
 
@@ -2225,6 +2350,7 @@ def run_fast_path(
             "probe_count": probe_count,
             "probe_mismatches": probe_mismatches,
             "probe_repaired": probe_repaired,
+            "profile_baseline": profile_baseline,
             "profile_before": profile_before,
             "profile_after": profile_after,
             "profile_error": profile_error,
