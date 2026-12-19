@@ -299,7 +299,9 @@ _PREFLIGHT = (
     "Bind kept outputs through the printed `WORKFLOW_RESULT=<JSON>` the engine compares, with no stored copy of original outputs. "
     "In a `change:` probe assert only what changes; keep every other check where the original runs it at approval. "
     "For every guard, branch or value the design deletes or stops reading, bind in a `kept:` probe each other outcome it decides in the original.\n"
-    "Apply code-quality Performance and Full path. Report baseline, bounds and probe counts."
+    "Apply code-quality Performance and Full path. Report baseline, bounds and probe counts. "
+    "For each floor probe state the minimum and exact operation and scaling ceilings. Its command must measure "
+    "the relevant sizes, assert those bounds and exit nonzero on violation; printing a smaller WORKFLOW_COST alone enforces nothing."
 )
 _DISPUTE = (
     "Checkpoint Interface: the lead's dispute\n"

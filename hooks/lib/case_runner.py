@@ -533,6 +533,7 @@ sys.exit(status)
 
 SIZES = ((8, 8), (32, 8), (8, 32))
 _METRICS = ("cpuSeconds", "over", "peakBytes", "blockWriteBytes", "writes", "writeBytes")
+WORK = ("cost", "rowsRead", "rowsRewritten", "setup", "deferred", "filesWritten", "rewrittenBytes", "storedBytes", "writes", "writeBytes")
 
 
 def usage_fields(lines):
@@ -540,19 +541,31 @@ def usage_fields(lines):
 
 
 def stored(root):
-    import stat
-    files = {}
-    for folder, dirs, names in os.walk(root):
-        dirs[:] = [d for d in dirs if d != ".git"]
-        for name in names:
-            path = Path(folder) / name
-            info = path.lstat()
-            if stat.S_ISREG(info.st_mode):
-                files[str(path)] = (info.st_size, info.st_mtime_ns, info.st_ino, info.st_ctime_ns)
+    files, pending = {}, [root]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name != ".git":
+                        pending.append(entry.path)
+                elif entry.is_file(follow_symlinks=False):
+                    info = entry.stat(follow_symlinks=False)
+                    files[entry.path] = (info.st_size, info.st_mtime_ns, info.st_ino, info.st_ctime_ns)
     return files
 
 
-def storage(before, after, initial):
+def measure(run, args, root, before, initial):
+    """One fresh supervised process; the caller owns the persistent sandbox."""
+    with tempfile.TemporaryFile() as ctrl:
+        start = time.monotonic()
+        proc = run(["python3", "-I", "-S", "-c", _CPU_SUPERVISOR, str(ctrl.fileno()),
+                    str(1 << 31), "", *args], fds=(ctrl.fileno(),))
+        elapsed = time.monotonic() - start
+        ctrl.seek(0)
+        row = usage_fields(ctrl.read().splitlines())
+    if row.pop("over") or not row.get("peakBytes") or any(row.get(k) is None for k in _METRICS if k != "over"):
+        raise ValueError("missing rusage or memory limit")
+    after = stored(root)
     count = written = retained = 0
     for path, entry in after.items():
         if before.get(path) != entry:
@@ -560,32 +573,33 @@ def storage(before, after, initial):
             written += entry[0]
         if initial.get(path) != entry:
             retained += entry[0]
-    return {"filesWritten": count, "rewrittenBytes": written, "storedBytes": retained}
+    row.update(_protocol(proc.stdout, proc.stderr))
+    if "protocolError" in row:
+        raise ValueError(row["protocolError"])
+    declared = "result" in row
+    result = row.pop("result", None)
+    output = json.dumps(result, sort_keys=True, allow_nan=False).encode() if declared else proc.stdout
+    valid = result not in (None, "", [], {}) if declared else bool(output.strip())
+    row.update(filesWritten=count, rewrittenBytes=written, storedBytes=retained, seconds=round(elapsed, 6),
+               digest=hashlib.sha256(output).hexdigest() if valid else "", outputBytes=len(output), declared=declared)
+    return row, after
 
 
-def growth(samples):
-    """Compare independent axes, never a probe's ceiling. Keep the raw observations too."""
-    base, active, unused = samples
-    notes, problems = [], []
-    for axis, larger in (("active", active), ("unused", unused)):
-        same = base["digest"] == larger["digest"]
-        if axis == "unused" and not same:
-            problems.append("unused state changed the preserved output")
-        if base.get("costUnit") != larger.get("costUnit"):
-            problems.append(f"inconsistent {axis} work units")
-        for key in ("cost", "rowsRead", "rowsRewritten", "setup", "deferred", "filesWritten",
-                    "rewrittenBytes", "storedBytes", "writes", "writeBytes", "blockWriteBytes",
-                    "cpuSeconds", "seconds", "peakBytes"):
-            if (key in base) != (key in larger):
-                problems.append(f"missing {axis} {key}")
-            if key not in base or key not in larger or larger[key] <= base[key]:
-                continue
-            note = f"{axis} 8→32 {key} {base[key]}→{larger[key]} output={'equal' if same else 'changed'}"
-            notes.append(note)
-            if same and key in ("cost", "rowsRead", "rowsRewritten", "setup", "deferred",
-                                "filesWritten", "rewrittenBytes", "storedBytes"):
+def compare_work(left, right, label, notes, problems, *, active=False):
+    same = left["digest"] == right["digest"] and left["declared"] == right["declared"]
+    if not active and not same:
+        problems.append(f"{label}: preserved output differs")
+    if left.get("costUnit") != right.get("costUnit"):
+        problems.append(f"{label}: inconsistent work units")
+    for key in (*WORK, "blockWriteBytes", "cpuSeconds", "seconds", "peakBytes"):
+        if (key in left) != (key in right):
+            problems.append(f"{label}: missing {key}")
+        elif key in left and right[key] > left[key] and (notes is not None or same and key in WORK):
+            note = f"{label} {key} {left[key]}→{right[key]} output={'equal' if same else 'changed'}"
+            if notes is not None:
+                notes.append(note)
+            if same and key in WORK:
                 problems.append(note)
-    return notes, problems
 
 
 def _difference(expected: object, actual: object, path: str = "result") -> str | None:
@@ -726,7 +740,6 @@ def _execute_case(identity: RepoIdentity, root: Path, command: list[str], timeou
             runtime_upper.mkdir()
             runtime_work.mkdir()
             binding.extend(("--overlay-src", str(runtime), "--overlay", str(runtime_upper), str(runtime_work), str(runtime)))
-        baseline = stored(root) if "WORKFLOW_ACTIVE" in environment else None
         ctrl_r, ctrl_w = os.pipe()
         os.set_blocking(ctrl_r, False)
         buf, saw_session = bytearray(), False
@@ -763,15 +776,6 @@ def _execute_case(identity: RepoIdentity, root: Path, command: list[str], timeou
         arm.update(usage_fields(lines))
         output = join_streams(raw, err)
         arm["output"] = _tail(output)[-OUTPUT_KEPT:]
-        if baseline is not None:
-            after = stored(root)
-            after.update(stored(private_tmp))
-            for index in range(len(runtimes)):
-                after.update(stored(base / f"runtime-{index}"))
-            arm.update(storage(baseline, after, baseline))
-            if "result" in arm:
-                result = json.dumps(arm["result"], sort_keys=True).encode()
-                arm.update(digest=hashlib.sha256(result).hexdigest(), outputBytes=len(result))
         if head:
             arm["observation"] = output[:1600].decode("utf-8", "replace")
         elif len(output) > OUTPUT_KEPT:  # the retained tail can omit project counts
@@ -1045,7 +1049,7 @@ def verdict(kind: str, original: JsonObject, tree: JsonObject, *, require_result
             return {"verdict": "fail", "version": version, "why": why}
     if require_result:
         for version, arm in arms:
-            if "result" not in arm or arm["result"] in EMPTY_RESULTS:
+            if "result" not in arm or arm["result"] in EMPTY_RESULTS or arm["result"] == "":
                 return {"verdict": "fail", "version": version,
                         "why": f"prints no or an empty WORKFLOW_RESULT on the {version}: {result_hint}"}
     elif kind == "change" and ("result" not in original or original["result"] in EMPTY_RESULTS):  # it hides unrun cases
@@ -1094,9 +1098,6 @@ def _cost(rows: list[JsonObject]) -> JsonObject:
         else:
             suffix = ""
         summary = f"original {_format_count(pair[0], units[0])}, now {_format_count(pair[1], units[1])}" + suffix
-        for side in ("original", "candidate"):
-            if notes := row.get(side + "Growth"):
-                summary += f"; {side}: " + "; ".join(notes)
         return f"{row['command']}: {summary}" if len(measured) > 1 else summary
     return {"line": "; ".join(map(format_row, measured))}
 
@@ -1142,8 +1143,7 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
     scope, versions = _EXECUTION.get(), tuple(dict.fromkeys((original, tree)))
     approved_owners = case_owners(identity, floor_folder)
     folder, errors, probes, manifest = read_folder(identity, versions, floor_folder=approved_owners, extra=extra)
-    rows = [{"kind": kind, "command": command, "size": size} for kind, command in manifest
-            for size in (SIZES if kind == "floor" else (None,))]
+    rows = [{"kind": kind, "command": command} for kind, command in manifest]
     document = {"original": original, "tree": tree, "folder": folder, "errors": errors, "rows": rows}
     # what a run rests on in its checkout: the version, and each probe file beside it
     if errors:
@@ -1162,7 +1162,7 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
     if cache is not None and "cache_root" not in scope:  # this pass's kept trees, held under its lock
         scope["resources"].enter_context(_flock(secure_dir(cache).with_suffix(".lock")))
         scope.update(cache_root=cache, finish=_finish_kept_trees, kept={})
-    known = {arm["key"]: arm for row in previous for sample in row.get("samples", (row,)) for arm in sample.get("arms", ())}
+    known = {arm["key"]: arm for row in previous for arm in row.get("arms", ())}
     previous_commands = {row["command"]: row for row in previous if "command" in row and row.get("kind") != "observe"}
     previous_layouts = {}
     kept_runs = cache / "interrupted.json" if cache is not None else None
@@ -1184,10 +1184,6 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
             row_laid = unit_laid[owner_folder] if isolated else laid
         try:
             words, environment = probe_command(identity, ["/bin/sh", "-c", row["command"]] if is_observe else row["command"])
-            if row["size"]:
-                active, unused = map(str, row["size"])
-                environment = dict(environment, WORKFLOW_ACTIVE=active, WORKFLOW_UNUSED=unused)
-                words = [word.replace("{active}", active).replace("{unused}", unused) for word in words]
             row["named"] = not is_observe and bool(_named_probes(identity, words, row_probes))
             if row["kind"] == "change" and not row["named"]:
                 raise Unstartable(NAMES_NONE)
@@ -1196,10 +1192,7 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
             row.update(verdict="fail", version="original", why=str(exc))
             continue
         def arm_key(base: str) -> str:
-            parts = [base, words, MAX_CASE_SECONDS, rests]
-            if row["size"]:
-                parts.append(row["size"])
-            return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+            return hashlib.sha256(json.dumps([base, words, MAX_CASE_SECONDS, rests]).encode()).hexdigest()
         row["keys"] = [arm_key(row_laid[version]) for version in (original, tree)]
         for key, version in zip(row["keys"], (original, tree)):
             if key in pending:
@@ -1237,11 +1230,11 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
                 scope["memory"] = _memory_available() // min(len(cpus), 8)
             _require_overlay(_executable(identity, "bwrap", environment))
             alone[key] = partial(_after, scope["first"].get(row_laid[version]) if state["wait"] else None, identity, state, words,
-                                 MAX_CASE_SECONDS, environment, scope["cancel"], first=not row["size"] and row_laid[version] not in scope["first"],
+                                 MAX_CASE_SECONDS, environment, scope["cancel"], first=row_laid[version] not in scope["first"],
                                  scope=scope, profile_tools=profile_tools)
             pending[key] = scope["pool"].submit(alone[key], scope["memory"], tuple(scope["objects"].items()))
             pending_folders[key] = row_folder
-            if state["wait"] and not row["size"]:
+            if state["wait"]:
                 scope["first"].setdefault(row_laid[version], pending[key])
     for key, execute in alone.items():  # a run that did not finish beside others, or for memory, runs once more alone
         result = pending[key].result()
@@ -1257,46 +1250,6 @@ def judge(identity: RepoIdentity, original: str, tree: str, previous=(), *, extr
             row["kind"] = "kept" if arms[0]["outcome"] == "passed" else "change"
         row.update(arms=arms, **({"verdict": "fail", "version": "original", "why": NAMES_NONE} if row["kind"] == "change" and not named
                                  else verdict(row["kind"], *arms)))
-    grouped = []
-    stream = iter(rows)
-    for row in stream:
-        if not row["size"]:
-            row.pop("size")
-            grouped.append(row)
-            continue
-        samples = [row, next(stream), next(stream)]
-        combined = dict(row, samples=samples)
-        grouped.append(combined)
-        failure = next((s for s in samples if s["verdict"] != "pass"), None)
-        if failure:
-            combined.update(failure)
-        if any(len(s.get("arms", ())) != 2 for s in samples):
-            continue
-        for index, side in enumerate(("original", "candidate")):
-            runs = [s["arms"][index] for s in samples]
-            if any(not r.get("digest") or r.get("result") in (None, "", [], {}) or "cost" not in r
-                   or not r.get("peakBytes") or r.get("cpuSeconds") is None for r in runs):
-                if not failure:
-                    combined.update(verdict="fail", version=side, why="missing floor result, work count or rusage at both sizes")
-                break
-            notes, problems = growth(runs)
-            combined[side + "Growth"] = notes
-            if failure:
-                continue
-            if not index:
-                problems = [p for p in problems if "8→32" not in p]
-            else:
-                for sample in samples:
-                    left, right = sample["arms"]
-                    if left["digest"] != right["digest"]:
-                        problems.append(f"preserved output differs at {sample['size']}")
-                    if left.get("costUnit") != right.get("costUnit") or any(
-                            k in left and k not in right for k in ("rowsRead", "rowsRewritten", "setup", "deferred")):
-                        problems.append(f"incomparable work at {sample['size']}")
-            if problems:
-                combined.update(verdict="fail", version=side, why="unexplained growth: " + "; ".join(problems))
-                failure = combined
-    rows[:] = grouped
     cost = _cost(rows)
     returned[0] = True
     if interrupted:  # this judgment's rows are now the newest runs; an older stopped run must never outrank them

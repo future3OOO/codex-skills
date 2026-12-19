@@ -747,8 +747,7 @@ def parse_ranges(text: str) -> list[tuple[str, int, int]]:
 
 
 def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], timeout_s: float) -> tuple[str, str]:
-    from hooks.lib.case_runner import SIZES, _CPU_SUPERVISOR, _protocol, growth, storage, stored, usage_fields
-    import hashlib
+    from hooks.lib.case_runner import SIZES, compare_work, measure, stored
     if not _profile_spec(spec) or not (bwrap := shutil.which("bwrap")):
         return "", "missing sandbox or invalid caller"
     root = Path(repo_root).resolve()
@@ -775,7 +774,11 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
         else:
             changed = original + b"\n"
         seed_data = (root / unused).read_bytes() if unused else None
-        paths = sorted(tracked | set(touched_files))
+        paths = []
+        for rel in sorted(tracked | set(touched_files)):
+            src = root / rel
+            if _safe_rel_path(rel) == rel and src.is_file() and src.resolve() == src:
+                paths.append((rel, src))
         for request in (argv, spec.get("warm", argv)):
             if not any("{active}" in arg for arg in request):
                 problems.append("missing independent active-size variation")
@@ -785,12 +788,9 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
             with tempfile.TemporaryDirectory(prefix="fast-profile-") as td:
                 repo = Path(td) / "repo"
                 (Path(td) / "home").mkdir()
-                for rel in paths:
+                for rel, src in paths:
                     if time.monotonic() >= deadline:
                         return "", "measurement timed out laying out tracked inputs"
-                    src = root / rel
-                    if _safe_rel_path(rel) != rel or not src.is_file() or src.resolve() != src:
-                        continue
                     dest = repo / rel
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(src, dest)
@@ -824,45 +824,28 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
                         initial[path] = before[path]
                     args = spec.get(phase, argv) if phase in ("build", "warm") else argv
                     args = [s.replace("{active}", str(active)).replace("{unused}", str(count)) for s in args]
+                    if args[0] in ("c++", "/usr/bin/c++", "/bin/c++"):
+                        args[0] = "g++"
                     if phase == "warm" and args == cold_args:
                         problems.append("missing varied warm request")
                     if phase == "cold":
                         cold_args = args
-                    with tempfile.TemporaryFile() as ctrl:
-                        start = time.monotonic()
-                        proc = run(["python3", "-I", "-S", "-c", _CPU_SUPERVISOR, str(ctrl.fileno()),
-                                    str(1 << 31), "", *args], fds=(ctrl.fileno(),))
-                        elapsed = time.monotonic() - start
-                        ctrl.seek(0)
-                        row = usage_fields(ctrl.read().splitlines())
-                    if row.pop("over") or not row.get("peakBytes"):
-                        return "", f"{phase}: missing rusage or memory limit"
-                    after = stored(td)
-                    row.update(storage(before, after, initial), seconds=round(elapsed, 6))
-                    before = after
-                    fields = _protocol(proc.stdout, proc.stderr)
-                    if "protocolError" in fields:
-                        return "", fields["protocolError"]
-                    declared = "result" in fields
-                    result = fields.pop("result", None)
-                    output = json.dumps(result, sort_keys=True, allow_nan=False).encode() if declared else proc.stdout
-                    if phase != "build" and (not output.strip() or declared and result in (None, "", [], {})):
+                    row, before = measure(run, args, td, before, initial)
+                    if phase != "build" and not row["digest"]:
                         problems.append(f"{phase}: missing preserved output")
-                    row.update(fields, digest=hashlib.sha256(output).hexdigest(), outputBytes=len(output), declared=declared)
                     rows.setdefault(phase, []).append(row)
                 for a, b in (("cold", "repeat"), ("edit_refresh", "deferred")):
-                    if rows[a][-1]["digest"] != rows[b][-1]["digest"]:
+                    if any(rows[a][-1][k] != rows[b][-1][k] for k in ("digest", "declared")):
                         problems.append(f"unstable output: {a}/{b}")
                 if rows["cold"][-1]["digest"] == rows["edit_refresh"][-1]["digest"]:
                     problems.append("tracked edit has no demonstrated effect")
-        for phase, samples in rows.items():
-            seen, failed = growth(samples)
-            notes.extend(f"{phase}: {s}" for s in seen)
-            if phase != "build":
-                problems.extend(f"{phase}: {s}" for s in failed)
-        persistent = any(r["filesWritten"] and r["rewrittenBytes"] for p in ("cold", "repeat", "warm") for r in rows[p])
+        excess = []
+        for phase, (base, active, unused) in rows.items():
+            compare_work(base, active, f"{phase}: active 8→32", notes, excess, active=True)
+            compare_work(base, unused, f"{phase}: unused 8→32", notes, excess)
+        persistent = any(r["rewrittenBytes"] for p in ("cold", "repeat", "warm") for r in rows[p])
         return json.dumps(dict(sizes=SIZES, persistent=persistent, phases=rows, growth=notes,
-                               missing=list(dict.fromkeys(problems))), separators=(",", ":")), ""
+                               missing=list(dict.fromkeys(problems)), excess=excess), separators=(",", ":")), ""
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, RecursionError) as exc:
         return "", f"measurement failed: {type(exc).__name__}"
 
@@ -1575,93 +1558,47 @@ def parse_profile_hotspots(
     return (prod_sites + test_sites)[:max_sites]
 
 
-def _evidence_error(baseline: str, candidate: str) -> str:
+def _evidence_error(baseline: str, candidate: str, earlier=()) -> str:
+    from hooks.lib.case_runner import SIZES, compare_work
     try:
         base, current = map(json.loads, (baseline, candidate))
-        before, after = base["phases"], current["phases"]
-        from hooks.lib.case_runner import SIZES
-        errors = list(current["missing"])
-        errors.extend("original: " + s for s in base["missing"] if "8→32" not in s)
-        if before.keys() != after.keys() or base["sizes"] != current["sizes"] or tuple(map(tuple, base["sizes"])) != SIZES:
+        after = current["phases"]
+        errors = [*base["missing"], *current["missing"], *current["excess"]]
+        required = {"cold", "repeat", "warm", "edit_refresh", "deferred"}
+        if not required <= after.keys() or tuple(map(tuple, current["sizes"])) != SIZES:
             return "missing matching caller sequence"
-        for phase in ("cold", "repeat", "warm", "edit_refresh", "deferred"):
-            if len(before[phase]) != len(SIZES) or len(after[phase]) != len(SIZES):
-                return f"missing {phase} scale evidence"
-            for left, right in zip(before[phase], after[phase]):
-                if not left["digest"] or left["digest"] != right["digest"] or left.get("declared") != right.get("declared"):
-                    errors.append(f"{phase}: preserved output differs")
-                for row in (left, right):
-                    if not row.get("peakBytes") or any(row.get(k) is None for k in
-                            ("cpuSeconds", "seconds", "writes", "writeBytes", "filesWritten", "storedBytes", "rewrittenBytes")):
-                        return f"missing {phase} runner observations"
-                if left.get("costUnit") != right.get("costUnit") or any(
-                        k in left and k not in right for k in ("cost", "rowsRead", "rowsRewritten", "setup", "deferred")):
-                    errors.append(f"{phase}: incomparable work")
-        for cold, edit in zip(after["cold"], after["edit_refresh"]):
-            if cold["rewrittenBytes"] or cold.get("rowsRewritten"):
-                for key in ("rowsRewritten", "rewrittenBytes", "filesWritten"):
-                    if cold.get(key, 0) and edit.get(key, 0) >= cold[key]:
-                        errors.append(f"unexplained refresh: {key} {edit[key]} >= cold {cold[key]}")
+        for previous in (base, *map(json.loads, earlier)):
+            if previous["sizes"] != current["sizes"] or previous["phases"].keys() != after.keys():
+                return "missing matching caller sequence"
+            for phase, samples in after.items():
+                prior = previous["phases"][phase]
+                if len(samples) != len(SIZES) or len(prior) != len(SIZES):
+                    return f"missing {phase} scale evidence"
+                for size, left, right in zip(SIZES, prior, samples):
+                    if previous is not base and (left["digest"] != right["digest"] or left["declared"] != right["declared"]
+                                                 or left.get("costUnit") != right.get("costUnit")):
+                        continue
+                    for row in (left, right):
+                        if not row["peakBytes"] or phase != "build" and not row["digest"] or any(row[k] is None for k in
+                                ("cpuSeconds", "seconds", "blockWriteBytes", "writes", "writeBytes", "filesWritten", "storedBytes", "rewrittenBytes")):
+                            return f"missing {phase} runner observations"
+                    compare_work(left, right, f"{phase} {size}", None, errors)
         return "; ".join(dict.fromkeys(errors))
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, AttributeError):
         return "missing runner observations"
-
-
-def _profile_delta(baseline: str, candidate: str) -> str:
-    return "=== ORIGINAL (compare corresponding phase and size) ===\n" + baseline + "\n" + (
-        _evidence_error(baseline, candidate) or "Preserved outputs equal; inspect residual growth.")
-
-
-def _hotspot_context(root: Path, profile_output: str, covered: dict[str, list[tuple[int, int]]],
-                     limit: int, label: str) -> list[str]:
-    hotspot_sites = parse_profile_hotspots(root, profile_output)
-    by_file: dict[str, list[tuple[int, int]]] = {}
-    for rel, ln in hotspot_sites:
-        by_file.setdefault(rel, []).append((ln, ln))
-    hotspot_parts: list[str] = []
-    hbudget = limit
-    for rel, ivs in by_file.items():
-        if hbudget <= 0:
-            break
-        src = (root / rel).read_text(encoding="utf-8", errors="replace")
-        hspans = _parse_enclosing_spans(rel, src, ivs)
-        existing = covered.get(rel, [])
-        fresh = []
-        for start, end in hspans:
-            for first, last in sorted(existing):
-                if first > end:
-                    break
-                if first > start:
-                    fresh.append((start, first - 1))
-                start = max(start, last + 1)
-            if start <= end:
-                fresh.append((start, end))
-        if fresh:
-            txt, used = _format_numbered_spans(rel, src, fresh, hbudget)
-            if txt:
-                hotspot_parts.append(txt)
-                hbudget -= used
-    if not hotspot_parts:
-        return []
-    return [f"=== PROFILED HOTSPOT ENCLOSING FUNCTIONS ({label}) ===\n" + "\n\n".join(hotspot_parts)]
-
 
 
 def build_review_context(
     repo_root: str | os.PathLike[str],
     touched_files: Sequence[str],
     *,
-    profile_output: str = "",
-    baseline_profile: str = "",
     max_side_lines: int = 1500,
-    max_hotspot_lines: int = 1200,
 ) -> str:
-    """Build mechanical review context: diff + enclosing functions + optional profiled hotspots."""
+    """Build mechanical review context: diff and enclosing functions."""
     root = Path(repo_root).resolve(strict=True)
     diff_parts: list[str] = []
     orig_parts: list[str] = []
     cand_parts: list[str] = []
-    cand_spans_by_file: dict[str, list[tuple[int, int]]] = {}
     orig_budget = max_side_lines
     cand_budget = max_side_lines
 
@@ -1712,7 +1649,6 @@ def build_review_context(
                     orig_budget -= used
             if new_ivs and cand_src and cand_budget > 0:
                 cspans = _parse_enclosing_spans(rel, cand_src, new_ivs)
-                cand_spans_by_file[rel] = cspans
                 txt, used = _format_numbered_spans(rel, cand_src, cspans, cand_budget)
                 if txt:
                     cand_parts.append(txt)
@@ -1722,7 +1658,6 @@ def build_review_context(
             cap = min(len(clines), max(1, cand_budget))
             body = [f"{ln}|{clines[ln - 1]}" for ln in range(1, cap + 1)]
             diff_parts.append(f"=== NEW FILE: {rel} ({len(clines)}L) ===\n" + "\n".join(body))
-            cand_spans_by_file[rel] = [(1, cap)]
             cand_budget = max(0, cand_budget - cap)
 
     sections: list[str] = []
@@ -1732,11 +1667,6 @@ def build_review_context(
         sections.append("=== ORIGINAL ENCLOSING FUNCTIONS (HEAD) ===\n" + "\n\n".join(orig_parts))
     if cand_parts:
         sections.append("=== CANDIDATE ENCLOSING FUNCTIONS (CURRENT) ===\n" + "\n\n".join(cand_parts))
-    if profile_output.strip():
-        sections.append("=== RUNTIME PROFILE (BEFORE REVIEW) ===\n" + profile_output.strip())
-        if baseline_profile and (delta := _profile_delta(baseline_profile, profile_output)):
-            sections.append(delta)
-        sections.extend(_hotspot_context(root, profile_output, cand_spans_by_file, max_hotspot_lines, "CURRENT"))
     return "\n\n".join(sections) + ("\n" if sections else "")
 
 
@@ -2114,8 +2044,24 @@ def run_fast_path(
         stage, error = ("selector", apply_error) if apply_error else ("", "")
         retried = False
 
+        observations = {}
+        probes = []
+        baseline_error = profile_error
+
+        def outcome():
+            nonlocal profile_after, profile_error
+            if not tree_sha or not profile_spec:
+                profile_after, profile_error = "", baseline_error or "missing candidate tree"
+                return
+            if tree_sha not in observations:
+                observations[tree_sha] = run_auto_profile(root, profile_spec, touched_files, profile_timeout_s)
+            profile_after, failure = observations[tree_sha]
+            earlier = (data for key, (data, err) in observations.items() if key != tree_sha and data and not err)
+            profile_error = baseline_error or failure or _evidence_error(profile_baseline, profile_after, earlier)
+
         def write(prompt: str, repair: bool = False) -> tuple[str, str]:
-            nonlocal applied, apply_mode, apply_error, touched_files, tree_sha, verify_res
+            nonlocal applied, apply_mode, apply_error, touched_files, tree_sha, verify_res, profile_after, profile_error
+            profile_after, profile_error = "", baseline_error
             name = "writer_repair" if repair else "writer"
             call = writer_runner(name, prompt, work / ("call2b" if repair else "call2"))
             calls.append(call)
@@ -2139,7 +2085,7 @@ def run_fast_path(
             nonlocal retried, touched_files
             retried = True
             if applied:
-                context = build_review_context(root, touched_files)
+                context = build_review_context(root, touched_files) + "\n=== CURRENT OBSERVATIONS ===\n" + profile_after
                 instruction = ("Emit only the corrective patch against the CURRENT candidate. "
                                "Newly added tests are not evidence of an existing suite. Remove them "
                                "if the original repository has no suite; preserve the implementation.")
@@ -2157,19 +2103,41 @@ def run_fast_path(
             if stage in ("apply", "syntax", "verify"):
                 stage, error = retry()
 
-        # Call 3: Fresh tool-less adversarial reviewer & direct structured patcher
-        if review and not stage:
-            def measure_repair(files: Sequence[str]) -> str:
-                nonlocal profile_error
-                if not profile_spec:
-                    return ""
-                measured, failure = run_auto_profile(root, profile_spec, files, profile_timeout_s)
-                profile_error = failure or _evidence_error(profile_baseline, measured)
-                return measured
-
-            profile_after = profile_before = measure_repair(touched_files)
+        if not stage:
+            outcome()
+            profile_before = profile_after
             if profile_before:
                 (work / "profile_before.txt").write_text(profile_before + "\n", encoding="utf-8")
+
+        def differential_error():
+            try:
+                runs = check_probes(probes)
+                if len(runs) != len(probes) or not all(r.matched for r in runs):
+                    return "repair failed differential verification"
+                return ""
+            except FastPathError as exc:
+                return str(exc) or "missing differential evidence"
+
+        def repair_candidate(patch, differential=False):
+            nonlocal touched_files, tree_sha, verify_res
+            snap = _snapshot_files(root, list(dict.fromkeys([*touched_files, *_candidate_patch_targets(patch)])))
+            result = verify_and_apply(root, patch, apply=True)
+            problem = result.error or "repair failed to apply"
+            if result.ok:
+                files = tuple(dict.fromkeys([*touched_files, *result.files]))
+                checked = verify_repo(root, files, verify_cmd=verify_cmd)
+                problem = checked["syntax_error"] or checked["verify_output"] or "repair failed verification"
+                if checked["syntax_ok"] and checked["verify_rc"] in (None, 0):
+                    problem = differential_error() if differential else ""
+                    if not problem:
+                        touched_files, tree_sha, verify_res = files, result.tree_sha, checked
+                        outcome()
+                        return ""
+            _restore_snapshot(root, snap)
+            return str(problem)
+
+        # Call 3: Fresh tool-less adversarial reviewer & direct structured patcher
+        if review and not stage:
             review_ctx = build_review_context(root, touched_files)
             review_ctx += "\n=== ORIGINAL ===\n" + profile_baseline + "\n=== CANDIDATE ===\n" + profile_before + "\n"
             if profile_error:
@@ -2202,32 +2170,9 @@ def run_fast_path(
                             review_error = "missing reviewer verdict"
                         review_status = "unverified" if profile_error or review_error else "clean"
                     else:
-                        pre_targets = _candidate_patch_targets(patch_body)
-                        snap = _snapshot_files(root, list(dict.fromkeys([*touched_files, *pre_targets])))
-                        r_res = verify_and_apply(root, patch_body, apply=True)
-                        if not r_res.ok:
-                            _restore_snapshot(root, snap)
-                            review_status = "reverted"
-                            review_reverted = True
-                            review_error = r_res.error
-                        else:
-                            combined_touched = tuple(dict.fromkeys([*touched_files, *r_res.files]))
-                            post_verify = verify_repo(root, combined_touched, verify_cmd=verify_cmd)
-                            if not post_verify["syntax_ok"] or post_verify["verify_rc"] not in (None, 0):
-                                review_error = str(post_verify["syntax_error"] or post_verify["verify_output"] or "post-review verification failed")
-                            else:
-                                measured = measure_repair(combined_touched)
-                                review_error = profile_error
-                            if review_error:
-                                _restore_snapshot(root, snap)
-                                review_status = "reverted"
-                                review_reverted = True
-                            else:
-                                profile_after = measured
-                                review_status = "repaired"
-                                touched_files = combined_touched
-                                tree_sha = r_res.tree_sha
-                                verify_res = post_verify
+                        review_error = repair_candidate(patch_body)
+                        review_reverted = bool(review_error)
+                        review_status = "reverted" if review_reverted else "repaired"
 
                 if probes and not review_reverted:
                     probe_count = len(probes)
@@ -2241,80 +2186,53 @@ def run_fast_path(
                         review_error = review_error or "incomplete differential evidence"
                     failing = [pr for pr in probe_results if not pr.matched]
                     probe_mismatches = len(failing)
-                    if failing:
+                    if failing and not review_error:
                         mismatch_txt = _format_probe_mismatches(failing)
                         (work / "probe_mismatches.txt").write_text(mismatch_txt, encoding="utf-8")
                         cand_ctx = build_review_context(root, touched_files)
                         repair_prompt = (
                             f"{PROBE_REPAIR_PREAMBLE.format(performance=performance)}=== TASK ===\n{task.strip()}\n\n"
-                            f"{mismatch_txt}\n\n{cand_ctx}"
+                            f"{mismatch_txt}\n\n{cand_ctx}\n=== ORIGINAL ===\n{profile_baseline}\n=== CURRENT ===\n{profile_after}\n{profile_error}"
                         )
                         call3b = reviewer_runner("probe_repair", repair_prompt, work / "call3b")
                         calls.append(call3b)
                         if call3b.rc == 0 and call3b.reply.strip():
-                            p3b_targets = _candidate_patch_targets(call3b.reply)
-                            snap3b = _snapshot_files(root, list(dict.fromkeys([*touched_files, *p3b_targets])))
-                            r3b = verify_and_apply(root, call3b.reply, apply=True)
-                            if not r3b.ok:
-                                _restore_snapshot(root, snap3b)
-                                review_error = f"probe repair failed to apply: {r3b.error}"
-                            else:
-                                touched3b = tuple(dict.fromkeys([*touched_files, *r3b.files]))
-                                v3b = verify_repo(root, touched3b, verify_cmd=verify_cmd)
-                                problem = None
-                                if not v3b["syntax_ok"] or v3b["verify_rc"] not in (None, 0):
-                                    problem = v3b["syntax_error"] or v3b["verify_output"] or "probe repair failed verification"
-                                else:
-                                    try:
-                                        rerun = check_probes(probes)
-                                        remaining = sum(not pr.matched for pr in rerun)
-                                        if remaining or len(rerun) != len(probes):
-                                            problem = f"probe repair matched {len(rerun) - remaining}/{len(probes)} probes"
-                                    except FastPathError as exc:
-                                        problem = str(exc)
-                                if problem is not None:
-                                    _restore_snapshot(root, snap3b)
-                                    review_error = str(problem)
-                                else:
-                                    # A confirmed correctness fix must not revert to a known mismatch.
-                                    profile_after = measure_repair(touched3b)
-                                    probe_repaired = True
-                                    review_status = "repaired"
-                                    touched_files = touched3b
-                                    tree_sha = r3b.tree_sha
-                                    verify_res = v3b
+                            review_error = repair_candidate(call3b.reply, differential=True)
+                            probe_repaired = not review_error
+                            if probe_repaired:
+                                review_status = "repaired"
 
-            if profile_after:
-                (work / "profile_after.txt").write_text(profile_after + "\n", encoding="utf-8")
-            if profile_error or review_error or probe_mismatches and not probe_repaired:
-                stage, error = "evidence", profile_error or review_error or "unresolved differential mismatch"
-                review_status = "unverified"
-
-        while quality_gate is not None and not stage:
-            try:
-                error = quality_gate(tree_sha) if tree_sha else "missing candidate tree"
-            except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:
-                error = str(exc) or type(exc).__name__
-            if not error:
+        while not stage:
+            if review_error or probe_mismatches and not probe_repaired:
+                stage, error = "evidence", review_error or "unresolved differential mismatch"
                 break
-            stage = "quality_gate"
+            if profile_error:
+                stage, error = "evidence", profile_error
+                if baseline_error:
+                    break
+            elif quality_gate is not None:
+                try:
+                    error = quality_gate(tree_sha) if tree_sha else "missing candidate tree"
+                except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:
+                    error = str(exc) or type(exc).__name__
+                if not error:
+                    break
+                stage = "quality_gate"
+            else:
+                break
             if retried:
                 break
             stage, error = retry()
-            if review and not stage:
-                profile_after = measure_repair(touched_files)
-                (work / "profile_after.txt").write_text(profile_after + "\n", encoding="utf-8")
-                if probes:
-                    try:
-                        results = check_probes(probes)
-                        if len(results) != len(probes) or not all(r.matched for r in results):
-                            review_error = "quality repair failed differential verification"
-                    except FastPathError as exc:
-                        review_error = str(exc) or "missing differential evidence"
-                if profile_error or review_error:
-                    stage, error, review_status = "evidence", profile_error or review_error, "unverified"
-                else:
+            if not stage:
+                outcome()
+                if review:
                     review_status = "repaired"
+                if probes:
+                    review_error = differential_error()
+        if stage == "evidence" and review:
+            review_status = "unverified"
+        if profile_after:
+            (work / "profile_after.txt").write_text(profile_after + "\n", encoding="utf-8")
 
         wall_s = round(time.monotonic() - t_total, 2)
         result: dict[str, object] = {
