@@ -1842,18 +1842,15 @@ def run_differential_probes(
                     pending = pool.submit(case_runner.run_case, orig[0], [*orig[1], probe.cmd], timeout_s, orig[2])
                     tree, c_out, c_err = case_runner.run_case(cand[0], [*cand[1], probe.cmd], timeout_s, cand[2])
                     base, o_out, o_err = pending.result()
-                    kind = "change" if base["outcome"] == "failed" else "kept"
-                    decision = case_runner.verdict(kind, base, tree, require_result=True)
+                    reason = ""
+                    if tree["outcome"] != "passed":
+                        reason = "fails on the candidate"
+                    elif base["outcome"] == "passed" and base.get("result", o_out) != tree.get("result", c_out):
+                        reason = "output differs"
                     results.append(ProbeRunResult(
-                        spec=probe,
-                        orig_rc=base["exitCode"],
-                        orig_stdout=diagnostic(o_out, 2000),
-                        orig_stderr=diagnostic(o_err, 1000),
-                        cand_rc=tree["exitCode"],
-                        cand_stdout=diagnostic(c_out, 2000),
-                        cand_stderr=diagnostic(c_err, 1000),
-                        matched=decision["verdict"] == "pass",
-                        mismatch_reason="" if decision["verdict"] == "pass" else decision.get("why", ""),
+                        probe, base["exitCode"], diagnostic(o_out, 2000), diagnostic(o_err, 1000),
+                        tree["exitCode"], diagnostic(c_out, 2000), diagnostic(c_err, 1000),
+                        not reason, reason,
                     ))
             return results
         finally:
@@ -2089,9 +2086,16 @@ def run_fast_path(
             except FastPathError as exc:
                 return str(exc) or "missing differential evidence"
 
+        writer_snap = None
+        writer_state = touched_files, tree_sha, verify_res, profile_error
+
         def repair_candidate(patch, differential=False):
-            nonlocal touched_files, tree_sha, verify_res
-            snap = _snapshot_files(root, list(dict.fromkeys([*touched_files, *_candidate_patch_targets(patch)])))
+            nonlocal touched_files, tree_sha, verify_res, writer_snap
+            targets = _candidate_patch_targets(patch)
+            if writer_snap is None:
+                writer_snap = _snapshot_files(root, list(dict.fromkeys([*touched_files, *targets])))
+            else:
+                writer_snap.update(_snapshot_files(root, [p for p in targets if p not in writer_snap]))
             result = verify_and_apply(root, patch, apply=True)
             problem = result.error or "repair failed to apply"
             if result.ok:
@@ -2104,7 +2108,6 @@ def run_fast_path(
                         touched_files, tree_sha, verify_res = files, result.tree_sha, checked
                         outcome()
                         return ""
-            _restore_snapshot(root, snap)
             return str(problem)
 
         # Call 3: Fresh tool-less adversarial reviewer & direct structured patcher
@@ -2136,23 +2139,21 @@ def run_fast_path(
 
                 if not review_reverted:
                     cleaned_patch = strip_outer_fence(patch_body).strip()
-                    if not cleaned_patch or cleaned_patch.upper() == "CLEAN":
-                        if not cleaned_patch:
-                            review_error = "missing reviewer verdict"
-                        review_status = "unverified" if review_error else "clean"
+                    if not cleaned_patch:
+                        review_error = "missing reviewer verdict"
+                    elif cleaned_patch.upper() == "CLEAN":
+                        review_status = "clean"
                     else:
                         review_error = repair_candidate(patch_body)
-                        review_reverted = bool(review_error)
-                        review_status = "reverted" if review_reverted else "repaired"
+                        review_status = "repaired"
 
-                if probes and not review_reverted:
+                if probes and (writer_snap is None or not review_error):
                     probe_count = len(probes)
                     try:
                         probe_results = check_probes(probes)
                     except FastPathError as exc:
                         probe_results = []
-                        if not review_error:
-                            review_error = f"probe skipped: {exc}"
+                        review_error = review_error or f"probe skipped: {exc}"
                     if len(probe_results) != len(probes):
                         review_error = review_error or "incomplete differential evidence"
                     failing = [pr for pr in probe_results if not pr.matched]
@@ -2170,25 +2171,27 @@ def run_fast_path(
                         if call3b.rc == 0 and call3b.reply.strip():
                             review_error = repair_candidate(call3b.reply, differential=True)
                             probe_repaired = not review_error
-                            if probe_repaired:
-                                review_status = "repaired"
+                            review_status = "repaired"
+                    if failing and not probe_repaired:
+                        review_error = review_error or "unresolved differential mismatch"
 
-        while not stage:
-            if review_error or probe_mismatches and not probe_repaired:
-                stage, error = "evidence", review_error or "unresolved differential mismatch"
+            if review_error:
+                if writer_snap is None:
+                    stage, error, review_status = "evidence", review_error, "unverified"
+                else:
+                    _restore_snapshot(root, writer_snap)
+                    touched_files, tree_sha, verify_res, profile_error = writer_state
+                    profile_after, review_status, review_reverted = profile_before, "reverted", True
+
+        while not stage and quality_gate is not None:
+            try:
+                error = quality_gate(tree_sha) if tree_sha else "missing candidate tree"
+            except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:
+                error = str(exc) or type(exc).__name__
+            if not error or retried:
+                stage = "quality_gate" if error else ""
                 break
-            if quality_gate is not None:
-                try:
-                    error = quality_gate(tree_sha) if tree_sha else "missing candidate tree"
-                except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:
-                    error = str(exc) or type(exc).__name__
-                if not error:
-                    break
-                stage = "quality_gate"
-            else:
-                break
-            if retried:
-                break
+            stage = "quality_gate"
             stage, error = retry()
             if not stage:
                 outcome()
@@ -2196,8 +2199,8 @@ def run_fast_path(
                     review_status = "repaired"
                 if probes:
                     review_error = differential_error()
-        if stage == "evidence" and review:
-            review_status = "unverified"
+                    if review_error:
+                        stage, error, review_status = "evidence", review_error, "unverified"
         if profile_after:
             (work / "profile_after.txt").write_text(profile_after + "\n", encoding="utf-8")
 
