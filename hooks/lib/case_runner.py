@@ -937,13 +937,17 @@ def restore_floor(identity: RepoIdentity, author_folder: str | CaseOwners | None
 def verdict(kind: str, original: JsonObject, tree: JsonObject) -> JsonObject:
     """The one rule. A `change` probe fails on the original and passes on the tree; a `kept` probe passes on both;
     an `observe` or `floor` row passes on the tree (original decides nothing); a printed WORKFLOW_RESULT is
-    the same on both; a run that timed out or was killed for memory decides nothing.
+    the same on both, and a `change` probe prints it on the original; a run that timed out or was killed for memory
+    decides nothing.
     `version` names the side a verdict other than pass comes from: the original's makes a probe unfit for approval."""
     for version, arm in (("original", original), ("candidate", tree)):
         if arm["outcome"] == "incomplete":
             return {"verdict": "incomplete", "version": version, "why": "did not finish: " + str(arm.get("error") or "it ran past its limit")}
         if arm.get("protocolError"):
             return {"verdict": "fail", "version": version, "why": "prints an " + arm["protocolError"]}
+    if kind == "change" and "result" not in original:  # an assertion before it hides every case after it
+        return {"verdict": "fail", "version": "original",
+                "why": "prints no WORKFLOW_RESULT on the original: collect every case and print preserved outputs before asserting"}
     if kind not in ("floor", "observe") and (original["outcome"] == "passed") == (kind == "change"):
         return {"verdict": "fail", "version": "original", "why": "passes on the original: a change probe fails there" if kind == "change"
                 else "fails on the original: a kept probe passes on both versions"}
