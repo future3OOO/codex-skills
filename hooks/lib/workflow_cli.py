@@ -376,7 +376,26 @@ def _fast(identity: RepoIdentity, intent: str) -> JsonObject | None:
         if not patch or clean_head() != base:
             return None
         _git(identity, "apply", "--whitespace=nowarn", "-", stdin=patch)
-        return {"fast": "applied", "tree": tree, "requests": result["requests"], "totalTokens": result["total_tokens"]}
+        receipt: JsonObject = {
+            "fast": "applied",
+            "tree": tree,
+            "requests": result["requests"],
+            "totalTokens": result["total_tokens"],
+        }
+        for src, dst in (
+            ("input_tokens", "inputTokens"),
+            ("cached_input_tokens", "cachedInputTokens"),
+            ("output_tokens", "outputTokens"),
+            ("uncached_tokens", "uncachedTokens"),
+            ("review_status", "reviewStatus"),
+            ("review_reverted", "reviewReverted"),
+            ("probe_count", "probeCount"),
+            ("probe_mismatches", "probeMismatches"),
+            ("probe_repaired", "probeRepaired"),
+        ):
+            if src in result:
+                receipt[dst] = result[src]
+        return receipt
     except (OSError, ValueError, subprocess.SubprocessError, RuntimeError):
         return None
 
