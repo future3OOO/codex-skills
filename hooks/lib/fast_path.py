@@ -2,8 +2,7 @@
 """Three-call tool-less fast-path engine atop ``structured_patch``.
 
 Pipeline:
-1. ``build_outline`` — multi-language stdlib outliner (Python AST; Go, JS/TS, Rust brace-aware
-   scanners) with large-repo size-aware summarization.
+1. ``build_outline`` — tracked text outlines with large-repo size-aware summarization.
 2. Call 1 (Selector) — 1 tool-less model request returning ``path:start-end`` ranges.
 3. ``extract_ranges`` — mechanical extraction of merged, clamped numbered source lines.
 4. Call 2 (Writer) — 1 tool-less model request emitting ``<<<FILE/<<<SEARCH/<<<REPLACE/<<<END``
@@ -40,7 +39,7 @@ from hooks.lib.structured_patch import (
 )
 
 _RANGE_RE = re.compile(
-    r"^(?:[-*+]\s+)?`?([A-Za-z0-9_./-]+\.[A-Za-z0-9_]+):L?(\d+)(?:-L?(\d+))?`?(?:\s*(?:#.*|\(.*\)))?$"
+    r"^(?:[-*+][ \t]+)?`?((?!\s)[^`:\x00-\x1f]+(?<!\s)):L?(\d+)(?:-L?(\d+))?`?(?:[ \t]*(?:#.*|\(.*\)))?$"
 )
 _STRIP_ENV_KEYS = (
     "CODEX_THREAD_ID",
@@ -51,7 +50,6 @@ _STRIP_ENV_KEYS = (
     "CODEX_ADVISOR_ACTIVE",
 )
 _TOOL_CALL_TYPES = ("function_call", "custom_tool_call", "local_shell_call", "web_search_call")
-_SOURCE_EXTS = (".py", ".go", ".js", ".ts", ".tsx", ".jsx", ".mjs", ".cjs", ".rs", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".java", ".rb", ".cs", ".swift", ".kt")
 _EXCLUDED_DIRS = frozenset({
     "vendor", "node_modules", "__pycache__", "target", "dist", "build",
     "third_party", "testdata", "fixtures",
@@ -66,15 +64,12 @@ _GO_FUNC_RE = re.compile(r"^func\s+(\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:
 _GO_TYPE_RE = re.compile(r"^type\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*(struct|interface)?")
 _GO_TYPE_BLOCK_RE = re.compile(r"^type\s*\(")
 _GO_GROUP_TYPE_RE = re.compile(r"^\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*(struct|interface)\b")
-_JSTS_CLASS_RE = re.compile(r"^(?:export\s+(?:default\s+)?)?(?:abstract\s+)?(class|interface|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)")
-_JSTS_TYPE_RE = re.compile(r"^(?:export\s+)?type\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*=")
-_JSTS_FUNC_RE = re.compile(r"^(?:export\s+(?:default\s+)?)?(async\s+)?function\s*\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)")
-_JSTS_ARROW_RE = re.compile(r"^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*(async\s+)?\(([^)]*)\)\s*(?::[^=]+)?=>")
-_JSTS_METHOD_RE = re.compile(r"^(?:(?:public|private|protected|static|readonly|override|async|get|set)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)\s*(?::[^{]+)?\{")
-_JSTS_CONTROL = frozenset({"if", "for", "while", "switch", "catch", "with", "return", "else"})
-_RUST_ITEM_RE = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?(?:(async|unsafe|const)\s+)*(struct|enum|trait|mod)\s+([A-Za-z_][A-Za-z0-9_]*)")
-_RUST_IMPL_RE = re.compile(r"^(?:unsafe\s+)?impl(?:<[^>]*>)?\s+([^{;]+)")
-_RUST_FN_RE = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe|const|extern(?:\s+\"[^\"]*\")?)\s+)*fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)")
+_DECL = re.compile(
+    r"^(?!if\b|for\b|while\b|switch\b|catch\b|return\b|throw\b|else\b|new\b)"
+    r"(?:[^;{}]*\b(?:class|interface|enum|struct|trait|impl|mod|module|namespace|type|def|fn|fun|func|function|sub|proc|record)\s+\S"
+    r"|[\w$~][^;{}()]*\([^;{}]*\)(?:\s*$|[^;{}.]*\{)"
+    r"|(?:export\s+)?(?:const|let|var)\s+[\w$]+[^;]*=>)"
+)
 
 MINIMAL_INSTRUCTIONS = (
     "You are a concise, exact code editor. "
@@ -239,27 +234,23 @@ def _is_excluded_path(rel: str) -> bool:
 
 
 def _tracked_source_files(root: Path, scope_paths: Sequence[str] | None = None) -> list[str]:
-    proc = subprocess.run(
-        ["git", "-C", str(root), "ls-files"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode == 0:
-        candidates = [p for p in proc.stdout.splitlines() if p and p.endswith(_SOURCE_EXTS) and (root / p).is_file()]
-    else:
-        candidates = [
-            p.relative_to(root).as_posix()
-            for p in root.rglob("*")
-            if p.is_file() and p.name.endswith(_SOURCE_EXTS)
-        ]
-    if scope_paths:
-        prefixes = tuple(sp.strip().strip("/") for sp in scope_paths if sp.strip())
-        return sorted(
-            p for p in candidates
-            if any(p == pref or p.startswith(pref + "/") for pref in prefixes)
-        )
-    return sorted(p for p in candidates if not _is_excluded_path(p))
+    proc = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True)
+    candidates = (map(os.fsdecode, proc.stdout.rstrip(b"\0").split(b"\0")) if not proc.returncode
+                  else (p.relative_to(root).as_posix() for p in root.rglob("*")))
+    prefixes = tuple(sp.strip().strip("/") for sp in scope_paths or () if sp.strip())
+    files = []
+    safe_dirs = {root: True}
+    for rel in candidates:
+        if not rel or not rel.isprintable() or (not any(rel == p or rel.startswith(p + "/") for p in prefixes)
+                                                if scope_paths else _is_excluded_path(rel)):
+            continue
+        path = root / rel
+        parent = path.parent
+        if parent not in safe_dirs:
+            safe_dirs[parent] = parent.resolve().is_relative_to(root)
+        if safe_dirs[parent] and not path.is_symlink() and path.is_file():
+            files.append(rel)
+    return sorted(files)
 
 
 def _compact_param_list(raw: str) -> str:
@@ -430,107 +421,18 @@ def _outline_go(rel: str, src: str) -> list[str]:
     return out
 
 
-def _outline_jsts(rel: str, src: str) -> list[str]:
-    lines = src.splitlines()
-    out = [f"# {rel} {len(lines)}"]
-    i, n = 0, len(lines)
-    class_end = 0
-    while i < n:
-        raw = lines[i]
-        stripped = raw.strip()
-        if not stripped or stripped.startswith(("//", "/*", "*")):
-            i += 1
-            continue
-        indent_len = len(raw) - len(raw.lstrip(" \t"))
-        in_class = (i + 1) <= class_end and indent_len > 0
-        if not in_class:
-            mc = _JSTS_CLASS_RE.match(stripped)
-            if mc:
-                kind, name = mc.group(1), mc.group(2)
-                end = _brace_end_line(lines, i, raw_backtick=True)
-                out.append(f"{kind} {name} {i + 1}-{end}")
-                if kind == "class":
-                    class_end = max(class_end, end)
-                    i += 1
-                else:
-                    i = max(i + 1, end)
-                continue
-            mt = _JSTS_TYPE_RE.match(stripped)
-            if mt:
-                end = _brace_end_line(lines, i, raw_backtick=True) if "{" in stripped else i + 1
-                out.append(f"type {mt.group(1)} {i + 1}-{end}")
-                i = max(i + 1, end)
-                continue
-            mf = _JSTS_FUNC_RE.match(stripped)
-            if mf:
-                kw = "async fn " if mf.group(1) else "fn "
-                sig = _compact_param_list(mf.group(3))
-                end = _brace_end_line(lines, i, raw_backtick=True)
-                out.append(f"{kw}{mf.group(2)}({sig}) {i + 1}-{end}" if sig else f"{kw}{mf.group(2)} {i + 1}-{end}")
-                i = max(i + 1, end)
-                continue
-            ma = _JSTS_ARROW_RE.match(stripped)
-            if ma and indent_len == 0:
-                kw = "async fn " if ma.group(2) else "fn "
-                sig = _compact_param_list(ma.group(3))
-                end = _brace_end_line(lines, i, raw_backtick=True) if "{" in stripped else i + 1
-                out.append(f"{kw}{ma.group(1)}({sig}) {i + 1}-{end}" if sig else f"{kw}{ma.group(1)} {i + 1}-{end}")
-                i = max(i + 1, end)
-                continue
-        else:
-            mm = _JSTS_METHOD_RE.match(stripped)
-            if mm and mm.group(1) not in _JSTS_CONTROL:
-                sig = _compact_param_list(mm.group(2))
-                end = _brace_end_line(lines, i, raw_backtick=True)
-                out.append(f" {mm.group(1)}({sig}) {i + 1}-{end}" if sig else f" {mm.group(1)} {i + 1}-{end}")
-                i = max(i + 1, end)
-                continue
-        i += 1
-    return out
-
-
-def _outline_rust(rel: str, src: str) -> list[str]:
-    lines = src.splitlines()
-    out = [f"# {rel} {len(lines)}"]
-    i, n = 0, len(lines)
-    block_end = 0
-    while i < n:
-        raw = lines[i]
-        stripped = raw.strip()
-        if not stripped or stripped.startswith(("//", "/*", "*")):
-            i += 1
-            continue
-        indent_len = len(raw) - len(raw.lstrip(" \t"))
-        in_block = (i + 1) <= block_end and indent_len > 0
-        if not in_block:
-            mi = _RUST_IMPL_RE.match(stripped)
-            if mi and "{" in stripped:
-                end = _brace_end_line(lines, i)
-                out.append(f"impl {mi.group(1).strip()} {i + 1}-{end}")
-                block_end = max(block_end, end)
-                i += 1
-                continue
-            mt = _RUST_ITEM_RE.match(stripped)
-            if mt:
-                kind, name = mt.group(2), mt.group(3)
-                end = _brace_end_line(lines, i) if "{" in stripped else i + 1
-                out.append(f"{kind} {name} {i + 1}-{end}")
-                if kind in ("trait", "mod") and "{" in stripped:
-                    block_end = max(block_end, end)
-                    i += 1
-                else:
-                    i = max(i + 1, end)
-                continue
-        mf = _RUST_FN_RE.match(stripped)
-        if mf and (indent_len == 0 or in_block):
-            sig = _compact_param_list(mf.group(2))
-            end = _brace_end_line(lines, i) if "{" in stripped else i + 1
-            pref = " " if in_block else "fn "
-            out.append(f"{pref}{mf.group(1)}({sig}) {i + 1}-{end}" if sig else f"{pref}{mf.group(1)} {i + 1}-{end}")
-            i = max(i + 1, end)
-            continue
-        i += 1
-    return out
+def _block_end(lines, i):
+    raw = lines[i]
+    last = i + 1
+    if "{" in raw or last < len(lines) and lines[last].lstrip().startswith("{"):
+        return _brace_end_line(lines, i, raw_backtick=True)
+    indent = len(raw) - len(raw.lstrip())
+    while last < len(lines):
+        line = lines[last]
+        if line.strip() and len(line) - len(line.lstrip()) <= indent:
+            return last + int(line.strip() == "end")
+        last += 1
+    return last
 
 
 def _outline_file(rel: str, src: str) -> list[str]:
@@ -538,9 +440,26 @@ def _outline_file(rel: str, src: str) -> list[str]:
         return _outline_python(rel, src)
     if rel.endswith(".go"):
         return _outline_go(rel, src)
-    if rel.endswith(".rs"):
-        return _outline_rust(rel, src)
-    return _outline_jsts(rel, src)
+    lines = src.splitlines()
+    out = [f"# {rel} {len(lines)}"]
+    end = 0
+    for i, raw in enumerate(lines, 1):
+        if i <= end:
+            continue
+        header = raw.strip()
+        if not header or header.startswith(("//", "/*", "*", "#", "--")) or not _DECL.match(header[:512]):
+            continue
+        label = header[:140].partition("{")[0].rstrip()
+        last = _block_end(lines, i - 1)
+        if not re.search(r"\b(?:class|interface|struct|impl|trait|namespace|module|mod|enum|record|describe|context)\b", label):
+            end = last
+        out.append(f"{' ' if raw[0].isspace() else ''}{label} {i}-{last}")
+    if len(out) == 1:
+        for i in range(0, len(lines), 64):
+            sample = next((s.strip() for s in lines[i:i + 64] if s.strip()), "")
+            if sample:
+                out.append(f"{sample[:96]} {i + 1}-{min(i + 64, len(lines))}")
+    return out
 
 
 def _task_relevance_score(rel: str, task_lower: str, task_tokens: set[str]) -> int:
@@ -584,7 +503,9 @@ def build_outline(
     scope_paths: Sequence[str] | None = None,
     max_outline_bytes: int = 48_000,
 ) -> str:
-    """Build a compact multi-language outline (Python AST; Go, JS/TS, Rust) with size cap."""
+    """Build a byte-bounded outline of tracked text, including extensionless sources."""
+    if max_outline_bytes <= 0:
+        return ""
     root = Path(repo_root).resolve(strict=True)
     files = _tracked_source_files(root, scope_paths=scope_paths)
     if not files:
@@ -595,9 +516,14 @@ def build_outline(
 
     def section(rel: str) -> str:
         if rel not in sections:
-            src = (root / rel).read_text(encoding="utf-8", errors="replace")
+            with (root / rel).open("rb") as stream:
+                if b"\0" in stream.peek(8192):
+                    sections[rel] = ""
+                    return ""
+                src = io.TextIOWrapper(stream, encoding="utf-8", errors="replace").read()
+            outline = _outline_file(rel, src)
             counts[rel] = src.count("\n") + bool(src and not src.endswith("\n"))
-            sections[rel] = "\n".join(_outline_file(rel, src)) + "\n"
+            sections[rel] = "\n".join(outline) + "\n"
         return sections[rel]
 
     if len(files) <= 100:
@@ -624,14 +550,22 @@ def build_outline(
     detailed: set[str] = set()
     for rel in ranked:
         chunk = section(rel)
-        cbytes = len(chunk.encode("utf-8"))
-        if used_bytes + cbytes > detail_budget and detailed:
-            break
+        if not chunk:
+            continue
+        encoded = chunk.encode("utf-8")
+        cbytes = len(encoded)
+        if used_bytes + cbytes > detail_budget:
+            if detailed:
+                break
+            cbytes = encoded.rfind(b"\n", 0, detail_budget) + 1
+            if not cbytes:
+                continue
+            chunk = encoded[:cbytes].decode("utf-8")
         out.append(chunk)
         used_bytes += cbytes
         detailed.add(rel)
 
-    rest = [r for r in files if r not in detailed]
+    rest = [r for r in files if r not in detailed and sections.get(r) != ""]
     if rest:
         by_dir: dict[str, list[str]] = {}
         for rel in rest:
@@ -661,16 +595,20 @@ def build_outline(
                     nlines = counts[rel]
                 else:
                     with (root / rel).open("rb") as stream:
+                        if b"\0" in stream.peek(8192):
+                            continue
                         nlines = sum(1 for _ in stream)
                 items.append(f"{PurePosixPath(rel).name}({nlines})")
             line = f"{directory}/ ({len(rels)}): " + ", ".join(items) + extra
-            if idx_bytes + len(line) + 1 + len(footer) + 1 > rem_budget:
+            size = len(line.encode("utf-8")) + 1
+            if idx_bytes + size + len(footer) + 1 > rem_budget:
                 if idx_bytes + len(footer) + 1 <= rem_budget:
                     idx_lines.append(footer)
                 break
             idx_lines.append(line)
-            idx_bytes += len(line) + 1
-        out.append("\n".join(idx_lines) + "\n")
+            idx_bytes += size
+        if idx_bytes <= rem_budget:
+            out.append("\n".join(idx_lines) + "\n")
     return "".join(out)
 
 
@@ -1206,69 +1144,125 @@ def _go_test_slices(src: str) -> dict[str, str]:
     return found
 
 
+def _head(root: Path, rel: str) -> str:
+    proc = subprocess.run(["git", "cat-file", "blob", f"HEAD:./{rel}"], cwd=root, capture_output=True,
+                          text=True, encoding="utf-8", errors="replace")
+    return proc.stdout if not proc.returncode else ""
+
+
+def _test_rules(root: Path):
+    """HEAD:.fast-path-tests.json: array of {glob, case, argv} rules, first match wins.
+    case is a line regex capturing the case name in group 1. argv is shell-free;
+    use {file}, {line}, {name} or {regex} (escaped name) for a direct case.
+    Example: [{"glob":"*.rb","case":"^ *it '([^']+)'","argv":["bundle","exec",
+    "rspec","{file}:{line}"]}]. Never infer a whole-suite command.
+    """
+    rules = json.loads(_head(root, ".fast-path-tests.json") or "[]")
+    for rule in rules:
+        argv = rule["argv"]
+        pattern = re.compile(rule["case"])
+        if not (pattern.groups and isinstance(argv, list) and argv and argv[0] and
+                all(isinstance(a, str) and "\0" not in a and
+                    not re.search(r"\{(?!file\}|name\}|regex\}|line\})|(?<!\w)\}", a) for a in argv) and
+                not re.search(r"[{}]", argv[0]) and
+                any(re.search(r"\{(?:name|regex|line)\}", a) for a in argv[1:])):
+            raise ValueError("expected a direct case selector in .fast-path-tests.json")
+        yield rule["glob"], pattern, argv
+    manifest = root / "package.json"
+    if manifest.is_file() and not manifest.is_symlink():
+        original = _head(root, "package.json")
+        if original and manifest.read_text(encoding="utf-8", errors="replace") == original:
+            scripts = json.loads(original).get("scripts") or {}
+            script = scripts.get("test") or ""
+            if re.fullmatch(r"(?:vitest(?: run)?|jest)(?: --(?:coverage|silent|runInBand|ci|run))*", script):
+                args = (["--runTestsByPath"] if script.startswith("jest") else
+                        [] if {"run", "--run"}.intersection(script.split()) else ["--run"])
+                for glob in ("*.test.*", "*.spec.*", "__tests__/*"):
+                    yield glob, re.compile(r"""^\s*(?:it|test)\s*\(\s*(['"`])([^\\`'"]+)\1\s*,"""), [
+                        "npm", "--ignore-scripts", "test", "--", *args, "./{file}", "-t", "^{regex}$"]
+    if (root / "CMakeLists.txt").is_file():
+        for glob in ("*.cc", "*.cpp", "*.cxx", "*.C"):
+            yield glob, re.compile(r"^\s*TEST(?:_F)?\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)"), [
+                "ctest", "--test-dir", "build", "--no-tests=error", "-R", "^{regex}$"]
+
+
+def _case_slices(src, pattern, runner=None):
+    lines = src.splitlines()
+    cases, scopes = {}, []
+    for i, line in enumerate(lines):
+        if runner == "npm":
+            while scopes and scopes[-1][0] <= i:
+                scopes.pop()
+            if group := re.match(r"""^\s*describe\s*\(\s*(['"`])([^\\`'"]+)\1\s*,""", line):
+                scopes.append((_block_end(lines, i), group[2]))
+                continue
+        if not (m := pattern.match(line)) or not m[1]:
+            continue
+        name = (" ".join([*(s[1] for s in scopes), m[2]]) if runner == "npm" else
+                ".".join(m.groups()) if runner == "ctest" else m[1])
+        end = _block_end(lines, i)
+        cases[name] = (i + 1, "\n".join(lines[i:end]).rstrip("\n")) if name not in cases else None
+    return cases
+
+
 def discover_touched_tests(
     repo_root: str | os.PathLike[str],
     touched_files: Sequence[str],
     *,
     max_tests: int = 12,
 ) -> dict[str, list[str]]:
-    """Discover ONLY newly added or modified test functions in touched Python/Go test files."""
+    """Group changed cases by runner; argv: keys encode repository commands."""
     root = Path(repo_root).resolve(strict=True)
-    unittest_targets: list[str] = []
-    pytest_targets: list[str] = []
-    go_by_pkg: dict[str, list[str]] = {}
-
-    for rel in touched_files:
-        target = root / rel
-        if not target.is_file():
-            continue
-        if _is_python_test_file(rel):
-            cand_src = target.read_text(encoding="utf-8", errors="replace")
-            orig_proc = subprocess.run(
-                ["git", "-C", str(root), "show", f"HEAD:{rel}"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            orig_map = _python_test_slices(orig_proc.stdout) if orig_proc.returncode == 0 else {}
-            cand_map = _python_test_slices(cand_src)
-            mod = rel[:-3].replace("/", ".")
-            for key, (kind, body) in cand_map.items():
-                prev = orig_map.get(key)
-                if prev is not None and prev[1] == body:
-                    continue
-                if kind == "unittest":
-                    unittest_targets.append(f"{mod}.{key}")
-                else:
-                    nodeid = f"{rel}::{key.replace('.', '::')}"
-                    pytest_targets.append(nodeid)
-        elif rel.endswith("_test.go"):
-            cand_src = target.read_text(encoding="utf-8", errors="replace")
-            orig_proc = subprocess.run(
-                ["git", "-C", str(root), "show", f"HEAD:{rel}"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            orig_map = _go_test_slices(orig_proc.stdout) if orig_proc.returncode == 0 else {}
-            cand_map = _go_test_slices(cand_src)
-            parent = PurePosixPath(rel).parent.as_posix()
-            pkg = "." if parent == "." else f"./{parent}"
-            for name, body in cand_map.items():
-                if orig_map.get(name) == body:
-                    continue
-                go_by_pkg.setdefault(pkg, []).append(name)
-
     result: dict[str, list[str]] = {}
-    if unittest_targets:
-        result["unittest"] = unittest_targets[:max_tests]
-    if pytest_targets:
-        rem = max(0, max_tests - len(result.get("unittest", [])))
-        if rem > 0:
-            result["pytest"] = pytest_targets[:rem]
-    for pkg, names in go_by_pkg.items():
-        if names:
-            result[f"go:{pkg}"] = names[:max_tests]
+    if max_tests <= 0:
+        return result
+    rules = list(_test_rules(root)) if touched_files else []
+    for rel in dict.fromkeys(touched_files):
+        path = PurePosixPath(rel)
+        target = root / rel
+        if (path.is_absolute() or ".." in path.parts or rel.startswith("-") or target.is_symlink()
+                or not target.is_file() or not target.resolve().is_relative_to(root)):
+            continue
+        rule = next(((p, a) for glob, p, a in rules if path.match(glob)), None)
+        python = _is_python_test_file(rel)
+        if not rule and not python and not rel.endswith("_test.go"):
+            continue
+        src = target.read_text(encoding="utf-8", errors="replace")
+        old = _head(root, rel)
+        if src == old:
+            continue
+        if rule:
+            pattern, argv = rule
+            runner = ("npm" if argv[:3] == ["npm", "--ignore-scripts", "test"] and pattern.groups == 2 else
+                      "ctest" if argv[:3] == ["ctest", "--test-dir", "build"] and pattern.groups == 2 else None)
+            before = _case_slices(old, pattern, runner)
+            for name, case in _case_slices(src, pattern, runner).items():
+                if not case or before.get(name) and before[name][1] == case[1]:
+                    continue
+                cmd = [a.format(file=rel, line=case[0], name=name, regex=re.escape(name)) for a in argv]
+                if any("\0" in a for a in cmd) or name.startswith("-") and name in cmd:
+                    raise ValueError("unsafe test selector")
+                result.setdefault("argv:" + json.dumps(cmd), []).append(f"{rel}:{name}")
+                max_tests -= 1
+                if max_tests <= 0:
+                    return result
+            continue
+        slices = _python_test_slices if python else _go_test_slices
+        before = slices(old)
+        for name, case in slices(src).items():
+            if before.get(name) == case:
+                continue
+            if python:
+                key = case[0]
+                label = (rel[:-3].replace("/", ".") + "." + name if key == "unittest"
+                         else rel + "::" + name.replace(".", "::"))
+            else:
+                key = "go:" + ("." if str(path.parent) == "." else f"./{path.parent}")
+                label = name
+            result.setdefault(key, []).append(label)
+            max_tests -= 1
+            if max_tests <= 0:
+                return result
     return result
 
 
@@ -1279,11 +1273,11 @@ def _run_touched_tests(
     timeout_s: int = 15,
 ) -> tuple[int | None, str, list[str]]:
     """Run ONLY newly added/modified test functions with strict per-command timeout."""
-    discovered = discover_touched_tests(root, touched_files)
-    if not discovered:
-        return None, "", []
-
-    cmds: list[tuple[list[str], list[str]]] = []
+    try:
+        discovered = discover_touched_tests(root, touched_files)
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError, OSError, re.error) as exc:
+        return 1, f"auto-test configuration error: {exc}", []
+    cmds = [(json.loads(key[5:]), labels) for key, labels in discovered.items() if key.startswith("argv:")]
     if "unittest" in discovered:
         targets = discovered["unittest"]
         cmds.append(([sys.executable, "-B", "-m", "unittest", *targets], targets))
@@ -1306,6 +1300,7 @@ def _run_touched_tests(
     executed: list[str] = []
     outputs: list[str] = []
     final_rc = 0
+    timeout_s = min(30, timeout_s)
     for cmd, labels in cmds:
         executed.extend(labels)
         try:
@@ -1315,6 +1310,7 @@ def _run_touched_tests(
                 capture_output=True,
                 text=True,
                 timeout=timeout_s,
+                errors="replace",
                 check=False,
             )
             chunk = (proc.stdout or "") + ("\n" if proc.stdout and proc.stderr else "") + (proc.stderr or "")
