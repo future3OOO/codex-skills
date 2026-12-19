@@ -81,15 +81,11 @@ MINIMAL_INSTRUCTIONS = (
     "Follow the user's output format strictly with zero commentary.\n"
 )
 
-_PERSISTENCE = (
-    "Measure persistence across fresh OS processes. Reuse unchanged data from disk, invalidate only affected "
-    "entries after a single file edit, and verify cold, repeat, warm and refresh costs. A process-local cache "
-    "cannot make the next CLI invocation cheaper. Avoid rebuilding a whole store for one changed file.\n"
-    "Use measured hotspots to eliminate the dominant repeated work. When warm calls are high, batch "
-    "lookups and avoid materializing unrelated data. When edit cost approaches cold, persist unchanged "
-    "records and update only changed inputs and their dependents. Preserve freshness and output exactly.\n"
-    "Optimize warm queries independently of cold cost. Include long and varied requests: avoid switching "
-    "to full scans, repeated tokenization, per-row work or one query per term. Keep repairs focused.\n"
+_CALLER_COST = (
+    "Start from the real caller, its inputs, required outputs and state transitions. Use measurements of "
+    "that operation to identify the dominant work and what causes it. Separate setup from repeated work. "
+    "Remove avoidable computation, I/O and allocation without changing required behavior. Choose the "
+    "simplest design justified by the evidence. Do not infer costs for paths the workload did not exercise.\n"
 )
 
 SELECTOR_PREAMBLE = (
@@ -104,17 +100,18 @@ SELECTOR_PREAMBLE = (
     "Pick minimal contiguous ranges around ONLY the directly needed production functions and directly "
     "affected test methods (target <= 800 lines total unless truly necessary), skipping unrelated "
     "callers, helpers, or surrounding boilerplate—never skip directly affected test methods. "
-    "For every runtime change, including ordinary tasks, append one read-only workload for the real Python CLI. "
-    "Omit only for docs, configuration, trivial edits or no applicable Python entry point. Output JSON as follows:\n"
+    "For a runtime change to an operation with a repository-local Python entry point, append one read-only "
+    "workload that exercises the requested behavior through its real caller. Omit the block for docs, "
+    "configuration or trivial edits, or with no such entry point.\n"
     "<<<PROFILE_CMD\n"
-    '{"argv":["relative/cli.py","subcommand","arg"],"edit_file":"relative/input.py"}\n'
+    '{"argv":["relative/cli.py","subcommand","arg"]}\n'
     "<<<END_PROFILE_CMD\n"
-    "Use a repository script or [-m, dotted.module, ...] with real arguments, no shell or interpreter prefix. "
-    "Use the CLI argument outline (* marks required options): supply required arguments, choose the relevant mode, "
-    "disable external integrations and accept missing optional inputs using the listed switches. No network. "
-    "The working directory is the repository root. Use . for the input repo and /sandbox/home for caches. "
-    "Choose a tracked source input whose edit exercises refresh. The engine runs cold, repeat, warm, and "
-    "one-edit refresh as separate processes in a disposable checkout. Do not generate harness code.\n\n"
+    "Use the task's actual arguments and inputs when provided. Use a script or [-m, dotted.module, ...], "
+    "no shell or interpreter prefix. Follow the CLI outline (* marks required options). No network. "
+    "Disable optional external integrations. The current directory is the repository root and HOME is "
+    "/sandbox/home. The engine measures separate cold, repeat and warm invocations, and one more after an "
+    "edit only where it measured saved state: for that, add an edit_file field naming a tracked input from "
+    "the outline whose change should affect the next result. Do not generate harness code.\n\n"
 )
 
 WRITER_PREAMBLE = (
@@ -136,9 +133,8 @@ WRITER_PREAMBLE = (
     "- To create a new file use an empty `<<<SEARCH` block (or `<<<CREATE`); to delete a file use `<<<DELETE`.\n"
     "- Output ONLY the `<<<FILE ... <<<END` blocks, nothing else.\n\n"
     "Engineering quality:\n"
-    + _PERSISTENCE
+    + _CALLER_COST
     + "- Preserve exact original behavior on all boundary, delimiter, character, whitespace, empty, and error cases for every condition or branch you touch.\n"
-    "- Eliminate avoidable work on the hot path and on incremental updates (avoid full rebuilds, rescans, redundant queries/allocations, or work scaling with unchanged/unused data).\n"
     "- Keep tests focused and cover boundary edge cases around every modified branch.\n\n"
 )
 
@@ -149,14 +145,12 @@ REVIEWER_PREAMBLE = (
     "Audit the candidate change strictly against the task and the original code for:\n"
     "1. Unasked behavior changes or boundary, delimiter, character, whitespace, grammar, or state-transition "
     "bugs introduced at any modified or deleted condition, guard, or branch.\n"
-    "2. Surviving avoidable runtime, algorithmic, or incremental-refresh waste on the touched path "
-    "(full rebuilds, rescans, redundant queries/allocations, or work scaling with unchanged/unused data).\n"
+    "2. Avoidable work on the actual operation, including costs shifted elsewhere.\n"
     "3. Missing focused boundary/edge-case test coverage around the modified branches.\n"
-    + _PERSISTENCE
-    + "If RUNTIME PROFILE and PROFILED HOTSPOT ENCLOSING FUNCTIONS sections are provided, prioritize eliminating "
-    "the measured dominant hotspots and redundant rebuilds/lookups while preserving exact required behavior. "
-    "Fix any flagged full rebuild or high warm cost. A repair is rejected if cold, warm or edit calls rise by "
-    "more than 10% individually, or their sum rises.\n\n"
+    + _CALLER_COST
+    + "Use the supplied profiles, deltas and enclosing functions to verify what changed. Treat flags as "
+    "signals to investigate. A repair is rejected if any shared cold, warm or edit call count rises by "
+    "more than 10% or their sum rises.\n\n"
     "Output protocol (STRICT):\n"
     "- Whenever the change touches parser, lexer, grammar, delimiter, matching, or branch logic, ALWAYS "
     "include a focused throwaway differential probe covering CR (\\r), LF (\\n), tab (\\t), and a valid "
@@ -697,10 +691,12 @@ def _safe_rel_path(raw: str) -> str | None:
 
 
 def _profile_spec(value: object) -> bool:
-    if not isinstance(value, dict) or value.keys() != {"argv", "edit_file"}:
+    if not isinstance(value, dict) or value.keys() not in ({"argv"}, {"argv", "edit_file"}):
         return False
-    args, edit = value["argv"], value["edit_file"]
-    if not isinstance(edit, str) or not _safe_rel_path(edit) or not isinstance(args, list) or not 1 <= len(args) <= 32:
+    if "edit_file" in value and (not isinstance(value["edit_file"], str) or not _safe_rel_path(value["edit_file"])):
+        return False
+    args = value["argv"]
+    if not isinstance(args, list) or not 1 <= len(args) <= 32:
         return False
     if any(not isinstance(x, str) or len(x) > 256 or "\0" in x for x in args):
         return False
@@ -751,10 +747,12 @@ def parse_ranges(text: str) -> list[tuple[str, int, int]]:
 # One isolated interpreter per invocation. Keep application output and profiler objects
 # inside the namespace. python -m cProfile would swallow a nonzero SystemExit.
 _PROFILE_STEP = r"""
-import cProfile, json, os, runpy, subprocess, sys, time
+import cProfile, json, os, runpy, stat, subprocess, sys, time
 from pathlib import Path
 
 phase, edit, *args = sys.argv[1:]
+laid = os.fsdecode(sys.stdin.buffer.read()).split("\0")
+inputs = dict(zip(laid[::2], map(int, laid[1::2])))
 if phase == "cold":
     subprocess.run(["git", "init", "-q", "--template="], check=True)
     subprocess.run(["git", "add", "-f", "."], check=True)
@@ -763,6 +761,7 @@ if phase == "cold":
 elif phase == "edit_refresh":
     with open(edit, "a", encoding="utf-8") as f:
         f.write("\n# profile refresh\n" if edit.endswith(".py") else "\n")
+    inputs[os.path.abspath(edit)] = os.stat(edit).st_mtime_ns
 
 out = os.dup(1)
 os.dup2(2, 1)
@@ -818,7 +817,16 @@ for entry in entries:
     path = os.path.relpath(entry.code.co_filename, "/sandbox/repo")
     if path.endswith(".py") and not path.startswith("../"):
         sites.append((round(entry.inlinetime * 1000000), entry.callcount, path, entry.code.co_firstlineno))
-usage = sum(p.lstat().st_size for p in Path("/sandbox").rglob("*") if ".git" not in p.parts and p.is_file())
+# Count what the operation saved in the shared workspace: files it added or rewrote,
+# not inputs as laid in, Git metadata or interpreter bytecode caches.
+usage = 0
+for folder, dirs, names in os.walk("/sandbox"):
+    dirs[:] = [name for name in dirs if name not in (".git", "__pycache__")]
+    for name in names:
+        path = os.path.join(folder, name)
+        info = os.lstat(path)
+        if stat.S_ISREG(info.st_mode) and inputs.get(path) != info.st_mtime_ns:
+            usage += info.st_size
 os.write(out, json.dumps([sum(e.callcount for e in entries), cpu, usage, sorted(sites, reverse=True)[:5], marks]).encode())
 """
 
@@ -831,17 +839,30 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
         return "", "automatic profile unavailable or invalid"
     root = Path(repo_root).resolve()
     args = spec["argv"]
-    edit = _safe_rel_path(spec["edit_file"])
+    edit = _safe_rel_path(spec["edit_file"]) if "edit_file" in spec else ""
     try:
         listing = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z"], timeout=deadline - time.monotonic())
         tracked = set(os.fsdecode(listing).split("\0"))
-        if edit not in tracked:
+        if edit and edit not in tracked:
             return "", "profile edit must be tracked"
+        if args[0] == "-m":
+            module = args[1].replace(".", "/")
+            entries = {module + ".py", module + "/__main__.py"}
+            run_args = args
+        else:
+            entry = _safe_rel_path(args[0])
+            entries = {entry}
+            run_args = [entry, *args[1:]]
+
+        tracked.update(touched_files)
+        if not any((root / name).is_file() and (root / name).resolve() == root / name
+                   for name in entries if name in tracked):
+            return "", "profile entry and edit must be local regular files"
         with tempfile.TemporaryDirectory(prefix="fast-profile-") as td:
             repo = Path(td) / "repo"
             (Path(td) / "home").mkdir()
-            files = set()
-            for rel in tracked.union(touched_files):
+            files = {}
+            for rel in tracked:
                 if time.monotonic() >= deadline:
                     return "", "automatic profile timed out"
                 src = root / rel
@@ -850,18 +871,12 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
                 dest = repo / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy(src, dest)
-                files.add(rel)
-            if args[0] == "-m":
-                module = args[1].replace(".", "/")
-                entries = {module + ".py", module + "/__main__.py"}
-                run_args = args
-            else:
-                entry = _safe_rel_path(args[0])
-                entries = {entry}
-                run_args = [entry, *args[1:]]
-            if edit not in files or not files.intersection(entries):
+                files[rel] = dest.stat().st_mtime_ns
+            if files.keys().isdisjoint(entries) or (edit and edit not in files):
                 return "", "profile entry and edit must be local regular files"
-            (repo / edit).read_text(encoding="utf-8")
+            if edit:
+                (repo / edit).read_text(encoding="utf-8")
+            manifest = os.fsencode("\0".join(f"/sandbox/repo/{rel}\0{stamp}" for rel, stamp in files.items()))
             cmd = [bwrap, "--unshare-all", "--new-session", "--die-with-parent", "--ro-bind", "/usr", "/usr",
                    "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                    "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind", td, "/sandbox",
@@ -871,7 +886,7 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
                 start = time.monotonic()
                 proc = subprocess.run(
                     [*cmd, phase, edit, *run_args], env={"PATH": "/usr/bin:/bin", "HOME": "/sandbox/home", "LC_ALL": "C.UTF-8"},
-                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=deadline - start,
+                    input=manifest, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=deadline - start,
                 )
                 if proc.returncode:
                     return "", f"automatic profile {phase} exited {proc.returncode}"
@@ -885,6 +900,8 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
                 for us, count, path, line in sites:
                     if path in files and re.fullmatch(r"[\w./-]+", path):
                         hotspots.append(f"{phase} {path}:{line:d} {count:d} calls {us:d}us self")
+                if phase == "warm" and not (edit and size):
+                    break
             return "\n".join(rows + main_rows + hotspots).encode()[:2500].decode("utf-8", "ignore"), ""
     except subprocess.TimeoutExpired:
         return "", "automatic profile timed out"
@@ -1608,11 +1625,14 @@ def _phase_counts(profile: str) -> dict[str, int]:
 
 def _profile_delta(baseline: str, candidate: str) -> str:
     before, after = _phase_counts(baseline), _phase_counts(candidate)
-    if len(before) != 4 or len(after) != 4:
+    if not {"cold", "repeat", "warm"} <= before.keys() & after.keys():
         return ""
     rows = ["=== PROFILE DELTA (original -> candidate, calls) ==="]
     for phase, count in before.items():
-        rows.append(f"{phase} {count} -> {after[phase]} ({after[phase]-count:+d})")
+        if phase in after:
+            rows.append(f"{phase} {count} -> {after[phase]} ({after[phase]-count:+d})")
+    if "edit_refresh" not in after:
+        return "\n".join(rows)
     if 5 * after["edit_refresh"] >= 2 * after["cold"]:
         rows.append("FULL REBUILD: one edit costs at least 40% of cold.")
     inside = {phase: int(n) for phase, n in re.findall(r"^main (cold|warm) calls=(\d+) ", candidate, re.MULTILINE)}
@@ -1623,13 +1643,16 @@ def _profile_delta(baseline: str, candidate: str) -> str:
 
 def _repair_regression(before: str, after: str) -> str:
     writer, repair = _phase_counts(before), _phase_counts(after)
-    if not all(p in writer and p in repair for p in _COST_PHASES):
+    shared = writer.keys() & repair.keys()
+    if not {"cold", "repeat", "warm"} <= shared:
         return ""
-    for phase in _COST_PHASES:
+    phases = _COST_PHASES if "edit_refresh" in shared else ("cold", "warm")
+    for phase in phases:
         if 10 * repair[phase] > 11 * writer[phase]:
             return f"{phase} calls regressed from {writer[phase]} to {repair[phase]}"
-    old, new = (sum(counts[p] for p in _COST_PHASES) for counts in (writer, repair))
-    return f"total cold, warm and edit calls regressed from {old} to {new}" if new > old else ""
+    old, new = (sum(counts[p] for p in phases) for counts in (writer, repair))
+    label = "cold, warm and edit" if "edit_refresh" in shared else "cold and warm"
+    return f"total {label} calls regressed from {old} to {new}" if new > old else ""
 
 
 def _hotspot_context(root: Path, profile_output: str, covered: dict[str, list[tuple[int, int]]],
