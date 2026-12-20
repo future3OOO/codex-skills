@@ -132,7 +132,7 @@ WRITER_PREAMBLE = (
     "{quality}\n"
     "Fix dominant measured hotspots and every avoidable phase cost (first/build, repeat, one-file edit refresh, stored bytes) at source, including uncovered cost owners. Removing a smaller term never excuses leaving the dominant cost. "
     "Replace existing paths in place rather than bolting on parallel paths, flags or wrappers. "
-    "Delete every helper, branch or field made obsolete. Minimize branch points and net lines.\n"
+    "Delete every helper, branch or field made obsolete. Never delete or simplify a guard, condition, or variable without preserving every OTHER outcome it decides in the original. Minimize branch points and net lines.\n"
     "- Preserve exact original behavior on all boundary, delimiter, character, whitespace, empty, and error cases for every condition or branch you touch.\n"
     "- Add focused boundary tests only following an existing repository test convention shown in the excerpts. "
     "If no suite is evident, add no tests or test infrastructure.\n\n"
@@ -152,9 +152,9 @@ REVIEWER_PREAMBLE = (
     "redundant wrappers or state and avoidable branch points. Consolidate in place. Missing proof forbids CLEAN. "
     "Judge scaling by required output or work, including setup, retained state, rewrites and deferred work.\n\n"
     "Output protocol (STRICT):\n"
-    "- Whenever the change touches parser, lexer, grammar, delimiter, matching, or branch logic, ALWAYS "
-    "include a focused throwaway differential probe covering CR (\\r), LF (\\n), tab (\\t), and a valid "
-    "prefix of a longer token, including embedded whitespace. Use up to 3 probes to verify that PRESERVED boundary, "
+    "- For EVERY guard, condition, branch, or variable the diff deletes, simplifies, or stops reading, ALWAYS probe EVERY OTHER preserved outcome it decides in the original. "
+    "Whenever the change touches parser, lexer, grammar, delimiter, matching, or branch logic, ALWAYS include a focused throwaway differential probe covering "
+    "CR (\\r), LF (\\n), tab (\\t), and a valid prefix of a longer token, including embedded whitespace. Use up to 3 probes to verify that PRESERVED boundary, "
     "delimiter, whitespace, character, and state-transition cases produce identical output on original "
     "(HEAD) vs candidate (do NOT include inputs whose behavior the task explicitly asked to change):\n"
     "<<<PROBE_FILE relative/new_temp_probe_path\n"
@@ -758,7 +758,7 @@ def _timing_delta(before, after, unit, limit):
         return f"{left}{suffix}->{right}{unit}"
     a, b = before.get("sites", {}), after.get("sites", {})
     sites = []
-    for s in nlargest(limit, a | b, key=lambda s: max(*a.get(s, (0,)), *b.get(s, (0,)))):
+    for s in nlargest(limit, a | b, key=lambda s: ((mf := max(a.get(s, (0, 0))[0], b.get(s, (0, 0))[0])) > 0, mf, max(a.get(s, (0, 0))[1], b.get(s, (0, 0))[1]))):
         ov, nv = a.get(s, ("-", "-")), b.get(s, ("-", "-"))
         sites.append((s, delta(ov[0], nv[0]), delta(ov[1], nv[1])))
     return delta(before.get("flat", "-"), after.get("flat", "-")), delta(before.get("topCum", "-"), after.get("topCum", "-")), sites
@@ -1102,6 +1102,7 @@ class Workload:
                         by_self = nlargest(24, local, key=lambda r: local[r][0])
                         by_cum = nlargest(24, local, key=lambda r: local[r][1])
                         top = list(dict.fromkeys(chain.from_iterable(zip(by_self, by_cum))))[:24]
+                        last_local = len(top) - 1  # Preserve the original unit for mixed reports.
                         top.extend(nlargest(8, other, key=other.get))
                         ranked = ("\n".join(top) + "\n").encode()[:4097].rpartition(b"\n")[0].decode()
                         if not ranked:
@@ -1110,14 +1111,13 @@ class Workload:
                         hotspots[key] = ranked
                         if local:
                             site_map = {}
-                            for row in filter(local.__contains__, top):
-                                flat, cum, unit, label = local[row]
+                            for flat, cum, unit, label in local.values():
                                 f, c = site_map.get(label, (0, 0))
-                                site_map[label] = (f + flat, max(c, cum))
+                                site_map[label] = (round(f + flat, 2), round(max(c, cum), 2))
                             timings["warm" if key == "advisoryHotspots" else "refresh"] = dict(
-                                unit=unit, flat=round(sum(map(itemgetter(0), local.values())), 2),
+                                unit=local[top[last_local]][2], flat=round(sum(map(itemgetter(0), local.values())), 2),
                                 topCum=round(max(map(itemgetter(1), local.values())), 2),
-                                sites=dict(nlargest(8, site_map.items(), key=lambda kv: max(kv[1]))))
+                                sites=dict(nlargest(8, site_map.items(), key=lambda kv: (kv[1][0] > 0, kv[1][0], kv[1][1]))))
                         prod, tests = [], []
                         for rel, ln, _, _ in chain.from_iterable(map(locations.get, filter(locations.__contains__, ranked.splitlines()))):
                             bucket = tests if _TEST_SITE.search(rel) else prod
