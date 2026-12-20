@@ -2057,7 +2057,8 @@ def _format_probe_mismatches(mismatches: Sequence[ProbeRunResult]) -> str:
             f"REASON: {res.mismatch_reason}\n"
             f"--- PROBE SOURCE ---\n{res.spec.content.rstrip()}\n"
             f"--- ORIGINAL (HEAD) rc={res.orig_rc} ---\n{res.orig_stdout.rstrip()}\n"
-            f"--- CANDIDATE rc={res.cand_rc} ---\n{res.cand_stdout.rstrip()}\n"
+            + (f"--- ORIGINAL STDERR ---\n{res.orig_stderr.rstrip()}\n" if res.orig_stderr.strip() else "")
+            + f"--- CANDIDATE rc={res.cand_rc} ---\n{res.cand_stdout.rstrip()}\n"
             + (f"--- CANDIDATE STDERR ---\n{res.cand_stderr.rstrip()}\n" if res.cand_stderr.strip() else "")
         )
     return "\n\n".join(parts)
@@ -2188,7 +2189,7 @@ def run_fast_path(
         probe_wall_s: list[float] = []
         probes = []
 
-        def check_probes(recheck=False):
+        def check_probes(recheck=False, *, head_bad=None):
             started = time.monotonic()
             try:
                 runs = run_differential_probes(root, probes, mask_paths=mask_paths)
@@ -2202,6 +2203,7 @@ def run_fast_path(
                 if not run.matched:
                     failing.append(run)
                     if recheck or run.orig_rc != 0 or run.mismatch_reason == "fails on the original":
+                        if head_bad is not None: head_bad.append(run)
                         prefix = "repair failed differential verification: " if recheck else ""
                         issue = issue or f"{prefix}{probe.path}: {run.mismatch_reason}"
             return failing, issue
@@ -2361,18 +2363,25 @@ def run_fast_path(
                                      for label, obs in (("ORIGINAL", orig_obs), ("CANDIDATE", final_obs)) if not obs.data)
 
         if not stage and writer_obs.data and (writer_obs.data.get("excess") or writer_obs.sites):
-            perf_ctx = review_context(production_only=True)
-            call2p = writer_runner("writer_repair", f"{task_section}Optimize the CURRENT verified candidate in place to "
-                                   "eliminate remaining measured excess and dominant hotspots while preserving exact behavior. "
-                                   f"Emit ONLY compact search/replace blocks, or CLEAN if no further gain exists.\n\n{perf_ctx}", work / "call2p")
-            calls.append(call2p)
-            if call2p.rc == 0 and (body := strip_outer_fence(call2p.reply).strip()) and body.upper() != "CLEAN":
-                if repair_candidate(call2p.reply) or not final_obs.accepts_over(writer_obs):
+            perf_prompt = prompt2 = (f"{task_section}Optimize the CURRENT verified candidate in place to eliminate remaining "
+                                     "measured excess and dominant hotspots while preserving exact behavior. Emit ONLY compact "
+                                     f"search/replace blocks, or CLEAN if no further gain exists.\n\n{review_context(production_only=True)}")
+            for d2 in ("call2p", "call2pr"):
+                call2 = writer_runner("writer_repair", prompt2, work / d2)
+                calls.append(call2)
+                if call2.rc or not (body := strip_outer_fence(call2.reply).strip()) or body.upper() == "CLEAN":
+                    break
+                if err := repair_candidate(call2.reply):
                     restore_writer()
+                    if d2 == "call2p":
+                        prompt2 = f"{perf_prompt}\n\n=== FAILED STAGE-2 PATCH (REVERTED) ===\n{call2.reply}\n\n=== FAILURE ===\n{err}"
+                    continue
+                if final_obs.accepts_over(writer_obs):
+                    writer_obs, writer_state = final_obs, (touched_files, tree_sha, verify_res)
                 else:
-                    writer_obs = final_obs
-                    writer_state = touched_files, tree_sha, verify_res
-                writer_snap = None
+                    restore_writer()
+                break
+            writer_snap = None
 
         # Call 3: Fresh tool-less adversarial reviewer & direct structured patcher
         if review and not stage:
@@ -2404,9 +2413,20 @@ def run_fast_path(
                         )
                     review_status = "repaired"
                 if probes and not review_error:
-                    probe_count = len(probes)
-                    failing, review_error = check_probes()
-                    probe_mismatches = len(failing)
+                    head_bad = []
+                    failing, review_error = check_probes(head_bad=head_bad)
+                    if head_bad:
+                        call3p = reviewer_runner("reviewer", f"{rev_prompt}\n\n=== PROBE FAILED ON ORIGINAL (HEAD) ===\n"
+                                                f"{_format_probe_mismatches(head_bad)}\n"
+                                                "Fix the throwaway probe(s) so they pass on unmodified HEAD; emit ONLY "
+                                                "<<<PROBE_FILE ... <<<END_PROBE blocks (do not edit code).", work / "call3p")
+                        calls.append(call3p)
+                        try: fixed = parse_review_reply(call3p.reply)[1] if call3p.rc == 0 else []
+                        except FastPathError: fixed = []
+                        if fixed:
+                            probes = fixed
+                            failing, review_error = check_probes()
+                    probe_count, probe_mismatches = len(probes), len(failing)
                     if failing and not review_error:
                         mismatch_txt = _format_probe_mismatches(failing)
                         (work / "probe_mismatches.txt").write_text(mismatch_txt, encoding="utf-8")
