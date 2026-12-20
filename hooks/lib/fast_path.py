@@ -964,10 +964,12 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
             varied = variation["warm" if phase == "warm" else "argv"]
             for axis, sample in (("active", active_row), ("unused", unused_row)):
                 label = f"{phase}: {axis} 8→32"
-                if (not varied[axis] or not base["digest"] or not sample["digest"]
-                        or base["declared"] != sample["declared"]
-                        or (axis == "unused" and base["digest"] != sample["digest"])):
+                measurable = (varied[axis] and base["digest"] and sample["digest"]
+                              and base["declared"] == sample["declared"])
+                if not measurable or (axis == "unused" and base["digest"] != sample["digest"]):
                     incomparable.append(f"{label}: not comparable")
+                    if measurable:
+                        compare_work(base, sample, label, notes, [], active=True)
                 else:
                     compare_work(base, sample, label, notes, excess, active=axis == "active")
         result = dict(sizes=SIZES, persistent=persistent, phases=rows, growth=notes,
@@ -975,10 +977,11 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
                       **hotspots)
         if persistent and rows.get("cold") and rows.get("edit_refresh"):
             cold, refresh = rows["cold"][-1], rows["edit_refresh"][-1]
-            result["refreshVsCold"] = {
-                key: [refresh.get(key), cold.get(key)]
-                for key in ("cpuSeconds", "writes", "rewrittenBytes", "storedBytes")
-            }
+            result["refreshVsCold"] = {key: [refresh.get(key), cold.get(key)]
+                                       for key in ("cpuSeconds", "writes", "rewrittenBytes", "storedBytes")}
+            if (c_bytes := cold.get("rewrittenBytes", 0)) > 0 and (r_bytes := refresh.get("rewrittenBytes", 0)) >= 0.5 * c_bytes:
+                excess.append(f"edit_refresh: rewrote {r_bytes}/{c_bytes} bytes vs cold "
+                              f"({refresh.get('writes', 0)}/{cold.get('writes', 0)} writes)")
         return json.dumps(result, separators=(",", ":")), ""
     except subprocess.CalledProcessError as exc:
         tail = os.fsencode((exc.stderr or b"").strip() or exc.stdout or b"").decode(errors="replace")
@@ -1082,10 +1085,8 @@ def _select_ranges(root: Path, ranges: Sequence[tuple[str, int, int]], limit: in
 
 def parse_rollout_usage(rollout_path: Path) -> dict[str, int]:
     """Extract exact request, tool-call, and token counts from a Codex rollout JSONL."""
-    requests = 0
-    tool_calls = 0
-    base_instructions_bytes = 0
-    last_usage: dict[str, int] | None = None
+    requests = tool_calls = base_instructions_bytes = 0
+    last_usage: dict[str, int] = {}
     for line in rollout_path.read_text(encoding="utf-8", errors="replace").splitlines():
         if not line.strip():
             continue
@@ -1106,28 +1107,18 @@ def parse_rollout_usage(rollout_path: Path) -> dict[str, int]:
             if tu and tu != last_usage:
                 requests += 1
                 last_usage = tu
-    inp = int(last_usage.get("input_tokens", 0)) if last_usage else 0
-    cached = int(last_usage.get("cached_input_tokens", 0)) if last_usage else 0
-    out = int(last_usage.get("output_tokens", 0)) if last_usage else 0
-    tot = int(last_usage.get("total_tokens", 0)) if last_usage else 0
-    return {
-        "requests": requests,
-        "tool_calls": tool_calls,
-        "total_tokens": tot,
-        "input_tokens": inp,
-        "cached_input_tokens": cached,
-        "output_tokens": out,
-        "uncached_tokens": inp - cached + out,
-        "base_instructions_bytes": base_instructions_bytes,
-    }
+    inp = int(last_usage.get("input_tokens", 0))
+    cached = int(last_usage.get("cached_input_tokens", 0))
+    out = int(last_usage.get("output_tokens", 0))
+    return dict(requests=requests, tool_calls=tool_calls, total_tokens=int(last_usage.get("total_tokens", 0)),
+                input_tokens=inp, cached_input_tokens=cached, output_tokens=out,
+                uncached_tokens=inp - cached + out, base_instructions_bytes=base_instructions_bytes)
 
 
 def _resolve_binary(name: str) -> str:
-    found = shutil.which(name)
-    if found:
+    if found := shutil.which(name):
         return found
-    local = Path.home() / ".local" / "bin" / name
-    if local.is_file():
+    if (local := Path.home() / ".local" / "bin" / name).is_file():
         return str(local)
     raise FastPathError(f"required binary not found: {name}")
 
@@ -2058,6 +2049,10 @@ def _hotspot_source(root: Path, sites: Sequence[tuple[str, int]], limit: int,
 _PHASE_METRICS = ("cpuSeconds", "writes", "rewrittenBytes", "storedBytes", "outputBytes", "digest")
 
 
+_PROFILE_LEAD = ("excess", "refreshVsCold")
+_PROFILE_SUMMARY = _PROFILE_LEAD + ("sizes", "persistent", "missing", "notComparable")
+
+
 def _compact_profile(report: str, digests: dict[str, int] | None = None) -> dict:
     """Transpose samples into size-ordered columns and intern preserved outputs."""
     if not report:
@@ -2074,7 +2069,11 @@ def _compact_profile(report: str, digests: dict[str, int] | None = None) -> dict
             if digest := row.get("digest"):
                 row["digest"] = digests.setdefault(digest, len(digests) + 1)
         data["phases"][phase] = {key: [row.get(key) for row in samples] for key in _PHASE_METRICS}
-    return {key: value for key, value in data.items() if value or key == "persistent"}
+    compact = {key: value for key in _PROFILE_LEAD if (value := data.pop(key, None))}
+    for key, value in data.items():
+        if value or key == "persistent":
+            compact[key] = value
+    return compact
 
 
 def _profile_comparison(original: str, candidate: str) -> str:
@@ -2085,7 +2084,7 @@ def _profile_comparison(original: str, candidate: str) -> str:
     before, after = (_compact_profile(report, digests) for report in (original, candidate))
     old, new = before.pop("phases", {}), after.pop("phases", {})
     lines = ["\n=== ORIGINAL VS CANDIDATE PROFILE (original -> candidate; shared digest IDs, sizes order) ==="]
-    for key in ("sizes", "persistent", "refreshVsCold", "missing", "notComparable", "excess"):
+    for key in _PROFILE_SUMMARY:
         left, right = before.get(key), after.pop(key, None)
         if left is not None or right is not None:
             lines.append(f"{key}: {left}" + (f" -> {right}" if left != right else ""))
