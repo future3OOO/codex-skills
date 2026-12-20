@@ -859,7 +859,12 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
             if not upper.startswith(("CODEX_", "ADVISOR_")) and not any(
                     part in upper for part in ("TOKEN", "SECRET", "KEY", "PASS", "AUTH", "CRED")):
                 env[key] = value
-        env.update(PWD="/tmp/repo", TMPDIR="/tmp", XDG_CACHE_HOME="/tmp/cache", GOCACHE="/tmp/go-cache",
+        if home := env.get("HOME"):
+            home_dir = Path(home)
+            for key, subdir in (("GOPATH", "go"), ("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")):
+                if (path := home_dir / subdir).is_dir():
+                    env.setdefault(key, str(path))
+        env.update(HOME="/tmp", PWD="/tmp/repo", TMPDIR="/tmp", XDG_CACHE_HOME="/tmp/cache", GOCACHE="/tmp/go-cache",
                    CARGO_TARGET_DIR="/tmp/target", npm_config_cache="/tmp/npm-cache",
                    npm_config_offline="true", PYTHONDONTWRITEBYTECODE="1")
         git_env = dict(PATH=env.get("PATH", os.defpath), HOME="/tmp", GIT_CONFIG_NOSYSTEM="1",
@@ -1054,7 +1059,7 @@ def _source_spans(root: Path, rel: str, intervals, limit: int, chunks: list[str]
     return limit, omitted
 
 
-def _select_ranges(root: Path, ranges: Sequence[tuple[str, int, int]], limit: int, *, render=True):
+def _select_ranges(root: Path, ranges: Sequence[tuple[str, int, int]], limit: int):
     root = root.resolve(strict=True)
     grouped: dict[str, list[tuple[int, int]]] = {}
     for path, first, last in ranges:
@@ -1063,24 +1068,11 @@ def _select_ranges(root: Path, ranges: Sequence[tuple[str, int, int]], limit: in
     chunks, selected = [], []
     remaining, omitted = max(1, limit), 0
     for rel, spans in grouped.items():
-        if not remaining and not render:
-            break
-        remaining, skipped = _source_spans(root, rel, spans, remaining, chunks if render else None,
-                                            selected, mode="ranges")
+        remaining, skipped = _source_spans(root, rel, spans, remaining, chunks, selected, mode="ranges")
         omitted += skipped
-    if render and not selected:
+    if not selected:
         raise FastPathError("no valid repository ranges selected")
     return "\n\n".join(chunks) + ("\n" if chunks else ""), selected, omitted
-
-
-def normalize_ranges(
-    repo_root: str | os.PathLike[str],
-    ranges: Sequence[tuple[str, int, int]],
-    *,
-    max_total_lines: int = 4000,
-) -> list[tuple[str, int, int]]:
-    """Merge and cap repository spans without formatting their contents."""
-    return _select_ranges(Path(repo_root), ranges, max_total_lines, render=False)[1]
 
 
 def parse_rollout_usage(rollout_path: Path) -> dict[str, int]:
@@ -1669,41 +1661,6 @@ def _parse_enclosing_spans(rel: str, src: str, intervals: Sequence[tuple[int, in
     return selected
 
 
-def parse_profile_hotspots(
-    repo_root: str | os.PathLike[str],
-    profile_output: str,
-    *,
-    max_sites: int = 8,
-) -> list[tuple[str, int]]:
-    """Extract top repo-local ``(rel_path, lineno)`` hotspot sites from profiler output."""
-    root = Path(repo_root).resolve(strict=True)
-    prod_sites: list[tuple[str, int]] = []
-    test_sites: list[tuple[str, int]] = []
-    seen: set[tuple[str, int]] = set()
-    for match in _PROFILE_SITE_RE.finditer(profile_output):
-        raw_path = match.group(1).replace("\\", "/")
-        lineno = int(match.group(2))
-        if lineno <= 0:
-            continue
-        candidate = Path(raw_path)
-        try:
-            resolved = candidate.resolve(strict=True) if candidate.is_absolute() else (root / raw_path).resolve(strict=True)
-            rel = resolved.relative_to(root).as_posix()
-        except (OSError, ValueError):
-            continue
-        if not resolved.is_file() or _is_excluded_path(rel):
-            continue
-        key = (rel, lineno)
-        if key in seen:
-            continue
-        seen.add(key)
-        if rel.startswith("tests/") or rel.endswith("_test.go") or "/test_" in rel:
-            test_sites.append(key)
-        else:
-            prod_sites.append(key)
-    return (prod_sites + test_sites)[:max_sites]
-
-
 def build_review_context(
     repo_root: str | os.PathLike[str],
     touched_files: Sequence[str],
@@ -1925,8 +1882,10 @@ def run_differential_probes(
                 for masked in active_masks:
                     binding.extend(["--ro-bind", str(mask_dir), masked])
 
+            shell = shutil.which("bash") or "/bin/sh"
+
             def prepare(snapshot):
-                words, env = probe_command(snapshot, ["/bin/sh", "-c"])
+                words, env = probe_command(snapshot, [shell, "-c"])
                 env = {k: v for k, v in env.items() if k not in _STRIP_ENV_KEYS}
                 if binding:
                     words = [*binding, "--chdir", snapshot.root, "--", *words]
@@ -2040,19 +1999,40 @@ def _attributed_rows(report: str) -> str:
 def _hotspot_sites(root: Path, report: str) -> list[tuple[str, int]]:
     if not report:
         return []
+    from itertools import islice
+
     data = json.loads(report)
-    sites = {}
-    for key in _HOTSPOT_KEYS:
-        rows = data.get(key, "")
-        if not rows:
-            continue
-        # Translate only the profiling sandbox's repository mount.
-        rows = _PROFILE_SITE_RE.sub(
-            lambda m: m[0].replace("/tmp/repo/", "", 1) if m[1].startswith("/tmp/repo/") else m[0],
-            rows,
-        )
-        for site in parse_profile_hotspots(root, rows, max_sites=32):
-            sites[site] = None
+    sites, files = {}, {}
+    base = None
+    max_sites = 32
+    for rows in filter(None, map(data.get, _HOTSPOT_KEYS)):
+        base = base or Path(root).resolve(strict=True)
+        if "/tmp/repo/" in rows:
+            rows = _PROFILE_SITE_RE.sub(
+                lambda m: m[0].replace("/tmp/repo/", "", 1) if m[1].startswith("/tmp/repo/") else m[0],
+                rows,
+            )
+        prod, tests = {}, {}
+        for match in _PROFILE_SITE_RE.finditer(rows):
+            lineno = int(match[2])
+            if lineno <= 0:
+                continue
+            raw_path = match[1].replace("\\", "/")
+            if raw_path not in files:
+                try:
+                    resolved = (base / raw_path).resolve(strict=True)
+                    rel = resolved.relative_to(base).as_posix()
+                except (OSError, ValueError):
+                    files[raw_path] = None
+                    continue
+                files[raw_path] = rel if resolved.is_file() and not _is_excluded_path(rel) else None
+            if rel := files[raw_path]:
+                bucket = tests if rel.startswith("tests/") or rel.endswith("_test.go") or "/test_" in rel else prod
+                bucket[rel, lineno] = None
+                if len(prod) == max_sites:
+                    break
+        sites.update(prod)
+        sites.update(islice(tests.items(), max_sites - len(prod)))
     if not sites:
         return []
     paths = dict.fromkeys(rel for rel, _ in sites)
@@ -2061,7 +2041,7 @@ def _hotspot_sites(root: Path, report: str) -> list[tuple[str, int]]:
     if proc.returncode:
         return []
     tracked = set(os.fsdecode(proc.stdout).split("\0"))
-    return [(rel, ln) for rel, ln in sites if rel in tracked and ln > 0]
+    return [site for site in sites if site[0] in tracked]
 
 
 def _hotspot_source(root: Path, sites: Sequence[tuple[str, int]], limit: int,
@@ -2197,21 +2177,18 @@ def run_fast_path(
     work.mkdir(parents=True, exist_ok=True)
 
     try:
-        writer_runner = runner or make_codex_runner(
-            model=model, effort=effort, mask_paths=mask_paths, instructions=instructions)
-        sel_model = selector_model or model
-        sel_effort = selector_effort or effort
-        selector_runner = (
-            writer_runner
-            if runner is not None or (sel_model == model and sel_effort == effort)
-            else make_codex_runner(model=sel_model, effort=sel_effort, mask_paths=mask_paths, instructions=instructions)
-        )
-        rev_model = review_model or model
-        reviewer_runner = (
-            writer_runner
-            if runner is not None or (rev_model == model and review_effort == effort)
-            else make_codex_runner(model=rev_model, effort=review_effort, mask_paths=mask_paths, instructions=instructions)
-        )
+        from functools import cache
+
+        @cache
+        def get_runner(model, effort):
+            return make_codex_runner(model=model, effort=effort, mask_paths=mask_paths, instructions=instructions)
+
+        writer_runner = runner or get_runner(model, effort)
+        if runner is not None:
+            selector_runner = reviewer_runner = writer_runner
+        else:
+            selector_runner = get_runner(selector_model or model, selector_effort or effort)
+            reviewer_runner = get_runner(review_model or model, review_effort)
         outline = build_outline(root, project_root=project_root, task=task, scope_paths=scope_paths,
                                 max_outline_bytes=max_outline_bytes)
         facts = outline[:outline.index("\n\n") + 2] if outline.startswith(_RUNTIME_HEADER) else ""
