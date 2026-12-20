@@ -771,17 +771,22 @@ def _top_profile_rows(cmd, env, stream, deadline, repo_root=None, tracked=None) 
     raw = report.decode(errors="replace")
     if not raw or raw.isspace():
         return "", "empty profiler report"
-    local, other = [], []
+    from heapq import nlargest
+    local, other = {}, {}
     prefixes = ("/tmp/repo/", f"{Path(repo_root)}/") if repo_root else ("/tmp/repo/",)
-    for row in _attributed_rows(raw).splitlines():
-        here = tracked and any(m[1].removeprefix(p).removeprefix("./") in tracked
-                               for m in _PROFILE_SITE_RE.finditer(row) for p in prefixes)
-        bucket, limit = (local, 24) if here else (other, 8)
-        if len(bucket) < limit and len(data := row.encode()) <= 4096:
-            bucket.append(data)
-        if len(other) == 8 and (not tracked or len(local) == 24):
-            break
-    rows = (b"\n".join(local + other) + b"\n")[:4097].rpartition(b"\n")[0]
+    for flat, cum, row in _attributed_rows(raw):
+        if len(row) > 4096 or (not row.isascii() and len(row.encode()) > 4096):
+            continue
+        if tracked and any(m[1].removeprefix(p).removeprefix("./") in tracked
+                           for m in _PROFILE_SITE_RE.finditer(row) for p in prefixes):
+            local[row] = flat, cum
+        else:
+            other[row] = max(flat, cum)
+    by_self = nlargest(24, local, key=lambda r: local[r][0])
+    by_cum = nlargest(24, local, key=lambda r: local[r][1])
+    top = list(dict.fromkeys(r for pair in zip(by_self, by_cum) for r in pair))[:24]
+    top.extend(nlargest(8, other, key=other.get))
+    rows = ("\n".join(top) + "\n").encode()[:4097].rpartition(b"\n")[0]
     return rows.decode(), "" if rows else "profiler report had no attributed hotspots"
 
 
@@ -1299,11 +1304,6 @@ def make_codex_runner(
     return _run
 
 
-def _is_python_test_file(rel: str) -> bool:
-    name = PurePosixPath(rel).name
-    return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
-
-
 def _python_test_slices(src: str) -> dict[str, tuple[str, str]]:
     """Map each test function/method in ``src`` to ``(kind, source_slice)`` via AST."""
     try:
@@ -1427,7 +1427,7 @@ def discover_touched_tests(
                 or not target.is_file() or not target.resolve().is_relative_to(root)):
             continue
         rule = next(((p, a) for glob, p, a in rules if path.match(glob)), None)
-        python = _is_python_test_file(rel)
+        python = path.name.endswith(".py") and (path.name.startswith("test_") or path.name.endswith("_test.py"))
         if not rule and not python and not rel.endswith("_test.go"):
             continue
         src = target.read_text(encoding="utf-8", errors="replace")
@@ -1618,23 +1618,6 @@ def verify_repo(
     }
 
 
-def _call_summary(call: CallUsage) -> dict[str, object]:
-    return {
-        "name": call.name,
-        "rc": call.rc,
-        "wall_s": call.wall_s,
-        "requests": call.requests,
-        "tool_calls": call.tool_calls,
-        "total_tokens": call.total_tokens,
-        "input_tokens": call.input_tokens,
-        "cached_input_tokens": call.cached_input_tokens,
-        "output_tokens": call.output_tokens,
-        "uncached_tokens": call.uncached_tokens,
-        "base_instructions_bytes": call.base_instructions_bytes,
-        "rollout_files": list(call.rollout_files),
-    }
-
-
 def _parse_enclosing_spans(rel: str, src: str, intervals: Sequence[tuple[int, int]],
                            nlines: int) -> list[tuple[int, int]]:
     """Map 1-based intervals to enclosing symbols or nearby source."""
@@ -1697,14 +1680,6 @@ def build_review_context(
     if cand_parts:
         cand_parts[0] = "=== CANDIDATE ENCLOSING FUNCTIONS (CURRENT) ===\n" + cand_parts[0]
     return "=== CANDIDATE DIFF ===\n" + "\n\n".join(diff_parts + cand_parts) + "\n" if diff_parts else ""
-
-
-def _candidate_patch_targets(patch_text: str) -> list[str]:
-    """Best-effort list of relative paths referenced by a structured or unified patch."""
-    try:
-        return list(dict.fromkeys(b.path for b in parse_structured_patch(patch_text)))
-    except PatchError:
-        return list(dict.fromkeys(s for p in _unified_diff_files(repair_unified_diff(patch_text)) if (s := _safe_rel_path(p))))
 
 
 def _snapshot_files(root: Path, rel_paths: Sequence[str]) -> dict[str, tuple[bytes | None, int | None]]:
@@ -1963,46 +1938,51 @@ def _quality_standard() -> str:
     return "\n\n".join(sections)
 
 
-def _attributed_rows(report: str) -> str:
+def _attributed_rows(report: str) -> list[tuple[float, float, str]]:
     """Keep source-site costs, not elapsed-time summaries, call counts or source line numbers."""
     if not isinstance(report, str) or not report or report.lstrip().startswith(("{", "[", '"')):
-        return ""
+        return []
     if re.search(r"\bno\s+time\s+accumulated\b|\bsamples?\s*[:=]\s*0+(?![\d.])\b"
                  r"|(?<![\d.])\b0+\s+samples?\b", report, re.I):
-        return ""
+        return []
+    number = r"(\d+(?:\.\d*)?|\.\d+)"
+    numeric = re.compile(number).fullmatch
+    calls = re.compile(r"\d+(?:/\d+)?").fullmatch
+    cost = re.compile(number + r"(%|ns|us|µs|ms|s)?").fullmatch
+    percent = re.compile(number + "%").fullmatch
+    units = {"ns": 1e9, "us": 1e6, "µs": 1e6, "ms": 1e3}
     rows = []
     for line in report.splitlines():
         site = _PROFILE_SITE_RE.search(line)
         if not site or not site[2].strip("0"):
             continue
-        fields = line[:site.start(1)].split()
-        if not fields:
-            continue
-        # cProfile: ncalls, tottime, percall, cumtime, percall. Calls alone are not cost.
-        if (len(fields) >= 5 and re.fullmatch(r"\d+(?:/\d+)?", fields[0])
-                and all(re.fullmatch(r"(?:\d+(?:\.\d*)?|\.\d+)", f) for f in fields[1:5])):
-            positive = float(fields[1]) > 0 or float(fields[3]) > 0
+        fields = line[:site.start(1)].split(None, 5)
+        if len(fields) >= 5 and calls(fields[0]) and all(map(numeric, fields[1:5])):
+            flat, cum = float(fields[1]), float(fields[3])
+        elif fields and (first := cost(fields[0])):
+            flat = cum = float(first[1]) / units.get(first[2], 1)
+            second = fields[1] if len(fields) > 1 else ""
+            if len(fields) >= 5 and all(percent(fields[i]) for i in (1, 2, 4)) and (total := cost(fields[3])):
+                cum = float(total[1]) / units.get(total[2], 1)
+            elif first[2] == "%" and (total := percent(second)):
+                cum = float(total[1])
+            elif not first[2] and (second.lower() in ("call", "calls", "elapsed", "real", "user", "sys", "system")
+                                   or fields[0].isdigit() and re.fullmatch(r"[\d.]+(?:%|ns|us|µs|ms|s)?", second)):
+                continue
         else:
-            # A bare integer followed by calls or timing columns is not an attributed sample.
-            cost = re.fullmatch(r"(\d+(?:\.\d*)?|\.\d+)(%|ns|us|µs|ms|s)?", fields[0])
-            positive = cost is not None and float(cost[1]) > 0
-            if positive and len(fields) > 1 and not cost[2]:
-                if fields[1].lower() in ("call", "calls", "elapsed", "real", "user", "sys", "system"):
-                    continue
-                if fields[0].isdigit() and re.fullmatch(r"[\d.]+(?:%|ns|us|µs|ms|s)?", fields[1]):
-                    continue
-        if positive:
-            rows.append(line)
-    return "\n".join(rows)
+            continue
+        if flat > 0 or cum > 0:
+            rows.append((flat, cum, line))
+    return rows
 
 
 def _hotspot_sites(root: Path, report: str) -> list[tuple[str, int]]:
     if not report:
         return []
-    from itertools import islice
+    from collections import deque
 
     data = json.loads(report)
-    sites, files = {}, {}
+    production, testing, files = [], [], {}
     base = None
     max_sites = 32
     for rows in filter(None, map(data.get, _HOTSPOT_KEYS)):
@@ -2012,7 +1992,7 @@ def _hotspot_sites(root: Path, report: str) -> list[tuple[str, int]]:
                 lambda m: m[0].replace("/tmp/repo/", "", 1) if m[1].startswith("/tmp/repo/") else m[0],
                 rows,
             )
-        prod, tests = {}, {}
+        prod, tests = [], []
         for match in _PROFILE_SITE_RE.finditer(rows):
             lineno = int(match[2])
             if lineno <= 0:
@@ -2028,20 +2008,28 @@ def _hotspot_sites(root: Path, report: str) -> list[tuple[str, int]]:
                 files[raw_path] = rel if resolved.is_file() and not _is_excluded_path(rel) else None
             if rel := files[raw_path]:
                 bucket = tests if rel.startswith("tests/") or rel.endswith("_test.go") or "/test_" in rel else prod
-                bucket[rel, lineno] = None
-                if len(prod) == max_sites:
-                    break
-        sites.update(prod)
-        sites.update(islice(tests.items(), max_sites - len(prod)))
-    if not sites:
+                bucket.append((rel, lineno))
+        production.append(prod)
+        testing.append(tests)
+    paths = dict.fromkeys(filter(None, files.values()))
+    if not paths:
         return []
-    paths = dict.fromkeys(rel for rel, _ in sites)
     proc = subprocess.run(["git", "--literal-pathspecs", "ls-files", "-z", "--", *paths],
                           cwd=root, capture_output=True)
     if proc.returncode:
         return []
     tracked = set(os.fsdecode(proc.stdout).split("\0"))
-    return [site for site in sites if site[0] in tracked]
+    sites = {}
+    for group in (production, testing):
+        queues = deque(map(iter, group))
+        while queues and len(sites) < max_sites:
+            queue = queues.popleft()
+            for site in queue:
+                if site[0] in tracked and site not in sites:
+                    sites[site] = None
+                    queues.append(queue)
+                    break
+    return list(sites)
 
 
 def _hotspot_source(root: Path, sites: Sequence[tuple[str, int]], limit: int,
@@ -2058,8 +2046,9 @@ def _hotspot_source(root: Path, sites: Sequence[tuple[str, int]], limit: int,
     for rel, first, last in selected:
         covered.setdefault(rel, []).append((first, last))
     chunks = []
-    for rel, intervals in grouped.items():
-        remaining, _ = _source_spans(root, rel, intervals, remaining, chunks,
+    for rel in sorted(grouped, key=lambda p: p not in covered):
+        budget = remaining if rel in covered else min(remaining, 250)
+        remaining, _ = _source_spans(root, rel, grouped[rel], budget, chunks,
                                      mode="hotspot", exclude=covered.get(rel, ()))
         if not remaining:
             break
@@ -2382,7 +2371,11 @@ def run_fast_path(
 
         def apply_repair(patch, differential):
             nonlocal touched_files, tree_sha, verify_res, writer_snap
-            targets = _candidate_patch_targets(patch)
+            try:
+                targets = dict.fromkeys(b.path for b in parse_structured_patch(patch))
+            except PatchError:
+                paths = _unified_diff_files(repair_unified_diff(patch))
+                targets = dict.fromkeys(s for p in paths if (s := _safe_rel_path(p)))
             if writer_snap is None:
                 writer_snap = _snapshot_files(root, list(dict.fromkeys([*touched_files, *targets])))
             else:
@@ -2539,7 +2532,11 @@ def run_fast_path(
             "profile_after": profile_after,
             "profile_status": {"original": original_status, "writer": writer_status, "final": final_status},
             "profile_hotspots": [f"{rel}:{ln}" for rel, ln in dict.fromkeys((*baseline_sites, *writer_sites))],
-            "calls": [_call_summary(c) for c in calls],
+            "calls": [dict(name=c.name, rc=c.rc, wall_s=c.wall_s, requests=c.requests, tool_calls=c.tool_calls,
+                           total_tokens=c.total_tokens, input_tokens=c.input_tokens,
+                           cached_input_tokens=c.cached_input_tokens, output_tokens=c.output_tokens,
+                           uncached_tokens=c.uncached_tokens, base_instructions_bytes=c.base_instructions_bytes,
+                           rollout_files=list(c.rollout_files)) for c in calls],
         }
         if artifacts_dir is not None:
             (work / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
