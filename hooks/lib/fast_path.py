@@ -58,6 +58,7 @@ _EXCLUDED_DIRS = frozenset({
 })
 _TASK_TOKEN_RE = re.compile(r"[A-Za-z0-9_./-]{3,}")
 _DIFF_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_STATE_MUTATION_RE = re.compile(r"(?:this|self|cls|[a-z]\w{0,15})\s*(?:\.|->)\s*(#?[A-Za-z_]\w{2,})\s*(?:=(?!=)|[+\-*/|&?]=)")
 _OUTLINE_SPAN_RE = re.compile(r"^(\s*)(.+?)\s+(\d+)-(\d+)$")
 _PROFILE_SITE_RE = re.compile(r"([A-Za-z0-9_./\\-]+\.[A-Za-z0-9_]+):(\d+)")
 _GO_TEST_FUNC_RE = re.compile(r"^func\s+(Test[A-Za-z0-9_]+)\s*\(")
@@ -1179,7 +1180,7 @@ class Workload:
 
 
 def _source_spans(root: Path, rel: str, intervals, limit: int, chunks: list[str] | None,
-                  covered=None, *, src: str | None = None, mode="enclosing", exclude=()):
+                  covered=None, *, src: str | None = None, mode="enclosing", exclude=(), state_fields=()):
     """Read one safe source, merge and subtract spans, then emit within the line budget."""
     if _safe_rel_path(rel) != rel:
         return limit, 0
@@ -1203,20 +1204,25 @@ def _source_spans(root: Path, rel: str, intervals, limit: int, chunks: list[str]
     lines = src.splitlines()
     size = len(lines)
     if mode == "hotspot":
-        size = src.count("\n") + int(not src.endswith("\n"))
         intervals = [(s, e) for s, e in intervals if s <= size]
         if not intervals:
             return limit, 0
     if mode == "new":
         intervals, limit = [(1, size)], max(1, limit)
     elif mode != "ranges":
-        intervals = _parse_enclosing_spans(rel, src, intervals, len(lines))
+        intervals = list(intervals)
+        for fld in state_fields:
+            pat = re.compile(rf"(?<!\w){re.escape(fld)}(?!\w)")
+            hits = [i for i, line in enumerate(lines, 1) if pat.search(line)]
+            if 2 <= len(hits) <= 12:
+                intervals.extend(zip(hits, hits))
+        intervals = _parse_enclosing_spans(rel, src, intervals, size)
 
     merged = []
     for first, last in sorted(intervals):
         first = max(1, min(first, size))
         last = max(first, min(last, size))
-        if merged and first <= merged[-1][1] + 1:
+        if merged and first <= merged[-1][1] + (60 if mode == "hotspot" else 1):
             merged[-1] = (merged[-1][0], max(merged[-1][1], last))
         else:
             merged.append((first, last))
@@ -1818,7 +1824,10 @@ def build_review_context(
             new_ivs = [(max(1, start := int(m[3])), max(1, start + max(int(m[4] or 1), 1) - 1))
                        for line in git("diff", "-U0", "--", rel).stdout.splitlines() if (m := _DIFF_HUNK_RE.match(line))]
             if new_ivs:
-                max_side_lines, _ = _source_spans(root, rel, new_ivs, max_side_lines, cand_parts, covered)
+                state_fields = dict.fromkeys(m[1] for line in re.findall(r"^\+(?!\+\+).+", diff, re.M)
+                                             for m in _STATE_MUTATION_RE.finditer(line))
+                max_side_lines, _ = _source_spans(root, rel, new_ivs, max_side_lines, cand_parts, covered,
+                                                  state_fields=state_fields)
 
     if cand_parts:
         cand_parts[0] = "=== CANDIDATE ENCLOSING FUNCTIONS (CURRENT) ===\n" + cand_parts[0]
@@ -2056,23 +2065,24 @@ def _format_probe_mismatches(mismatches: Sequence[ProbeRunResult]) -> str:
 
 def _quality_standard() -> str:
     skills = Path(__file__).resolve().parents[2] / "skills"
-    specs = (("code-quality/SKILL.md", "## Performance", "### Full path"),
+    specs = (("code-quality/SKILL.md", "## Performance", "### Empirical Verification"),
+             ("code-quality/SKILL.md", "### Challenge the Performance Ceiling", "### Full path"),
              ("code-quality/SKILL.md", "## Seven principles", None),
              ("codebase-design/SKILL.md", "# Codebase Design", "## Glossary"),
              ("codebase-design/SKILL.md", "## Principles", "## Designing for Testability"),
              ("codebase-design/SKILL.md", "## Relationships", "## Rejected Framings"))
-    sections = []
+    sections, previous = [], None
     for rel, start, end in specs:
-        rubric = skills / rel
-        try: lines = rubric.read_text(encoding="utf-8").splitlines()
-        except (OSError, UnicodeError) as exc:
-            raise FastPathError(f"Cannot read installed quality standard: {exc}") from exc
+        if rel != previous:
+            previous, rubric = rel, skills / rel
+            try: lines = rubric.read_text(encoding="utf-8").splitlines()
+            except (OSError, UnicodeError) as exc:
+                raise FastPathError(f"Cannot read installed quality standard: {exc}") from exc
         if lines.count(start) == 1 and (end is None or lines.count(end) == 1):
             first = lines.index(start) + 1
             stop = lines.index(end) if end else next(
                 (i for i in range(first, len(lines)) if lines[i].startswith(("# ", "## "))), len(lines))
-            body = lines[first:stop]
-            core = "\n".join(body).strip()
+            core = "\n".join(body := lines[first:stop]).strip()
             if core and not any(line.startswith("#") and not line.startswith("### ") for line in body):
                 sections.append(f"{start}\n\n{core}")
                 continue
