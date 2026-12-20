@@ -384,12 +384,16 @@ def _fast(identity: RepoIdentity, intent: str) -> JsonObject | None:
                 if (value := os.environ.get(env_key, "").strip())
             }
             result = run_fast_path(root, intent, quality_gate=gate, project_root=identity.root, **overrides)
-            evidence = {dst: result[src] for src, dst in (("profile_status", "profileStatus"),
-                                                          ("profile_summary", "profileSummary")) if src in result}
+            usage = {dst: result[src] for src, dst in (
+                ("requests", "requests"), ("total_tokens", "totalTokens"),
+                ("input_tokens", "inputTokens"), ("cached_input_tokens", "cachedInputTokens"),
+                ("output_tokens", "outputTokens"), ("uncached_tokens", "uncachedTokens"),
+                ("profile_status", "profileStatus"), ("profile_summary", "profileSummary"),
+            ) if src in result}
             if result.get("review_error"):
-                evidence["reviewError"] = result["review_error"]
+                usage["reviewError"] = result["review_error"]
             if result.get("failure_stage"):
-                return {"fast": "fallback", "stage": result["failure_stage"], "error": result["failure_error"], **evidence}
+                return {"fast": "fallback", "stage": result["failure_stage"], "error": result["failure_error"], **usage}
             tree = result["tree_sha"]
             if not (result["applied"] and result["syntax_ok"] and tree and result["verify_rc"] in (None, 0)):
                 return None
@@ -402,27 +406,16 @@ def _fast(identity: RepoIdentity, intent: str) -> JsonObject | None:
         if not patch or clean_head() != base:
             return None
         _git(identity, "apply", "--whitespace=nowarn", "-", stdin=patch)
-        receipt: JsonObject = {
-            "fast": "applied",
-            **evidence,
-            "tree": tree,
-            "requests": result["requests"],
-            "totalTokens": result["total_tokens"],
+        return {
+            "fast": "applied", "tree": tree, **usage,
+            **{dst: result[src] for src, dst in (
+                ("review_status", "reviewStatus"),
+                ("review_reverted", "reviewReverted"),
+                ("probe_count", "probeCount"),
+                ("probe_mismatches", "probeMismatches"),
+                ("probe_repaired", "probeRepaired"),
+            ) if src in result},
         }
-        for src, dst in (
-            ("input_tokens", "inputTokens"),
-            ("cached_input_tokens", "cachedInputTokens"),
-            ("output_tokens", "outputTokens"),
-            ("uncached_tokens", "uncachedTokens"),
-            ("review_status", "reviewStatus"),
-            ("review_reverted", "reviewReverted"),
-            ("probe_count", "probeCount"),
-            ("probe_mismatches", "probeMismatches"),
-            ("probe_repaired", "probeRepaired"),
-        ):
-            if src in result:
-                receipt[dst] = result[src]
-        return receipt
     except (OSError, ValueError, subprocess.SubprocessError, RuntimeError):
         return None
 

@@ -127,15 +127,20 @@ _REVIEWER_DIRECTIVE = (
     "boundary, delimiter, character, whitespace, grammar and state-transition bugs. Missing proof forbids CLEAN.\n"
     "Use profile deltas and candidate hotspots to repair regressions and dominant costs at source. "
     "Actively delete bloated new repository tests and test files.\n\n"
-    "Output protocol (STRICT):\n"
-    "- Whenever the change touches parser, lexer, grammar, delimiter, matching, or branch logic, ALWAYS include a focused throwaway differential probe covering "
-    "CR (\\r), LF (\\n), tab (\\t), and a valid prefix of a longer token, including embedded whitespace. Use up to 3 probes to verify that PRESERVED boundary, "
+    "Output protocol (STRICT): use up to 3 throwaway probes in total.\n"
+    "- Whenever the change touches parser, lexer, grammar, delimiter, matching, or branch logic, ALWAYS include a focused kept probe covering "
+    "CR (\\r), LF (\\n), tab (\\t), and a valid prefix of a longer token, including embedded whitespace. Verify that PRESERVED boundary, "
     "delimiter, whitespace, character, and state-transition cases produce identical output on original "
     "(HEAD) vs candidate (do NOT include inputs whose behavior the task explicitly asked to change):\n"
-    "<<<PROBE_FILE relative/new_temp_probe_path\n"
+    "<<<PROBE_FILE kept relative/new_temp_probe_path\n"
     "probe source code (must NOT overwrite any existing file)\n"
     "<<<PROBE_CMD shell command that prints WORKFLOW_RESULT=<JSON> on one line and exits 0 on both versions; "
     "the JSON must contain the non-empty, deterministic outputs of all preserved cases\n"
+    "<<<END_PROBE\n"
+    "- When repository tests are untouched or do not cover the requested change, also add a change probe:\n"
+    "<<<PROBE_FILE change relative/new_temp_probe_path\n"
+    "verify the requested behavior and any resource teardown (iterator, generator, stream, or handle cleanup/closing) in a new file\n"
+    "<<<PROBE_CMD shell command that fails on HEAD and exits 0 on the candidate\n"
     "<<<END_PROBE\n"
     "- In PROBE_CMD use installed offline tools from the runtime facts/toolchain. Never guess missing local runners.\n"
     "- If no defect, duplication, obsolete code or avoidable waste remains, output literally:\n"
@@ -152,8 +157,8 @@ _REVIEWER_RETRY_DIRECTIVE = (
 )
 
 _PROBE_REPAIR_DIRECTIVE = (
-    "The throwaway probe passed on original (HEAD) but failed or mismatched on the candidate. "
-    "Fix the regression while keeping the requested task behavior intact. "
+    "The throwaway probes met their HEAD expectations but failed or mismatched on the candidate. "
+    "Fix the candidate: kept probes must preserve HEAD output; change probes must now exit 0. "
     "Output ONLY valid `<<<FILE ... <<<END` blocks against existing CURRENT candidate repository files. "
     "NEVER target throwaway probe paths with `<<<FILE` edits; they do not exist in the repository.\n\n"
 )
@@ -186,6 +191,7 @@ class ProbeSpec:
     path: str
     content: str
     cmd: str
+    kind: str = "kept"
 
 
 @dataclass(frozen=True, slots=True)
@@ -475,8 +481,12 @@ def _runtime_names(values, limit: int) -> str:
 
 
 def _runtime_facts(repo_root: Path, project_root: Path | None = None) -> str:
-    def executable(p: Path) -> bool:
-        return os.access(p, os.X_OK) and p.is_file()
+    from stat import S_ISREG
+    def regular(p: Path) -> bool:
+        try:
+            return S_ISREG(p.lstat().st_mode)
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            return False
     tools = [t for t in ("python3", "node", "go", "g++", "clang++", "rustc", "cargo") if shutil.which(t)]
     if (go := os.getenv("TASK_GO")) and (path := shutil.which(go)):
         tools.append(f"TASK_GO={path}")
@@ -484,12 +494,16 @@ def _runtime_facts(repo_root: Path, project_root: Path | None = None) -> str:
     package = repo_root / "package.json"
     bins = (project_root or repo_root) / "node_modules/.bin"
     if bins.parent.is_dir() or package.is_file():
-        names = (p.name for p in sorted(bins.glob("*")) if executable(p))
+        names = (p.name for p in sorted(bins.glob("*")) if os.access(p, os.X_OK) and p.is_file())
         facts.append("node_modules/.bin: " + (_runtime_names(names, 24) or "(none)"))
-    tracked = subprocess.run(["git", "ls-files", "-z", "--", ":(glob)*"], cwd=repo_root, capture_output=True)
-    paths = (repo_root / os.fsdecode(n) for n in tracked.stdout.split(b"\0") if n)
-    if scripts := _runtime_names((f"./{p.name}" for p in paths if executable(p) and not p.is_symlink()), 8):
-        facts.append("Tracked executables: " + scripts)
+    tracked = subprocess.run(["git", "ls-files", "-z", "--", ":(glob)*", ".task"], cwd=repo_root, capture_output=True)
+    paths = os.fsdecode(tracked.stdout).split("\0")
+    scripts = (f"./{r}" for r in paths if r and "/" not in r and os.access(p := repo_root / r, os.X_OK) and regular(p))
+    helpers = (r for r in paths if r.startswith(".task/") and regular(repo_root / r))
+    if names := _runtime_names(scripts, 8):
+        facts.append("Tracked executables: " + names)
+    if names := _runtime_names(helpers, 12):
+        facts.append("Tracked .task helpers: " + names)
     try:
         data = json.loads(package.read_bytes()) if package.is_file() and not package.is_symlink() else {}
     except (OSError, ValueError, RecursionError):
@@ -1650,6 +1664,9 @@ def parse_review_reply(text: str, *, max_probes: int = 3) -> tuple[str, list[Pro
             i += 1
             continue
         raw_path = stripped[len("<<<PROBE_FILE ") :].strip()
+        kind = "kept"
+        if raw_path.startswith(("change ", "kept ")):
+            kind, raw_path = raw_path.split(None, 1)
         rel = _safe_rel_path(raw_path)
         if rel is None:
             raise FastPathError(f"unsafe probe file path: {raw_path!r}")
@@ -1672,7 +1689,7 @@ def parse_review_reply(text: str, *, max_probes: int = 3) -> tuple[str, list[Pro
             raise FastPathError(f"probe {rel}: missing <<<END_PROBE")
         i += 1
         if len(probes) < max_probes:
-            probes.append(ProbeSpec(path=rel, content="".join(code_lines), cmd=cmd))
+            probes.append(ProbeSpec(path=rel, content="".join(code_lines), cmd=cmd, kind=kind))
     return "".join(outside).strip(), probes
 
 
@@ -1780,11 +1797,12 @@ def run_differential_probes(
                     tree, c_out, c_err = case_runner.run_case(cand[0], [*cand[1], probe.cmd], timeout_s, cand[2])
                     base, o_out, o_err = pending.result()
                     reason = ""
-                    if base["outcome"] != "passed":
-                        reason = "fails on the original"
+                    change = probe.kind == "change"
+                    if base["outcome"] != ("failed" if change else "passed"):
+                        reason = "did not fail on the original" if change else "fails on the original"
                     elif tree["outcome"] != "passed":
                         reason = "fails on the candidate"
-                    elif base.get("result", o_out) != tree.get("result", c_out):
+                    elif not change and base.get("result", o_out) != tree.get("result", c_out):
                         reason = "output differs"
                     results.append(ProbeRunResult(
                         probe, base["exitCode"], diagnostic(o_out, 2000), diagnostic(o_err, 1000),
@@ -1809,7 +1827,7 @@ def _format_probe_mismatches(mismatches: Sequence[ProbeRunResult]) -> str:
     parts: list[str] = []
     for idx, res in enumerate(mismatches, 1):
         parts.append(
-            f"=== FAILING PROBE #{idx}: {res.spec.path} ===\n"
+            f"=== FAILING PROBE #{idx} ({res.spec.kind}): {res.spec.path} ===\n"
             f"CMD: {res.spec.cmd}\n"
             f"REASON: {res.mismatch_reason}\n"
             f"--- PROBE SOURCE ---\n{res.spec.content.rstrip()}\n"
@@ -1884,7 +1902,7 @@ def run_fast_path(
 
     try:
         if runner is not None:
-            selector_runner = writer_runner = reviewer_runner = runner
+            selector_runner = writer_runner = reviewer_runner = probe_repair_runner = runner
         else:
             def fresh_session(path):
                 # Reused artifact directories must not resume a previous task.
@@ -1898,6 +1916,7 @@ def run_fast_path(
             selector_runner = make_role("selector-session", selector_model or model, selector_effort or effort, SELECTOR_PREAMBLE)
             writer_runner = make_role("writer-session", model, effort)
             reviewer_runner = make_role("review-session", review_model or model, review_effort)
+            probe_repair_runner = make_role("probe-repair-session", review_model or model, review_effort)
         outline = build_outline(root, project_root=project_root, task=task, scope_paths=scope_paths,
                                 max_outline_bytes=max_outline_bytes)
         facts = outline[:outline.index("\n\n") + 2] if outline.startswith(_RUNTIME_HEADER) else ""
@@ -1952,7 +1971,8 @@ def run_fast_path(
             for probe, run in zip(probes, runs):
                 if not run.matched:
                     failing.append(run)
-                    if recheck or run.orig_rc != 0 or run.mismatch_reason == "fails on the original":
+                    orig_bad = run.mismatch_reason in ("fails on the original", "did not fail on the original")
+                    if recheck or orig_bad:
                         if head_bad is not None: head_bad.append(run)
                         prefix = "repair failed differential verification: " if recheck else ""
                         issue = issue or f"{prefix}{probe.path}: {run.mismatch_reason}"
@@ -2064,6 +2084,8 @@ def run_fast_path(
                 except PatchError:
                     paths = _unified_diff_files(repair_unified_diff(patch))
                     targets = dict.fromkeys(filter(None, map(_safe_rel_path, paths)))
+                if blocked := sorted({p.path for p in probes if p.path in targets}):
+                    return f"refused to edit throwaway probe path(s): {', '.join(blocked)}"
                 step_snap = _snapshot_files(root, list(targets))
                 if writer_snap is None:
                     writer_snap = _snapshot_files(root, [p for p in touched_files if p not in step_snap])
@@ -2088,9 +2110,10 @@ def run_fast_path(
         def request_repair(prompt, *, differential=False):
             name, base_dir = ("probe_repair", "call3b") if differential else ("reviewer_retry", "call3r")
             label = name.replace("_", " ")
+            repair_runner = probe_repair_runner if differential else reviewer_runner
             for attempt in range(2 if differential else 1):
                 try:
-                    call = invoke(reviewer_runner, name, prompt, base_dir + "2" * attempt)
+                    call = invoke(repair_runner, name, prompt, base_dir + "2" * attempt)
                 except (FastPathError, RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
                     return str(exc) or f"{label} failed"
                 if call.rc:
@@ -2146,24 +2169,27 @@ def run_fast_path(
                     failing, review_error = check_probes(head_bad=head_bad)
                     if head_bad:
                         call3p = invoke(reviewer_runner, "reviewer",
-                                        f"{retry_prefix(rev_prompt)}=== PROBE FAILED ON ORIGINAL (HEAD) ===\n"
+                                        f"{retry_prefix(rev_prompt)}=== PROBE EXPECTATION FAILED ON ORIGINAL (HEAD) ===\n"
                                         f"{_format_probe_mismatches(head_bad)}\n"
-                                        "Fix the throwaway probe(s) so they pass on unmodified HEAD; emit ONLY "
+                                        "Fix only these probes. Kept probes must exit 0 on HEAD and preserve output on the candidate; "
+                                        "change probes must fail on HEAD and exit 0 on the candidate. Emit ONLY "
                                         "<<<PROBE_FILE ... <<<END_PROBE blocks (do not edit code).", "call3p")
                         try: fixed = parse_review_reply(call3p.reply)[1] if call3p.rc == 0 else []
                         except FastPathError: fixed = []
-                        if fixed:
-                            probes = fixed
+                        bad_paths = {run.spec.path for run in head_bad}
+                        merged = {p.path: p for p in probes if p.path not in bad_paths}
+                        retained = len(merged)
+                        for p in fixed:
+                            merged.setdefault(p.path, p)
+                        if len(merged) > retained:
+                            probes = list(merged.values())[:3]
                             failing, review_error = check_probes()
                     probe_count, probe_mismatches = len(probes), len(failing)
                     if failing and not review_error:
                         mismatch_txt = _format_probe_mismatches(failing)
                         (work / "probe_mismatches.txt").write_text(mismatch_txt, encoding="utf-8")
-                        repair_prompt = f"{retry_task}{_PROBE_REPAIR_DIRECTIVE}{mismatch_txt}"
-                        if tree_sha != writer_state[1]:
-                            repair_prompt += "\n\n" + review_context()
-                        elif runner is not None:
-                            repair_prompt += "\n\n" + review_ctx
+                        cand_ctx = review_ctx if tree_sha == writer_state[1] else review_context()
+                        repair_prompt = f"{task_section}{_PROBE_REPAIR_DIRECTIVE}{mismatch_txt}\n\n{cand_ctx}"
                         review_error = request_repair(repair_prompt, differential=True)
                         probe_repaired = not review_error
                         review_status = "repaired"
