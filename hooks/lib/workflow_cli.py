@@ -384,11 +384,8 @@ def _fast(identity: RepoIdentity, intent: str) -> JsonObject | None:
                 if (value := os.environ.get(env_key, "").strip())
             }
             result = run_fast_path(root, intent, quality_gate=gate, project_root=identity.root, **overrides)
-            evidence = {}
-            if "profile_status" in result:
-                evidence["profileStatus"] = result["profile_status"]
-            if "profile_delta" in result:
-                evidence["profileDelta"] = result["profile_delta"]
+            evidence = {dst: result[src] for src, dst in (("profile_status", "profileStatus"),
+                                                          ("profile_summary", "profileSummary")) if src in result}
             if result.get("review_error"):
                 evidence["reviewError"] = result["review_error"]
             if result.get("failure_stage"):
@@ -443,21 +440,19 @@ def _try_begin_fast(identity: RepoIdentity, args: argparse.Namespace, intent: st
         return None
     result = _fast(identity, intent)
     if result and result["fast"] == "applied":
-        final_excess = (result.get("profileDelta") or {}).get("excess") or []
+        final_excess = (result.get("profileSummary") or {}).get("excess") or []
         statuses = result.get("profileStatus", {})
         profile_failed = any(not s.get("measured") and any(m.startswith("measurement failed") for m in s.get("missing", ()))
                              for s in statuses.values())
-        message = "Fast path applied the verified edits and passed the quality gate. "
         if final_excess or profile_failed:
-            message += ("Inspect profileDelta excess/hotspots or the profileStatus measurement failure. "
-                        "Fix remaining dominant cost at source in place, measure the real caller, and "
-                        "re-verify tests directly without starting another workflow call.")
-        else:
-            message += "No further workflow call is needed."
-            for tree, status in statuses.items():
-                if missing := status.get("missing"):
-                    message += f" Missing evidence ({tree}): {'; '.join(missing)}."
-        return {**result, "nextAction": "complete", "next": message}
+            return {**result, "nextAction": "optimize",
+                    "next": "Fast path applied verified edits; profileSummary/profileStatus still shows residual excess or "
+                            "measurement failure. Fix remaining dominant cost at source in place, measure the real caller, "
+                            "and re-verify tests directly without another workflow call."}
+        notes = "".join(f" Missing evidence ({tree}): {'; '.join(missing)}."
+                        for tree, status in statuses.items() if (missing := status.get("missing")))
+        return {**result, "nextAction": "complete",
+                "next": "Fast path applied the verified edits and passed the quality gate. No further workflow call is needed." + notes}
     return result
 
 
