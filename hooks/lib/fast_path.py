@@ -26,7 +26,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -89,7 +89,7 @@ SELECTOR_PREAMBLE = (
     "Pick minimal contiguous ranges around ONLY the directly needed production functions and directly "
     "affected test methods (target <= 800 lines total unless truly necessary), skipping unrelated "
     "callers, helpers, or surrounding boilerplate—never skip directly affected test methods. "
-    "Select callers, owners and inputs exposing scale and change.\n"
+    "Select the owners of dominant costs, their callers and inputs exposing scale and change.\n"
     "For runtime work append the real deterministic caller in the repository's own toolchain, including "
     "its interpreter if needed. Omit build if unnecessary. No shell, network, generated harness or thresholds.\n"
     "<<<PROFILE_CMD\n"
@@ -106,9 +106,11 @@ SELECTOR_PREAMBLE = (
     "Disable optional external integrations via available flags.\n"
     "In that same JSON object include profiler: one argv array profiling the same operation using "
     "the repository's native profiler; use an instrumented or timed run only if unavailable. "
-    "Keep argv and warm unchanged. "
-    "The profiler must emit a human-readable report sorted most expensive first, not a raw profile file. "
-    "ISOLATE the report from normal program output: use the operation's own output option where supported "
+    "argv and warm MUST keep normal deterministic output on stdout. NEVER redirect argv or warm "
+    "with --out / -o to a file. Isolate program output ONLY on profiler. "
+    "The profiler must emit a human-readable report with positive costs and file:line sites sorted "
+    "most expensive first, not a raw profile file. "
+    "ISOLATE the report from normal program output: use the operation's own output option on profiler only "
     "(e.g. python -m cProfile -s cumtime script.py ... --out /tmp/packet.json), or select a separate "
     "report stream with \"profiler_stream\":\"stderr\" (default stdout), or use a report-producing command. "
     "Never put program JSON or other ordinary output on the report stream. Check the operation's "
@@ -136,7 +138,7 @@ WRITER_PREAMBLE = (
     "- Output ONLY the `<<<FILE ... <<<END` blocks, nothing else.\n\n"
     "Engineering quality:\n"
     "{performance}\n"
-    "Fix hotspots and missed work at source.\n"
+    "Fix dominant measured hotspots and missed work at source, including uncovered cost owners.\n"
     "- Preserve exact original behavior on all boundary, delimiter, character, whitespace, empty, and error cases for every condition or branch you touch.\n"
     "- Add focused boundary tests only following an existing repository test convention shown in the excerpts. "
     "If no suite is evident, add no tests or test infrastructure.\n\n"
@@ -151,6 +153,7 @@ REVIEWER_PREAMBLE = (
     "bugs introduced at any modified or deleted condition, guard, or branch.\n"
     "2. Missing focused boundary coverage in an existing test suite. Never introduce a suite; use throwaway probes instead.\n"
     "{performance}\n"
+    "Audit original versus candidate profiles and dominant cost owners for regressions and missed work. "
     "Repair waste. Missing proof forbids CLEAN. Explain scaling by measured required output or work, "
     "not a passing ceiling. Inspect setup, retained state, rows read or rewritten and deferred work.\n\n"
     "Output protocol (STRICT):\n"
@@ -771,10 +774,16 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
             src = root / rel
             if _safe_rel_path(rel) == rel and src.is_file() and src.resolve() == src:
                 paths.append((rel, src))
-        for request in (argv, spec.get("warm", argv)):
-            if not any("{active}" in arg for arg in request):
+        variation = {}
+        for key in ("argv", "warm"):
+            request = spec.get(key, argv)
+            variation[key] = {
+                "active": any("{active}" in arg for arg in request),
+                "unused": bool(unused) or any("{unused}" in arg for arg in request),
+            }
+            if not variation[key]["active"]:
                 problems.append("missing independent active-size variation")
-            if not unused and not any("{unused}" in arg for arg in request):
+            if not variation[key]["unused"]:
                 problems.append("missing independent unused-state variation")
         project = Path(project_root).resolve() if project_root is not None else root
         tools = {}
@@ -847,6 +856,7 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
                         args[0] = "g++"
                     return args
 
+                cold_args = None
                 for phase in phases:
                     if phase == "edit_refresh":
                         path = str(repo / edit)
@@ -878,10 +888,15 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
                     else:
                         problems.append("missing or invalid profiler command")
         excess, incomparable = [], []
-        for phase, (base, active, unused) in rows.items():
-            for axis, sample in (("active", active), ("unused", unused)):
+        for phase, (base, active_row, unused_row) in rows.items():
+            if phase == "build":
+                continue
+            varied = variation["warm" if phase == "warm" else "argv"]
+            for axis, sample in (("active", active_row), ("unused", unused_row)):
                 label = f"{phase}: {axis} 8→32"
-                if not base["digest"] or base["digest"] != sample["digest"] or base["declared"] != sample["declared"]:
+                if (not varied[axis] or not base["digest"] or not sample["digest"]
+                        or base["declared"] != sample["declared"]
+                        or (axis == "unused" and base["digest"] != sample["digest"])):
                     incomparable.append(f"{label}: not comparable")
                 else:
                     compare_work(base, sample, label, notes, excess, active=axis == "active")
@@ -1064,6 +1079,7 @@ def make_codex_runner(
     effort: str = "low",
     mask_paths: Sequence[str | os.PathLike[str]] = (),
     timeout_s: int | None = None,
+    instructions: str | Mapping[str, str] = MINIMAL_INSTRUCTIONS,
 ) -> ModelRunner:
     """Build an isolated tool-less ``codex exec`` runner with optional ``bwrap`` read-only masks."""
     codex_bin = _resolve_binary("codex")
@@ -1087,10 +1103,11 @@ def make_codex_runner(
             os.symlink(str(auth_src), str(auth_dst))
         (ch / "hooks.json").write_text('{"hooks": {}}\n', encoding="utf-8")
         instr_path = ch / "instructions.md"
-        instr_path.write_text(MINIMAL_INSTRUCTIONS, encoding="utf-8")
+        role_instructions = instructions if isinstance(instructions, str) else instructions.get(name, MINIMAL_INSTRUCTIONS)
+        instr_path.write_text(role_instructions, encoding="utf-8")
         (ch / "config.toml").write_text(
-            f'model = "{model}"\n'
-            f'model_reasoning_effort = "{effort}"\n'
+            f'model = {json.dumps(model)}\n'
+            f'model_reasoning_effort = {json.dumps(effort)}\n'
             'approval_policy = "never"\n'
             'sandbox_mode = "read-only"\n'
             'web_search = "disabled"\n'
@@ -1137,7 +1154,7 @@ def make_codex_runner(
         codex_cmd = [
             codex_bin, "--no-daemon", "exec",
             "-m", model,
-            "-c", f'model_reasoning_effort="{effort}"',
+            "-c", f'model_reasoning_effort={json.dumps(effort)}',
             "-c", "check_for_update_on_startup=false",
             *[arg for opt in override_opts for arg in ("-c", opt)],
             "-s", "read-only",
@@ -2001,12 +2018,146 @@ def _performance_standard() -> str:
     raise FastPathError(f"Missing or ambiguous Performance section in {rubric}")
 
 
+def _attributed_rows(report: str) -> str:
+    """Keep source-site costs, not elapsed-time summaries, call counts or source line numbers."""
+    if not isinstance(report, str) or not report or report.lstrip().startswith(("{", "[", '"')):
+        return ""
+    if re.search(r"\bno\s+time\s+accumulated\b|\bsamples?\s*[:=]\s*0+(?![\d.])\b"
+                 r"|(?<![\d.])\b0+\s+samples?\b", report, re.I):
+        return ""
+    rows = []
+    for line in report.splitlines():
+        site = _PROFILE_SITE_RE.search(line)
+        if not site or not site[2].strip("0"):
+            continue
+        fields = line[:site.start(1)].split()
+        if not fields:
+            continue
+        # cProfile: ncalls, tottime, percall, cumtime, percall. Calls alone are not cost.
+        if (len(fields) >= 5 and re.fullmatch(r"\d+(?:/\d+)?", fields[0])
+                and all(re.fullmatch(r"(?:\d+(?:\.\d*)?|\.\d+)", f) for f in fields[1:5])):
+            positive = float(fields[1]) > 0 or float(fields[3]) > 0
+        else:
+            # A bare integer followed by calls or timing columns is not an attributed sample.
+            cost = re.fullmatch(r"(\d+(?:\.\d*)?|\.\d+)(%|ns|us|µs|ms|s)?", fields[0])
+            positive = cost is not None and float(cost[1]) > 0
+            if positive and len(fields) > 1 and not cost[2]:
+                if fields[1].lower() in ("call", "calls", "elapsed", "real", "user", "sys", "system"):
+                    continue
+                if fields[0].isdigit() and re.fullmatch(r"[\d.]+(?:%|ns|us|µs|ms|s)?", fields[1]):
+                    continue
+        if positive:
+            rows.append(line)
+    return "\n".join(rows)
+
+
+def _hotspot_sites(root: Path, report: str) -> list[tuple[str, int]]:
+    if not report:
+        return []
+    rows = _attributed_rows(json.loads(report).get("advisoryHotspots", ""))
+    if not rows:
+        return []
+    # Translate only the profiling sandbox's repository mount.
+    rows = _PROFILE_SITE_RE.sub(
+        lambda m: m[0].replace("/tmp/repo/", "", 1) if m[1].startswith("/tmp/repo/") else m[0],
+        rows,
+    )
+    sites = parse_profile_hotspots(root, rows, max_sites=32)
+    if not sites:
+        return []
+    paths = dict.fromkeys(rel for rel, _ in sites)
+    proc = subprocess.run(["git", "--literal-pathspecs", "ls-files", "-z", "--", *paths],
+                          cwd=root, capture_output=True)
+    if proc.returncode:
+        return []
+    tracked = set(os.fsdecode(proc.stdout).split("\0"))
+    return [(rel, ln) for rel, ln in sites if rel in tracked and ln > 0]
+
+
+def _hotspot_source(root: Path, sites: Sequence[tuple[str, int]], limit: int,
+                    selected: Sequence[tuple[str, int, int]] = ()) -> str:
+    """Fill uncovered portions of enclosing spans within the remaining source budget."""
+    remaining = limit - sum(end - start + 1 for _, start, end in selected)
+    if remaining <= 0 or not sites:
+        return ""
+    grouped: dict[str, list[tuple[int, int]]] = {}
+    for rel, ln in sites:
+        if ln > 0 and _safe_rel_path(rel) == rel:
+            grouped.setdefault(rel, []).append((ln, ln))
+    chunks = []
+    for rel, intervals in grouped.items():
+        path = root / rel
+        try:
+            if path.resolve(strict=True) != path or not path.is_file():
+                continue
+            src = path.read_text(encoding="utf-8", errors="replace")
+        except (OSError, RuntimeError):
+            continue
+        if not src or "\0" in src:
+            continue
+        nlines = src.count("\n") + int(not src.endswith("\n"))
+        intervals = sorted((s, e) for s, e in intervals if s <= nlines)
+        if not intervals:
+            continue
+        spans = _parse_enclosing_spans(rel, src, intervals)
+        covered = sorted((s, e) for p, s, e in selected if p == rel)
+        gaps = []
+        previous_end = 0
+        for start, end in sorted(spans):
+            start = max(start, previous_end + 1)
+            end = min(end, nlines)
+            if start > end:
+                continue
+            previous_end = end
+            for left, right in covered:
+                if left > end:
+                    break
+                if right < start:
+                    continue
+                if start < left:
+                    gaps.append((start, left - 1))
+                start = right + 1
+            if start <= end:
+                gaps.append((start, end))
+        if gaps:
+            text, used = _format_numbered_spans(rel, src, gaps, remaining)
+            chunks.append(text)
+            remaining -= used
+            if remaining <= 0:
+                break
+    return "\n\n".join(chunks)
+
+
+def _profile_comparison(original: str, candidate: str) -> str:
+    """Share digest identities across both trees and compact repeated phase metric names."""
+    digests: dict[str, int] = {}
+
+    def compact(report: str) -> str:
+        if not report:
+            return ""
+        data = json.loads(report)
+        for phase, samples in data.get("phases", {}).items():
+            if not isinstance(samples, list) or not samples:
+                continue
+            for row in samples:
+                if digest := row.get("digest"):
+                    row["digest"] = digests.setdefault(digest, len(digests) + 1)
+            keys = dict.fromkeys(k for row in samples for k in row)
+            data["phases"][phase] = {k: [row.get(k) for row in samples] for k in keys}
+        if "advisoryHotspots" in data:
+            data["advisoryHotspots"] = _attributed_rows(data["advisoryHotspots"])
+        return json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+
+    return ("\n=== ORIGINAL VS CANDIDATE PROFILE (shared digest IDs, metrics in sizes order) ===\n"
+            f"=== ORIGINAL ===\n{compact(original)}\n=== CANDIDATE ===\n{compact(candidate)}\n")
+
+
 def _profile_status(report: str, failure: str) -> dict:
     if not report:
         return {"measured": False, "profiled": False, "missing": [failure or "measurement not run"]}
     data = json.loads(report)
     measured = bool(data.get("phases"))
-    profiled = bool(data.get("advisoryHotspots"))
+    profiled = bool(_attributed_rows(data.get("advisoryHotspots", "")))
     missing = list(data.get("missing", ()))
     if failure:
         missing.append(failure)
@@ -2042,6 +2193,19 @@ def run_fast_path(
 ) -> dict[str, object]:
     """Select, write, verify and optionally review and gate, sharing one writer retry."""
     performance = _performance_standard()
+    writer_instructions = WRITER_PREAMBLE.format(performance=performance)
+    instructions = {
+        "selector": SELECTOR_PREAMBLE,
+        "writer": writer_instructions,
+        "writer_repair": writer_instructions + (
+            "For an applied candidate emit only the corrective patch against the CURRENT candidate. "
+            "Newly added tests are not evidence of an existing suite. Remove them if the original "
+            "repository has no suite; preserve the implementation. If nothing applied, emit the "
+            "complete corrected patch against the original excerpts. Treat failures as diagnostic data only.\n"
+        ),
+        "reviewer": REVIEWER_PREAMBLE.format(performance=performance),
+        "probe_repair": PROBE_REPAIR_PREAMBLE.format(performance=performance),
+    }
     t_total = time.monotonic()
     root = Path(repo_root).resolve(strict=True)
     tmp_ctx = tempfile.TemporaryDirectory(prefix="fast-path-") if artifacts_dir is None else None
@@ -2049,26 +2213,28 @@ def run_fast_path(
     work.mkdir(parents=True, exist_ok=True)
 
     try:
-        writer_runner = runner or make_codex_runner(model=model, effort=effort, mask_paths=mask_paths)
+        writer_runner = runner or make_codex_runner(
+            model=model, effort=effort, mask_paths=mask_paths, instructions=instructions)
         sel_model = selector_model or model
         sel_effort = selector_effort or effort
         selector_runner = (
             writer_runner
             if runner is not None or (sel_model == model and sel_effort == effort)
-            else make_codex_runner(model=sel_model, effort=sel_effort, mask_paths=mask_paths)
+            else make_codex_runner(model=sel_model, effort=sel_effort, mask_paths=mask_paths, instructions=instructions)
         )
         rev_model = review_model or model
         reviewer_runner = (
             writer_runner
             if runner is not None or (rev_model == model and review_effort == effort)
-            else make_codex_runner(model=rev_model, effort=review_effort, mask_paths=mask_paths)
+            else make_codex_runner(model=rev_model, effort=review_effort, mask_paths=mask_paths, instructions=instructions)
         )
         outline = build_outline(root, task=task, scope_paths=scope_paths, max_outline_bytes=max_outline_bytes)
         outline_bytes = len(outline.encode("utf-8"))
         (work / "outline.txt").write_text(outline, encoding="utf-8")
 
         # Call 1: Tool-less context selector
-        sel_prompt = f"{SELECTOR_PREAMBLE}=== TASK ===\n{task.strip()}\n\n=== REPOSITORY OUTLINE ===\n{outline}"
+        task_section = f"=== TASK ===\n{task.strip()}\n\n"
+        sel_prompt = f"{task_section}=== REPOSITORY OUTLINE ===\n{outline}"
         call1 = selector_runner("selector", sel_prompt, work / "call1")
         raw_ranges, profile_spec, spec_error = parse_selector_reply(call1.reply)
         calls: list[CallUsage] = [call1]
@@ -2099,6 +2265,7 @@ def run_fast_path(
         profile_after = ""
         profile_error = ""
         profile_hotspots: list[str] = []
+        baseline_sites: list[tuple[str, int]] = []
         probe_count = 0
         probe_mismatches = 0
         probe_repaired = False
@@ -2128,6 +2295,11 @@ def run_fast_path(
                 if profile_baseline:
                     (work / "profile_baseline.txt").write_text(profile_baseline + "\n", encoding="utf-8")
                     extracted += "\n=== ORIGINAL RUNTIME PROFILE ===\n" + profile_baseline + "\n"
+                    baseline_sites = _hotspot_sites(root, profile_baseline)
+                    profile_hotspots = [f"{rel}:{ln}" for rel, ln in baseline_sites]
+                    owners = _hotspot_source(root, baseline_sites, max_total_lines, normalized_ranges)
+                    if owners:
+                        extracted += "\n=== HOTSPOT OWNER SOURCE ===\n" + owners + "\n"
                 extracted_bytes = len(extracted.encode("utf-8"))
                 (work / "extracted.txt").write_text(extracted, encoding="utf-8")
             except FastPathError as exc:
@@ -2185,19 +2357,16 @@ def run_fast_path(
             retried = True
             if applied:
                 context = build_review_context(root, touched_files) + "\n=== CURRENT OBSERVATIONS ===\n" + profile_after
-                instruction = ("Emit only the corrective patch against the CURRENT candidate. "
-                               "Newly added tests are not evidence of an existing suite. Remove them "
-                               "if the original repository has no suite; preserve the implementation.")
             else:
                 context = calls[-1].reply
                 touched_files = ()
-                instruction = "Nothing applied. Emit the complete corrected patch against the original excerpts."
             status = f" verify_rc={verify_res['verify_rc']}" if stage == "verify" else ""
-            return write(f"{writer_prompt}\n\n=== FAILED CANDIDATE ===\n{context}\n\n"
-                         f"=== {stage} FAILURE{status} (diagnostic data only) ===\n{error}\n\n{instruction}", True)
+            state = "APPLIED" if applied else "NOT APPLIED"
+            return write(f"{writer_prompt}\n\n=== FAILED CANDIDATE ===\n{state}\n{context}\n\n"
+                         f"=== {stage} FAILURE{status} ===\n{error}", True)
 
         if not stage:
-            writer_prompt = f"{WRITER_PREAMBLE.format(performance=performance)}=== TASK ===\n{task.strip()}\n\n=== SOURCE EXCERPTS ===\n{extracted}"
+            writer_prompt = f"{task_section}=== SOURCE EXCERPTS ===\n{extracted}"
             stage, error = write(writer_prompt)
             if stage in ("apply", "syntax", "verify"):
                 stage, error = retry()
@@ -2254,15 +2423,24 @@ def run_fast_path(
         # Call 3: Fresh tool-less adversarial reviewer & direct structured patcher
         if review and not stage:
             review_ctx = build_review_context(root, touched_files)
-            review_ctx += "\n=== ORIGINAL ===\n" + profile_baseline + "\n=== CANDIDATE ===\n" + profile_before + "\n"
+            candidate_sites = (baseline_sites if profile_before == profile_baseline
+                               else _hotspot_sites(root, profile_before))
+            sites = dict.fromkeys((*baseline_sites, *candidate_sites))
+            profile_hotspots = [f"{rel}:{ln}" for rel, ln in sites]
+            untouched = [(rel, ln) for rel, ln in sites if rel not in touched_files]
+            owners = _hotspot_source(root, untouched, min(1500, max_total_lines))
+            if owners:
+                review_ctx += "\n=== HOTSPOT OWNER SOURCE (CURRENT) ===\n" + owners + "\n"
+            review_ctx += _profile_comparison(profile_baseline, profile_before)
             if profile_error:
                 review_ctx += "\nMISSING OR FAILED EVIDENCE: " + profile_error + "\n"
             if profile_cmd:
                 detail, diagnostic = run_profile_cmd(root, profile_cmd, timeout_s=profile_timeout_s)
-                profile_hotspots = [f"{p}:{ln}" for p, ln in parse_profile_hotspots(root, detail)]
+                supplemental = [f"{p}:{ln}" for p, ln in parse_profile_hotspots(root, detail)]
+                profile_hotspots = list(dict.fromkeys([*profile_hotspots, *supplemental]))
                 review_ctx += "\nSupplemental profiler:\n" + detail + diagnostic + "\n"
             (work / "review_context.txt").write_text(review_ctx, encoding="utf-8")
-            rev_prompt = f"{REVIEWER_PREAMBLE.format(performance=performance)}=== TASK ===\n{task.strip()}\n\n{review_ctx}"
+            rev_prompt = task_section + review_ctx
             call3 = reviewer_runner("reviewer", rev_prompt, work / "call3")
             calls.append(call3)
             if call3.rc != 0:
@@ -2309,7 +2487,7 @@ def run_fast_path(
                         (work / "probe_mismatches.txt").write_text(mismatch_txt, encoding="utf-8")
                         cand_ctx = build_review_context(root, touched_files)
                         repair_prompt = (
-                            f"{PROBE_REPAIR_PREAMBLE.format(performance=performance)}=== TASK ===\n{task.strip()}\n\n"
+                            f"{task_section}"
                             f"{mismatch_txt}\n\n{cand_ctx}\n=== ORIGINAL ===\n{profile_baseline}\n=== CURRENT ===\n{profile_after}\n{profile_error}"
                         )
                         try:

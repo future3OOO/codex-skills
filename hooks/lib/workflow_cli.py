@@ -373,7 +373,17 @@ def _fast(identity: RepoIdentity, intent: str) -> JsonObject | None:
                 finally:
                     _git(scratch, "read-tree", base)
 
-            result = run_fast_path(root, intent, quality_gate=gate, project_root=identity.root)
+            overrides = {
+                key: value
+                for key, env_key in (
+                    ("model", "CODEX_FAST_MODEL"),
+                    ("selector_effort", "CODEX_FAST_SELECTOR_EFFORT"),
+                    ("effort", "CODEX_FAST_WRITER_EFFORT"),
+                    ("review_effort", "CODEX_FAST_REVIEW_EFFORT"),
+                )
+                if (value := os.environ.get(env_key, "").strip())
+            }
+            result = run_fast_path(root, intent, quality_gate=gate, project_root=identity.root, **overrides)
             evidence = {}
             if "profile_status" in result:
                 evidence["profileStatus"] = result["profile_status"]
