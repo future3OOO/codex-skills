@@ -794,6 +794,25 @@ class Observation:
         data["phases"] = phases
         return {k: v for k, v in data.items() if v or k == "persistent"}
 
+    def accepts_over(self, prior: Observation) -> bool:
+        if not self.data or not self.data.get("phases"):
+            return False
+        if not prior.data:
+            return True
+        old_ex, new_ex = len(prior.data.get("excess", ())), len(self.data.get("excess", ()))
+        if new_ex != old_ex:
+            return new_ex < old_ex
+        def totals(obs):
+            phases = obs.data.get("phases", {})
+            cpu = rewritten = 0
+            for phase in _PROFILE_PHASES:
+                if phase != "build" and (rows := phases.get(phase)):
+                    cpu += rows[-1].get("cpuSeconds", 0)
+                    rewritten += rows[-1].get("rewrittenBytes", 0)
+            return cpu, rewritten
+        (a_cpu, a_bytes), (b_cpu, b_bytes) = totals(self), totals(prior)
+        return a_cpu <= b_cpu * 1.05 and a_bytes <= b_bytes * 1.05
+
     def compare(self, candidate: Observation) -> str:
         if not (self.data or candidate.data):
             return ""
@@ -2331,14 +2350,29 @@ def run_fast_path(
                 return "unresolved differential mismatch" if differential else "empty reviewer retry reply"
             return repair_candidate(call.reply, differential=differential)
 
-        def review_context():
+        def review_context(production_only: bool = False):
             covered_spans = []
-            context = facts + build_review_context(root, touched_files, covered=covered_spans)
+            files = [p for p in touched_files if not _TEST_SITE.search(p)] if production_only else touched_files
+            context = facts + build_review_context(root, files, covered=covered_spans)
             if owners := final_obs.source(root, min(1500, max_total_lines), covered_spans, orig_obs.sites):
                 context += "\n=== HOTSPOT OWNER SOURCE (CURRENT) ===\n" + owners + "\n"
             context += orig_obs.compare(final_obs)
             return context + "".join(f"\n{label} MISSING OR FAILED EVIDENCE: {'; '.join(obs.status()['missing'])}\n"
                                      for label, obs in (("ORIGINAL", orig_obs), ("CANDIDATE", final_obs)) if not obs.data)
+
+        if not stage and writer_obs.data and (writer_obs.data.get("excess") or writer_obs.sites):
+            perf_ctx = review_context(production_only=True)
+            call2p = writer_runner("writer_repair", f"{task_section}Optimize the CURRENT verified candidate in place to "
+                                   "eliminate remaining measured excess and dominant hotspots while preserving exact behavior. "
+                                   f"Emit ONLY compact search/replace blocks, or CLEAN if no further gain exists.\n\n{perf_ctx}", work / "call2p")
+            calls.append(call2p)
+            if call2p.rc == 0 and (body := strip_outer_fence(call2p.reply).strip()) and body.upper() != "CLEAN":
+                if repair_candidate(call2p.reply) or not final_obs.accepts_over(writer_obs):
+                    restore_writer()
+                else:
+                    writer_obs = final_obs
+                    writer_state = touched_files, tree_sha, verify_res
+                writer_snap = None
 
         # Call 3: Fresh tool-less adversarial reviewer & direct structured patcher
         if review and not stage:
