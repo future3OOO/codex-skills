@@ -459,7 +459,7 @@ def owned():
     found=[os.getpid()]
     for parent in found:
         try: tasks=os.listdir(f"/proc/{parent}/task")
-        except FileNotFoundError: continue
+        except (FileNotFoundError,ProcessLookupError): continue
         for task in tasks:
             try:
                 with open(f"/proc/{parent}/task/{task}/children") as handle: children=[int(child) for child in handle.read().split()]

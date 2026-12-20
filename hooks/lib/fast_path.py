@@ -1258,7 +1258,7 @@ def make_codex_runner(
         else:
             cmd = codex_cmd
 
-        limit = timeout_s if timeout_s is not None else (600 if name == "reviewer" else 300)
+        limit = 1800 if timeout_s is None else timeout_s
         t0 = time.monotonic()
         try:
             proc = subprocess.run(
@@ -2512,10 +2512,10 @@ def run_fast_path(
                     review_error = differential_error()
                     if review_error:
                         stage, error, review_status = "evidence", review_error, "unverified"
-        report, original, final_sites = profile_baseline, {}, ()
+        final_sites = ()
         if profile_after:
             (work / "profile_after.txt").write_text(profile_after + "\n", encoding="utf-8")
-            report, original = profile_after, json.loads(profile_baseline).get("phases", {})
+            original = json.loads(profile_baseline).get("phases", {})
             if not review or profile_after != profile_before:
                 final_sites = _hotspot_sites(root, profile_after)
 
@@ -2559,8 +2559,8 @@ def run_fast_path(
                            uncached_tokens=c.uncached_tokens, base_instructions_bytes=c.base_instructions_bytes,
                            rollout_files=list(c.rollout_files)) for c in calls],
         }
-        if report:
-            final = json.loads(report)
+        if profile_after:
+            final = json.loads(profile_after)
             phases = final.get("phases", {})
             phases.pop("build", None)
             delta = {phase: (f"{b[-1]['cpuSeconds']:.3g}->" if (b := original.get(phase)) else "")

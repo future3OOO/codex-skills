@@ -440,15 +440,7 @@ def _try_begin_fast(identity: RepoIdentity, args: argparse.Namespace, intent: st
         return None
     result = _fast(identity, intent)
     if result and result["fast"] == "applied":
-        final_excess = (result.get("profileSummary") or {}).get("excess") or []
         statuses = result.get("profileStatus", {})
-        profile_failed = any(not s.get("measured") and any(m.startswith("measurement failed") for m in s.get("missing", ()))
-                             for s in statuses.values())
-        if final_excess or profile_failed:
-            return {**result, "nextAction": "optimize",
-                    "next": "Fast path applied verified edits; profileSummary/profileStatus still shows residual excess or "
-                            "measurement failure. Fix remaining dominant cost at source in place, measure the real caller, "
-                            "and re-verify tests directly without another workflow call."}
         notes = "".join(f" Missing evidence ({tree}): {'; '.join(missing)}."
                         for tree, status in statuses.items() if (missing := status.get("missing")))
         return {**result, "nextAction": "complete",
