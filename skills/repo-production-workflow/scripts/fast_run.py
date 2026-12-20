@@ -39,8 +39,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-review", action="store_true", help="Disable Call 3 adversarial review & repair.")
     parser.add_argument("--review-model", default=None, help="Optional Call 3 reviewer model override (default: --model).")
     parser.add_argument("--review-effort", default="medium", help="Call 3 reviewer reasoning effort (default: medium).")
-    parser.add_argument("--profile-cmd", default=None, help="Optional profiling shell command run before/after Call 3 to feed hotspot context.")
-    parser.add_argument("--profile-timeout", type=int, default=20, help="Timeout seconds for --profile-cmd (default: 20).")
+    parser.add_argument("--profile-timeout", type=int, default=20, help="Timeout seconds for automatic profiling (default: 20).")
     parser.add_argument("--scope", action="append", default=None, help="Optional relative path prefix to scope the outline (repeatable).")
     parser.add_argument("--max-outline-bytes", type=int, default=48_000, help="Max outline bytes before summarizing large repos (default: 48000).")
     parser.add_argument("--verify-cmd", default=None, help="Optional shell command run in REPO after apply (30s timeout).")
@@ -66,7 +65,6 @@ def main(argv: list[str] | None = None) -> int:
         review=not args.no_review,
         review_model=args.review_model,
         review_effort=args.review_effort,
-        profile_cmd=args.profile_cmd,
         profile_timeout_s=args.profile_timeout,
         scope_paths=args.scope,
         max_outline_bytes=args.max_outline_bytes,
