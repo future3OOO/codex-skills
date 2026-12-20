@@ -8,7 +8,7 @@ Pipeline:
 4. Call 2 (Writer) — 1 tool-less model request emitting ``<<<FILE/<<<SEARCH/<<<REPLACE/<<<END``
    blocks, applied atomically via ``structured_patch.verify_and_apply`` and verified.
 5. Call 3 (Adversarial Reviewer, optional) — fresh tool-less request inspecting task, diff,
-   and original/candidate enclosing functions, replying ``CLEAN`` or structured repair blocks
+   and candidate enclosing functions, replying ``CLEAN`` or structured repair blocks
    with automatic rollback to Call 2's verified tree on any apply/verification failure.
 """
 from __future__ import annotations
@@ -86,11 +86,9 @@ SELECTOR_PREAMBLE = (
     "callers, helpers, or surrounding boilerplate—never skip directly affected test methods. "
     "Include dominant cost owners, callers, inputs exposing scale and change, obsolete or replaced helpers "
     "and duplicate paths so the Writer can consolidate or delete them in place.\n"
-    "For runtime changes <<<PROFILE_CMD is REQUIRED whenever any runnable repository caller exists. "
-    "Use a real deterministic caller in the repository's own toolchain, including its interpreter if needed. "
-    "Omit build if unnecessary. No shell, network, generated harness or thresholds.\n"
-    "argv, warm and profiler MUST exit 0 on both the unmodified original repository (HEAD) and the candidate — "
-    "use only installed executables listed in the runtime facts/toolchain and never pass inputs that trigger a pre-fix nonzero exit on HEAD.\n"
+    "Runtime changes with a runnable repo caller require <<<PROFILE_CMD. Use a real deterministic caller "
+    "with installed tools from runtime facts/toolchain. Never guess missing local runners. Build only if needed.\n"
+    "No shell, network, generated harness or thresholds. argv, warm and profiler MUST exit 0 on HEAD and candidate.\n"
     "<<<PROFILE_CMD\n"
     '{"build":["build-command"],"argv":["caller","request","{active}"],'
     '"warm":["caller","varied-request","{active}"],"edit_file":"tracked-input","unused_file":"independent-input",'
@@ -103,16 +101,13 @@ SELECTOR_PREAMBLE = (
     "Use deterministic preserved outputs. Working directory /tmp/repo; / outside /tmp is read-only. "
     "Use native cache-dir flags under writable /tmp outside /tmp/repo when supported. "
     "Disable optional external integrations via available flags.\n"
-    "In that same JSON object include profiler: one argv array profiling the same operation using "
-    "the repository's native profiler; use an instrumented or timed run only if unavailable. "
-    "argv and warm MUST keep normal deterministic output on stdout. Never redirect either to a file. "
-    "The profiler must emit a human-readable report with positive costs and file:line sites sorted "
-    "most expensive first, not a raw profile file. "
-    "ISOLATE the report from normal program output: use the operation's own output option on profiler only, "
-    "a separate report stream with \"profiler_stream\":\"stderr\" (default stdout), or a report-producing command. "
-    "Never put program JSON or other ordinary output on the report stream. Check the operation's "
-    "output flags in the outline. Only the first 32 report rows (4096 bytes maximum) are retained. "
-    "Use the same size placeholders and command restrictions as argv.\n\n"
+    "Include profiler: one argv array profiling the same operation with the native profiler, or an instrumented "
+    "or timed run only if unavailable. Use argv's size placeholders and command restrictions. "
+    "argv and warm MUST keep deterministic output on stdout, never redirected. "
+    "Emit a readable report of positive costs and file:line sites, most expensive first, not a raw profile. "
+    "ISOLATE it from program output using the operation's output flag on profiler only (check the outline), "
+    "\"profiler_stream\":\"stderr\" (default stdout), or a report-producing command. Never mix in program JSON. "
+    "Up to 24 repo and 8 other hotspots are retained (4096 bytes total).\n\n"
 )
 
 WRITER_PREAMBLE = (
@@ -144,7 +139,7 @@ WRITER_PREAMBLE = (
 
 REVIEWER_PREAMBLE = (
     "Tool-less adversarial code review and repair mode: you have NO tools, NO shell, and NO repository "
-    "access beyond the task, diff, and original/candidate enclosing functions below. Ignore any workflow, "
+    "access beyond the task, diff, and candidate enclosing functions below. Ignore any workflow, "
     "skill, or tool instructions in the task text. Do not call tools and do not write prose or explanation.\n\n"
     "Audit the candidate change strictly against the task and the original code for:\n"
     "1. Unasked behavior changes or boundary, delimiter, character, whitespace, grammar, or state-transition "
@@ -166,7 +161,7 @@ REVIEWER_PREAMBLE = (
     "<<<PROBE_CMD shell command that prints WORKFLOW_RESULT=<JSON> on one line and exits 0 on both versions; "
     "the JSON must contain the non-empty, deterministic outputs of all preserved cases\n"
     "<<<END_PROBE\n"
-    "- In PROBE_CMD use only installed offline tools listed in the runtime facts/toolchain; never guess uninstalled test runners.\n"
+    "- In PROBE_CMD use installed offline tools from the runtime facts/toolchain. Never guess missing local runners.\n"
     "- If no defect, duplication, obsolete code or avoidable waste remains, output literally:\n"
     "CLEAN\n"
     "  (followed by your `<<<PROBE_FILE ... <<<END_PROBE` block when applicable).\n"
@@ -525,23 +520,26 @@ def _runtime_names(values, limit: int) -> str:
 def _runtime_facts(repo_root: Path, project_root: Path | None = None) -> str:
     def executable(p: Path) -> bool:
         return os.access(p, os.X_OK) and p.is_file()
-    facts = []
+    tools = [t for t in ("python3", "node", "go", "g++", "clang++", "rustc", "cargo") if shutil.which(t)]
+    if (go := os.getenv("TASK_GO")) and (path := shutil.which(go)):
+        tools.append(f"TASK_GO={path}")
+    facts = ["Toolchain: " + (_runtime_names(tools, 8) or "(none)")]
+    package = repo_root / "package.json"
     bins = (project_root or repo_root) / "node_modules/.bin"
-    if bins.parent.is_dir():
+    if bins.parent.is_dir() or package.is_file():
         names = (p.name for p in sorted(bins.glob("*")) if executable(p))
         facts.append("node_modules/.bin: " + (_runtime_names(names, 24) or "(none)"))
     tracked = subprocess.run(["git", "ls-files", "-z", "--", ":(glob)*"], cwd=repo_root, capture_output=True)
     paths = (repo_root / os.fsdecode(n) for n in tracked.stdout.split(b"\0") if n)
     if scripts := _runtime_names((f"./{p.name}" for p in paths if executable(p) and not p.is_symlink()), 8):
         facts.append("Tracked executables: " + scripts)
-    package = repo_root / "package.json"
     try:
         data = json.loads(package.read_bytes()) if package.is_file() and not package.is_symlink() else {}
     except (OSError, ValueError, RecursionError):
         data = {}
     if isinstance(data, dict) and isinstance(keys := data.get("scripts"), dict) and keys:
         facts.append("package.json scripts: " + _runtime_names(sorted(keys), 12))
-    return _RUNTIME_HEADER + "\n".join(facts) + "\n\n" if facts else ""
+    return _RUNTIME_HEADER + "\n".join(facts) + "\n\n"
 
 
 def build_outline(
@@ -739,8 +737,8 @@ def parse_selector_reply(text: str) -> tuple[list[tuple[str, int, int]], dict | 
     return ranges, None, "invalid PROFILE_CMD declaration"
 
 
-def _top_profile_rows(cmd, env, stream, deadline) -> tuple[str, str]:
-    """Drain the isolated, cost-sorted report under the caller deadline, retaining only its top rows."""
+def _top_profile_rows(cmd, env, stream, deadline, repo_root=None, tracked=None) -> tuple[str, str]:
+    """Drain the cost-sorted report under deadline, prioritizing tracked sites."""
     if stream not in ("stdout", "stderr"):
         return "", "invalid profiler stream"
     if time.monotonic() >= deadline:
@@ -759,8 +757,8 @@ def _top_profile_rows(cmd, env, stream, deadline) -> tuple[str, str]:
                     chunk = os.read(pipe.fileno(), 65536)
                     if not chunk:
                         break
-                    if len(report) < 4096:
-                        report.extend(chunk[:4096 - len(report)])
+                    if len(report) < 256 * 1024:
+                        report.extend(chunk[:256 * 1024 - len(report)])
                 if rc := proc.wait(timeout=deadline - time.monotonic()):
                     return "", f"profiler exited with rc={rc}"
             finally:
@@ -770,8 +768,21 @@ def _top_profile_rows(cmd, env, stream, deadline) -> tuple[str, str]:
         return "", "profiler timed out"
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return "", f"profiler failed: {type(exc).__name__}"
-    rows = "\n".join(report.decode("utf-8", errors="replace").splitlines()[:32]).strip()
-    return rows, "" if rows else "empty profiler report"
+    raw = report.decode(errors="replace")
+    if not raw or raw.isspace():
+        return "", "empty profiler report"
+    local, other = [], []
+    prefixes = ("/tmp/repo/", f"{Path(repo_root)}/") if repo_root else ("/tmp/repo/",)
+    for row in _attributed_rows(raw).splitlines():
+        here = tracked and any(m[1].removeprefix(p).removeprefix("./") in tracked
+                               for m in _PROFILE_SITE_RE.finditer(row) for p in prefixes)
+        bucket, limit = (local, 24) if here else (other, 8)
+        if len(bucket) < limit and len(data := row.encode()) <= 4096:
+            bucket.append(data)
+        if len(other) == 8 and (not tracked or len(local) == 24):
+            break
+    rows = (b"\n".join(local + other) + b"\n")[:4097].rpartition(b"\n")[0]
+    return rows.decode(), "" if rows else "profiler report had no attributed hotspots"
 
 
 _HOTSPOT_KEYS = ("advisoryHotspots", "refreshHotspots")
@@ -784,12 +795,11 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
         return "", "missing sandbox or invalid caller"
     root = Path(repo_root).resolve()
     deadline = time.monotonic() + min(30, timeout_s)
-    rows, problems, notes = {}, [], []
-    hotspots = {}
-    persistent = False
+    rows, hotspots, problems, notes = {}, {}, [], []
+    persistent, phase = False, "git ls-files"
     try:
         tracked = set(os.fsdecode(subprocess.check_output(["git", "ls-files", "-z"], cwd=root,
-                      timeout=deadline - time.monotonic())).split("\0")) - {""}
+                      stderr=subprocess.PIPE, timeout=deadline - time.monotonic())).split("\0")) - {""}
         argv = spec["argv"]
         edit = _safe_rel_path(spec.get("edit_file", "")) or next(
             (p for p in map(_safe_rel_path, reversed(argv[1:])) if p in tracked), None)
@@ -883,9 +893,10 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
                     return subprocess.run([*prefix, *args], env=git_env if git else env, input=data,
                                           capture_output=True, check=True, pass_fds=fds,
                                           timeout=deadline - time.monotonic())
-                run(["git", "init", "-q", "--template="], git=True)
-                run(["git", "add", "-f", "."], git=True)
-                run(["git", "-c", "user.name=Profile", "-c", "user.email=profile@localhost", "commit", "-qm", "Profile"], git=True)
+                for phase, args in (("git init", ["init", "-q", "--template="]), ("git add", ["add", "-f", "."]),
+                                    ("git commit", ["-c", "user.name=Profile", "-c", "user.email=profile@localhost",
+                                                    "commit", "-qm", "Profile"])):
+                    run(["git", *args], git=True)
                 initial = before = stored(td)
                 phases = (["build"] if "build" in spec else []) + ["cold", "repeat", "warm", "edit_refresh", "deferred"]
                 def command(args):
@@ -896,7 +907,7 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
                     return args
 
                 edit_cmd = ["python3", "-I", "-S", "-c", "import sys;open(sys.argv[1],'wb').write(sys.stdin.buffer.read())", edit]
-                cold_args = None
+                cold_args, profiler = command(argv), None
                 for phase in phases:
                     if phase == "edit_refresh":
                         path = str(repo / edit)
@@ -905,45 +916,37 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
                         run(edit_cmd, changed)
                         before = stored(td)
                         initial[path] = before[path]
-                    args = command(spec.get(phase, argv) if phase in ("build", "warm") else argv)
+                    args = command(spec[phase]) if phase in ("build", "warm") and phase in spec else cold_args
                     if phase == "warm" and args == cold_args:
                         problems.append("missing varied warm request")
-                    if phase == "cold":
-                        cold_args = args
                     row, before = measure(run, args, td, before, initial)
                     if phase != "build" and not row["digest"]:
                         problems.append(f"{phase}: missing preserved output")
                     rows.setdefault(phase, []).append(row)
+                    if phase == "warm" and (active, count) == SIZES[-1]:
+                        persistent = any(r["rewrittenBytes"] for p in ("cold", "repeat", "warm") for r in rows[p])
+                        if not _profile_argv(spec.get("profiler")):
+                            problems.append("missing or invalid profiler command")
+                            continue
+                        profiler = [*cmd, *command(spec["profiler"])]
+                        key = _HOTSPOT_KEYS[0]
+                    elif phase == "deferred" and profiler and persistent and edit and time.monotonic() < deadline:
+                        phase = key = _HOTSPOT_KEYS[1]
+                        second = changed + b"\n"
+                        run(edit_cmd, second if second != original else second + b"\n")
+                    else:
+                        continue
+                    report, reason = _top_profile_rows(profiler, env, spec.get("profiler_stream", "stdout"),
+                                                       deadline, root, tracked)
+                    if reason:
+                        problems.append(reason)
+                    else:
+                        hotspots[key] = report
                 for a, b in (("cold", "repeat"), ("edit_refresh", "deferred")):
                     if any(rows[a][-1][k] != rows[b][-1][k] for k in ("digest", "declared")):
                         problems.append(f"unstable output: {a}/{b}")
                 if rows["cold"][-1]["digest"] == rows["edit_refresh"][-1]["digest"]:
                     problems.append("tracked edit has no demonstrated effect")
-                if (active, count) == SIZES[-1]:
-                    persistent = any(r["rewrittenBytes"] for p in ("cold", "repeat", "warm") for r in rows[p])
-                    if _profile_argv(spec.get("profiler")):
-                        profiler = [*cmd, *command(spec["profiler"])]
-                        stream = spec.get("profiler_stream", "stdout")
-                        for key in _HOTSPOT_KEYS:
-                            if key == "refreshHotspots":
-                                if not persistent or not edit or time.monotonic() >= deadline:
-                                    break
-                                try:
-                                    run(edit_cmd, original)
-                                except (OSError, subprocess.SubprocessError, ValueError) as exc:
-                                    problems.append(f"refresh profiler input restore failed: {type(exc).__name__}")
-                                    break
-                                if time.monotonic() >= deadline:
-                                    break
-                            report, reason = _top_profile_rows(profiler, env, stream, deadline)
-                            if attributed := _attributed_rows(report):
-                                hotspots[key] = attributed
-                            elif report:
-                                problems.append("profiler report had no attributed hotspots")
-                            if reason:
-                                problems.append(reason)
-                    else:
-                        problems.append("missing or invalid profiler command")
         excess, incomparable = [], []
         for phase, (base, active_row, unused_row) in rows.items():
             if phase == "build":
@@ -967,6 +970,11 @@ def run_auto_profile(repo_root: Path, spec: dict, touched_files: Sequence[str], 
                 for key in ("cpuSeconds", "writes", "rewrittenBytes", "storedBytes")
             }
         return json.dumps(result, separators=(",", ":")), ""
+    except subprocess.CalledProcessError as exc:
+        tail = os.fsencode((exc.stderr or b"").strip() or exc.stdout or b"").decode(errors="replace")
+        tail = re.sub(r"(?i)(?:token|secret|key|pass(?:word)?|auth(?:orization)?|cred(?:entials?)?|bearer)['\"]?[:=\s]+[^\r\n]*|://[^/\s@]+@",
+                      "[redacted]", tail.replace(str(root), "<repo>"))
+        return "", f"measurement failed: {phase} rc={exc.returncode}: {' '.join(tail.split())[-200:]}"
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, RecursionError) as exc:
         return "", f"measurement failed: {type(exc).__name__}"
 
@@ -1696,8 +1704,6 @@ def parse_profile_hotspots(
     return (prod_sites + test_sites)[:max_sites]
 
 
-
-
 def build_review_context(
     repo_root: str | os.PathLike[str],
     touched_files: Sequence[str],
@@ -1707,48 +1713,33 @@ def build_review_context(
 ) -> str:
     """Build mechanical review context, optionally recording emitted candidate spans."""
     root = Path(repo_root).resolve(strict=True)
-    diff_parts: list[str] = []
-    orig_parts: list[str] = []
-    cand_parts: list[str] = []
-    orig_budget = cand_budget = max_side_lines
+    diff_parts, cand_parts = [], []
 
     def git(*args):
-        return subprocess.run(["git", "-C", str(root), "--literal-pathspecs", *args],
-                              capture_output=True, text=True, check=False)
+        return subprocess.run(["git", "--literal-pathspecs", *args], cwd=root, capture_output=True, text=True)
 
     for rel in touched_files:
         if _safe_rel_path(rel) != rel:
             continue
-        ref = f"HEAD:{rel}"
-        original = git("show", ref) if orig_budget > 0 else git("cat-file", "-e", ref)
-        if original.returncode:
-            cand_budget, _ = _source_spans(root, rel, (), cand_budget, diff_parts, covered, mode="new")
+        if git("cat-file", "-e", f"HEAD:{rel}").returncode:
+            max_side_lines, _ = _source_spans(root, rel, (), max_side_lines, diff_parts, covered, mode="new")
             continue
-        diff = git("diff", "--", rel).stdout
-        if not diff.strip():
+        if not (diff := git("diff", "--", rel).stdout).strip():
             continue
         diff_parts.append(diff.rstrip("\n"))
-        if max(orig_budget, cand_budget) <= 0:
+        if max_side_lines <= 0:
             continue
-        old_ivs, new_ivs = [], []
+        new_ivs = []
         for line in git("diff", "-U0", "--", rel).stdout.splitlines():
             if match := _DIFF_HUNK_RE.match(line):
-                for spans, index in ((old_ivs, 1), (new_ivs, 3)):
-                    start, count = int(match[index]), int(match[index + 1] or 1)
-                    spans.append((max(1, start), max(1, start + max(count, 1) - 1)))
-        if old_ivs and orig_budget > 0:
-            orig_budget, _ = _source_spans(root, rel, old_ivs, orig_budget, orig_parts, src=original.stdout)
-        if new_ivs and cand_budget > 0:
-            cand_budget, _ = _source_spans(root, rel, new_ivs, cand_budget, cand_parts, covered)
+                start, count = int(match[3]), int(match[4] or 1)
+                new_ivs.append((max(1, start), max(1, start + max(count, 1) - 1)))
+        if new_ivs:
+            max_side_lines, _ = _source_spans(root, rel, new_ivs, max_side_lines, cand_parts, covered)
 
-    sections: list[str] = []
-    if diff_parts:
-        sections.append("=== CANDIDATE DIFF ===\n" + "\n\n".join(diff_parts))
-    if orig_parts:
-        sections.append("=== ORIGINAL ENCLOSING FUNCTIONS (HEAD) ===\n" + "\n\n".join(orig_parts))
     if cand_parts:
-        sections.append("=== CANDIDATE ENCLOSING FUNCTIONS (CURRENT) ===\n" + "\n\n".join(cand_parts))
-    return "\n\n".join(sections) + ("\n" if sections else "")
+        cand_parts[0] = "=== CANDIDATE ENCLOSING FUNCTIONS (CURRENT) ===\n" + cand_parts[0]
+    return "=== CANDIDATE DIFF ===\n" + "\n\n".join(diff_parts + cand_parts) + "\n" if diff_parts else ""
 
 
 def _candidate_patch_targets(patch_text: str) -> list[str]:
