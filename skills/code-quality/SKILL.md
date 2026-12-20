@@ -108,9 +108,17 @@ The simplest architecture is the one that achieves the objective with the least 
 
 Maximise useful output per CPU cycle, byte, token, dollar and unit of time.
 
+### Performance decisions
+
+Rank outcomes in this order: correct required behavior, the caller's whole-system cost, then structural simplicity. The original is a baseline, never the target. Pursue 100x wherever feasible. Target at least 10x by default and 100x on performance requests.
+
+Measure the production caller with its actual arguments and state. Separate fresh setup, first use, identical repeats, distinct warm requests, changes and sustained load. Vary active and unused state independently at two real scales, checking output size. Confirm unused additions leave the original result unchanged. Establish which inputs the result, freshness and required effects depend on. Require sublinear work growth with genuinely unused state. Reject a cheaper full traversal when the caller can avoid it.
+
+Attribute the dominant work to its cause — removing a smaller or unrelated term never excuses leaving the dominant cost. Compare reads, passes, allocations, transfers and writes with the minimum required by the output and affected dependencies. Charge construction, retained state and deferred work. Measure missing costs. Fix surviving waste at its source and remeasure after every repair. Quantify every remaining gap and prove why it cannot be closed.
+
 ### Full path
 
-Set floor: ceilings for total work and growth at required work, strictly below original waste wherever present. Assert exact runtime or boundary counts, never private names, banned calls or timer thresholds. Print one WORKFLOW_COST=<count> per run. Vary active and unused state independently at two real scales, checking output size. Confirm unused additions leave the original result unchanged.
+Set floor: ceilings for total work and growth at required work, strictly below original waste wherever present. Assert exact runtime or boundary counts, never private names, banned calls or timer thresholds. Print one WORKFLOW_COST=<count> per run.
 
 A `floor:` probe passes on the candidate (and passes on the original too when no avoidable work remains). Only its author can change it; a lead cannot loosen a floor or argue it away over wording, scope, or probe style without a measurement proving that removing the work costs more. Every cost finding in review is a failing `floor:` probe, never a fraction, never a question, and never a passing probe; under dispute, keep every cost finding open — replacing any earlier question or weak probe with a failing `floor:` probe — unless shown a measurement proving that removing the work costs more.
 

@@ -89,6 +89,8 @@ SELECTOR_PREAMBLE = (
     "For runtime changes <<<PROFILE_CMD is REQUIRED whenever any runnable repository caller exists. "
     "Use a real deterministic caller in the repository's own toolchain, including its interpreter if needed. "
     "Omit build if unnecessary. No shell, network, generated harness or thresholds.\n"
+    "argv, warm and profiler MUST exit 0 on both the unmodified original repository (HEAD) and the candidate — "
+    "use only installed executables listed in the runtime facts/toolchain and never pass inputs that trigger a pre-fix nonzero exit on HEAD.\n"
     "<<<PROFILE_CMD\n"
     '{"build":["build-command"],"argv":["caller","request","{active}"],'
     '"warm":["caller","varied-request","{active}"],"edit_file":"tracked-input","unused_file":"independent-input",'
@@ -164,6 +166,7 @@ REVIEWER_PREAMBLE = (
     "<<<PROBE_CMD shell command that prints WORKFLOW_RESULT=<JSON> on one line and exits 0 on both versions; "
     "the JSON must contain the non-empty, deterministic outputs of all preserved cases\n"
     "<<<END_PROBE\n"
+    "- In PROBE_CMD use only installed offline tools listed in the runtime facts/toolchain; never guess uninstalled test runners.\n"
     "- If no defect, duplication, obsolete code or avoidable waste remains, output literally:\n"
     "CLEAN\n"
     "  (followed by your `<<<PROBE_FILE ... <<<END_PROBE` block when applicable).\n"
@@ -510,9 +513,41 @@ def _format_args(args: ast.arguments, *, in_class: bool = False) -> str:
     return ",".join(parts)
 
 
+_RUNTIME_HEADER = "=== RUNTIME FACTS ===\n"
+
+
+def _runtime_names(values, limit: int) -> str:
+    from itertools import islice
+    return ", ".join(s if s and s.isprintable() and "," not in s and s == s.strip() else ascii(s)
+                     for s in islice(values, limit))
+
+
+def _runtime_facts(repo_root: Path, project_root: Path | None = None) -> str:
+    def executable(p: Path) -> bool:
+        return os.access(p, os.X_OK) and p.is_file()
+    facts = []
+    bins = (project_root or repo_root) / "node_modules/.bin"
+    if bins.parent.is_dir():
+        names = (p.name for p in sorted(bins.glob("*")) if executable(p))
+        facts.append("node_modules/.bin: " + (_runtime_names(names, 24) or "(none)"))
+    tracked = subprocess.run(["git", "ls-files", "-z", "--", ":(glob)*"], cwd=repo_root, capture_output=True)
+    paths = (repo_root / os.fsdecode(n) for n in tracked.stdout.split(b"\0") if n)
+    if scripts := _runtime_names((f"./{p.name}" for p in paths if executable(p) and not p.is_symlink()), 8):
+        facts.append("Tracked executables: " + scripts)
+    package = repo_root / "package.json"
+    try:
+        data = json.loads(package.read_bytes()) if package.is_file() and not package.is_symlink() else {}
+    except (OSError, ValueError, RecursionError):
+        data = {}
+    if isinstance(data, dict) and isinstance(keys := data.get("scripts"), dict) and keys:
+        facts.append("package.json scripts: " + _runtime_names(sorted(keys), 12))
+    return _RUNTIME_HEADER + "\n".join(facts) + "\n\n" if facts else ""
+
+
 def build_outline(
     repo_root: str | os.PathLike[str],
     *,
+    project_root: Path | None = None,
     task: str = "",
     scope_paths: Sequence[str] | None = None,
     max_outline_bytes: int = 48_000,
@@ -521,9 +556,16 @@ def build_outline(
     if max_outline_bytes <= 0:
         return ""
     root = Path(repo_root).resolve(strict=True)
+    facts = _runtime_facts(root, project_root)
+    if (size := len(facts.encode("utf-8"))) > max_outline_bytes:
+        facts = ""
+    elif size == max_outline_bytes:
+        return facts
+    else:
+        max_outline_bytes -= size
     files = _tracked_source_files(root, scope_paths=scope_paths)
     if not files:
-        return ""
+        return facts
 
     sections: dict[str, str] = {}
     counts: dict[str, int] = {}
@@ -547,7 +589,7 @@ def build_outline(
             if total_bytes > max_outline_bytes:
                 break
         else:
-            return "".join(sections.values())
+            return facts + "".join(sections.values())
 
     # Large multi-package repo: full outlines for task-relevant files + compact package index.
     task_lower = task.lower()
@@ -559,7 +601,7 @@ def build_outline(
     }
     ranked = sorted(files, key=lambda r: (-_task_relevance_score(r, task_lower, task_tokens), r))
     detail_budget = int(max_outline_bytes * 0.75)
-    out: list[str] = []
+    out: list[str] = [facts]
     used_bytes = 0
     detailed: set[str] = set()
     for rel in ranked:
@@ -2179,7 +2221,9 @@ def run_fast_path(
             if runner is not None or (rev_model == model and review_effort == effort)
             else make_codex_runner(model=rev_model, effort=review_effort, mask_paths=mask_paths, instructions=instructions)
         )
-        outline = build_outline(root, task=task, scope_paths=scope_paths, max_outline_bytes=max_outline_bytes)
+        outline = build_outline(root, project_root=project_root, task=task, scope_paths=scope_paths,
+                                max_outline_bytes=max_outline_bytes)
+        facts = outline[:outline.index("\n\n") + 2] if outline.startswith(_RUNTIME_HEADER) else ""
         outline_bytes = len(outline.encode("utf-8"))
         (work / "outline.txt").write_text(outline, encoding="utf-8")
 
@@ -2391,7 +2435,7 @@ def run_fast_path(
 
         def review_context():
             covered_spans = []
-            context = build_review_context(root, touched_files, covered=covered_spans)
+            context = facts + build_review_context(root, touched_files, covered=covered_spans)
             candidate_sites = (baseline_sites if profile_after == profile_baseline
                                else _hotspot_sites(root, profile_after))
             owners = _hotspot_source(root, (*candidate_sites, *baseline_sites),
