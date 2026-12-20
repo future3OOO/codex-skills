@@ -152,8 +152,7 @@ REVIEWER_PREAMBLE = (
     "redundant wrappers or state and avoidable branch points. Consolidate in place. Missing proof forbids CLEAN. "
     "Judge scaling by required output or work, including setup, retained state, rewrites and deferred work.\n\n"
     "Output protocol (STRICT):\n"
-    "- For EVERY guard, condition, branch, or variable the diff deletes, simplifies, or stops reading, ALWAYS probe EVERY OTHER preserved outcome it decides in the original. "
-    "Whenever the change touches parser, lexer, grammar, delimiter, matching, or branch logic, ALWAYS include a focused throwaway differential probe covering "
+    "- Whenever the change touches parser, lexer, grammar, delimiter, matching, or branch logic, ALWAYS include a focused throwaway differential probe covering "
     "CR (\\r), LF (\\n), tab (\\t), and a valid prefix of a longer token, including embedded whitespace. Use up to 3 probes to verify that PRESERVED boundary, "
     "delimiter, whitespace, character, and state-transition cases produce identical output on original "
     "(HEAD) vs candidate (do NOT include inputs whose behavior the task explicitly asked to change):\n"
@@ -2056,13 +2055,18 @@ def _format_probe_mismatches(mismatches: Sequence[ProbeRunResult]) -> str:
 
 
 def _quality_standard() -> str:
-    rubric = Path(__file__).resolve().parents[2] / "skills/code-quality/SKILL.md"
-    try:
-        lines = rubric.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError) as exc:
-        raise FastPathError(f"Cannot read installed quality standard: {exc}") from exc
+    skills = Path(__file__).resolve().parents[2] / "skills"
+    specs = (("code-quality/SKILL.md", "## Performance", "### Full path"),
+             ("code-quality/SKILL.md", "## Seven principles", None),
+             ("codebase-design/SKILL.md", "# Codebase Design", "## Glossary"),
+             ("codebase-design/SKILL.md", "## Principles", "## Designing for Testability"),
+             ("codebase-design/SKILL.md", "## Relationships", "## Rejected Framings"))
     sections = []
-    for start, end in (("## Performance", "### Full path"), ("## Seven principles", None)):
+    for rel, start, end in specs:
+        rubric = skills / rel
+        try: lines = rubric.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError) as exc:
+            raise FastPathError(f"Cannot read installed quality standard: {exc}") from exc
         if lines.count(start) == 1 and (end is None or lines.count(end) == 1):
             first = lines.index(start) + 1
             stop = lines.index(end) if end else next(
@@ -2072,7 +2076,7 @@ def _quality_standard() -> str:
             if core and not any(line.startswith("#") and not line.startswith("### ") for line in body):
                 sections.append(f"{start}\n\n{core}")
                 continue
-        raise FastPathError(f"Missing or ambiguous {start[3:]} section in {rubric}")
+        raise FastPathError(f"Missing or ambiguous {start.lstrip('# ')} section in {rubric}")
     return "\n\n".join(sections)
 
 
