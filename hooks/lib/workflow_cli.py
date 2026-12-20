@@ -389,6 +389,7 @@ def _fast(identity: RepoIdentity, intent: str) -> JsonObject | None:
                 ("input_tokens", "inputTokens"), ("cached_input_tokens", "cachedInputTokens"),
                 ("output_tokens", "outputTokens"), ("uncached_tokens", "uncachedTokens"),
                 ("profile_status", "profileStatus"), ("profile_summary", "profileSummary"),
+                ("failed_probes", "failedProbes"),
             ) if src in result}
             if result.get("review_error"):
                 usage["reviewError"] = result["review_error"]
