@@ -390,7 +390,14 @@ def _fast(identity: RepoIdentity, intent: str) -> JsonObject | None:
                 ("output_tokens", "outputTokens"), ("uncached_tokens", "uncachedTokens"),
                 ("profile_status", "profileStatus"), ("profile_summary", "profileSummary"),
                 ("failed_probes", "failedProbes"),
+                ("wall_s", "wallS"), ("probe_wall_s", "probeWallS"),
             ) if src in result}
+            if "calls" in result:
+                usage["calls"] = [{
+                    "name": call["name"], "wallS": call["wall_s"], "requests": call["requests"],
+                    "toolCalls": call["tool_calls"], "totalTokens": call["total_tokens"],
+                    "uncachedTokens": call["uncached_tokens"], "outputTokens": call["output_tokens"],
+                } for call in result["calls"]]
             if result.get("review_error"):
                 usage["reviewError"] = result["review_error"]
             if result.get("failure_stage"):
