@@ -1,61 +1,44 @@
 #!/usr/bin/env python3
-"""Atomic structured search/replace patcher and deterministic unified-diff repair.
+"""Atomic edits for tool-less model replies.
 
-Two zero-round-trip patch formats for tool-less model replies:
-1. Compact structured edit blocks:
-       <<<FILE relative/path.py
-       <<<SEARCH
-       exact existing lines
-       <<<REPLACE
-       replacement lines
-       <<<END
-   File creation uses an empty ``<<<SEARCH`` block (or ``<<<CREATE``); file
-   deletion uses ``<<<DELETE`` (optionally preceded by ``<<<SEARCH`` to verify
-   exact content). Validation is exact, line-aligned, and unique-match only;
-   application is two-phase and rolls back atomically on any failure.
-2. Deterministic unified-diff repair (``repair_unified_diff``):
-   Recomputes exact ``@@ -old_start,old_len +new_start,new_len @@`` headers
-   (including cumulative ``new_start`` shifts across hunks), restores missing
-   leading spaces on blank context lines, and guarantees a trailing newline.
+A block is ``<<<FILE path``, one directive and ``<<<END``:
+    <<<RANGE start[-end]   the exact first [and last] line, ``<<<REPLACE``, replacement lines
+    <<<SEARCH              exact existing lines, ``<<<REPLACE``, replacement lines
+    <<<CREATE              the new file's content (an empty ``<<<SEARCH`` also creates)
+    <<<DELETE              nothing, or ``<<<SEARCH`` content that verifies the file first
+A file's ranges use the numbering it was shown with and apply before its other edits. A range whose quoted line is not
+at its number uses the one line within two of it that matches. Either every block applies or nothing is written.
 """
 from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from itertools import pairwise
-from operator import attrgetter
 from pathlib import Path, PurePosixPath
 
-_FENCE_OPEN_RE = re.compile(r"^```[A-Za-z0-9_+-]*[ \t]*$")
-_LINE_BREAKS = r"\r\n\v\f\x1c-\x1e\x85\u2028\u2029"
-_BLOCK_RE = re.compile(rf"<<<FILE (?<![^{_LINE_BREAKS}]<<<FILE )"  # Scan for the literal before checking its boundary.
-                       rf"[^{_LINE_BREAKS}]*(?:\r\n|[{_LINE_BREAKS}])<<<(RANGE(?=\s|$)|SEARCH(?=[\r\n]|$))")
-_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
-_DIFF_META_PREFIXES = (
-    "index ", "old mode ", "new mode ", "deleted file mode ", "new file mode ",
-    "copy from ", "copy to ", "rename from ", "rename to ",
-    "similarity index ", "dissimilarity index ", "Binary files ", "GIT binary patch",
-)
+_RANGE = re.compile(r"<<<RANGE ([0-9]+)(?:-([0-9]+))?")
+_MARKER = re.compile(r"<<<(?:(?:FILE|RANGE) .*|FILE|RANGE|SEARCH|REPLACE|CREATE|DELETE|END)")
 
 
 class PatchError(ValueError):
-    """Base error for structured or unified patch failures."""
+    """A rejected edit. ``failed`` maps the index of each block that did not apply to its reason."""
 
+    def __init__(self, reason: str = "", failed: Mapping[int, str] | None = None):
+        self.failed = dict(failed or {})
+        super().__init__(reason or "; ".join(self.failed.values()))
 
-class PatchParseError(PatchError):
-    """Raised when patch text cannot be parsed."""
-
-
-class PatchApplyError(PatchError):
-    """Raised when a patch fails validation or application."""
-
-
-class PatchRangeError(PatchError):
-    """Raised when an anchored line range is rejected."""
+    def resend(self, blocks: Sequence[str], replacements: Sequence[str]) -> list[str]:
+        """Replace exactly the requested slots; chained searches depend on their order."""
+        if len(self.failed) != len(replacements):
+            raise PatchError(f"expected {len(self.failed)} replacement blocks, got {len(replacements)}")
+        fixed = list(blocks)
+        for index, text in zip(self.failed, replacements):
+            fixed[index] = text
+        return fixed
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,183 +47,69 @@ class EditBlock:
     action: str  # "edit" | "range" | "create" | "delete"
     search: str
     replace: str
-    start_line: int | None = None
-    end_line: int | None = None
+    start_line: int = 0
+    end_line: int = 0
     anchors: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
-class ApplyResult:
-    applied_blocks: int
-    files_modified: tuple[str, ...]
-    files_created: tuple[str, ...]
-    files_deleted: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class VerifyApplyResult:
-    ok: bool
-    mode: str
-    repaired: bool
+class Applied:
     files: tuple[str, ...]
-    tree_sha: str | None = None
-    error: str = ""
-    range_rejected: bool = False
-    range_blocks: int = 0
-    search_blocks: int = 0
-
-
-def strip_outer_fence(text: str) -> str:
-    """Remove a single outer Markdown code fence if the entire payload is fenced."""
-    lines = text.splitlines(keepends=True)
-    start = 0
-    end = len(lines)
-    while start < end and not lines[start].strip():
-        start += 1
-    while end > start and not lines[end - 1].strip():
-        end -= 1
-    if end - start >= 2:
-        first = lines[start].rstrip("\r\n")
-        last = lines[end - 1].rstrip("\r\n")
-        if _FENCE_OPEN_RE.match(first) and last.strip() == "```":
-            return "".join(lines[start + 1 : end - 1])
-    return text
+    snapped: int = 0
 
 
 def _normalize_rel_path(raw: str) -> str:
     path = raw.strip()
     if not path:
-        raise PatchParseError("empty file path in <<<FILE directive")
+        raise PatchError("empty file path in <<<FILE directive")
     if "\x00" in path:
-        raise PatchParseError(f"NUL byte in path: {path!r}")
+        raise PatchError(f"NUL byte in path: {path!r}")
     if path.startswith("/") or path.startswith("\\"):
-        raise PatchParseError(f"absolute path not allowed: {path!r}")
+        raise PatchError(f"absolute path not allowed: {path!r}")
     if len(path) >= 2 and path[1] == ":" and path[0].isalpha():
-        raise PatchParseError(f"drive-prefixed path not allowed: {path!r}")
+        raise PatchError(f"drive-prefixed path not allowed: {path!r}")
     posix = path.replace("\\", "/")
     while posix.startswith("./"):
         posix = posix[2:]
     parts = PurePosixPath(posix).parts
     if not parts or any(part in ("", ".", "..") for part in parts):
-        raise PatchParseError(f"unsafe relative path: {path!r}")
+        raise PatchError(f"unsafe relative path: {path!r}")
     if parts[0] == ".git":
-        raise PatchParseError(f"modifying .git metadata is forbidden: {path!r}")
+        raise PatchError(f"modifying .git metadata is forbidden: {path!r}")
     return "/".join(parts)
 
 
-def parse_structured_patch(text: str) -> list[EditBlock]:
-    """Parse structured file edits with exact searches or anchored line ranges."""
-    cleaned = strip_outer_fence(text)
-    lines = cleaned.splitlines(keepends=True)
-    blocks: list[EditBlock] = []
-    i = 0
-    total = len(lines)
-
-    while i < total:
-        raw = lines[i]
-        stripped = raw.rstrip("\r\n")
-        if not stripped.strip():
-            i += 1
-            continue
-        if not stripped.startswith("<<<FILE "):
-            raise PatchParseError(
-                f"line {i + 1}: expected '<<<FILE <path>', got {stripped!r}"
-            )
-        rel_path = _normalize_rel_path(stripped[len("<<<FILE ") :])
-        i += 1
-        if i >= total:
-            raise PatchParseError(f"line {i}: unexpected EOF after <<<FILE {rel_path}")
-
-        directive = lines[i].rstrip("\r\n")
-        if directive == "<<<CREATE":
-            i += 1
-            rep_lines: list[str] = []
-            while i < total and lines[i].rstrip("\r\n") != "<<<END":
-                rep_lines.append(lines[i])
-                i += 1
-            if i >= total:
-                raise PatchParseError(f"{rel_path}: missing <<<END for <<<CREATE block")
-            i += 1
-            blocks.append(EditBlock(rel_path, "create", "", "".join(rep_lines)))
-            continue
-
-        if directive == "<<<DELETE":
-            i += 1
-            if i >= total or lines[i].rstrip("\r\n") != "<<<END":
-                raise PatchParseError(f"{rel_path}: <<<DELETE must be followed by <<<END")
-            i += 1
-            blocks.append(EditBlock(rel_path, "delete", "", ""))
-            continue
-
-        is_range = directive.startswith("<<<RANGE ")
-        if is_range:
-            first, dash, last = directive[len("<<<RANGE "):].partition("-")
-            if not (directive.isascii() and first.isdecimal() and (not dash or last.isdecimal())):
-                raise PatchRangeError(f"{rel_path}: invalid {directive}")
-            try:
-                start = int(first)
-                end = int(last) if dash else start
-            except ValueError as exc:
-                raise PatchRangeError(f"{rel_path}: invalid <<<RANGE line number") from exc
-            if not 1 <= start <= end:
-                raise PatchRangeError(f"{rel_path}: invalid {directive}")
-            count = 1 if start == end else 2
-            anchor_lines = []
-            i += 1
-            while i < total and len(anchor_lines) < count:
-                anchor = lines[i].rstrip("\r\n")
-                if (anchor in ("<<<REPLACE", "<<<END", "<<<FILE", "<<<DELETE", "<<<SEARCH", "<<<RANGE", "<<<CREATE")
-                        or anchor.startswith(("<<<FILE ", "<<<RANGE "))):
-                    raise PatchRangeError(f"line {i + 1}: unexpected {anchor!r} in anchors for {rel_path}")
-                anchor_lines.append(anchor)
-                i += 1
-            if i >= total or lines[i].rstrip("\r\n") != "<<<REPLACE":
-                raise PatchRangeError(f"{rel_path}: {directive} requires exactly {count} anchor line(s) before <<<REPLACE")
-            i += 1
-        elif directive == "<<<SEARCH":
-            i += 1
-            search_lines: list[str] = []
-            while i < total and lines[i].rstrip("\r\n") not in ("<<<REPLACE", "<<<DELETE"):
-                cur_dir = lines[i].rstrip("\r\n")
-                if cur_dir in ("<<<END", "<<<FILE") or cur_dir.startswith("<<<FILE "):
-                    raise PatchParseError(
-                        f"line {i + 1}: unexpected {cur_dir!r} before <<<REPLACE in {rel_path}"
-                    )
-                search_lines.append(lines[i])
-                i += 1
-            if i >= total:
-                raise PatchParseError(f"{rel_path}: missing <<<REPLACE or <<<DELETE")
-
-            sep = lines[i].rstrip("\r\n")
-            i += 1
-            if sep == "<<<DELETE":
-                if i >= total or lines[i].rstrip("\r\n") != "<<<END":
-                    raise PatchParseError(f"{rel_path}: <<<DELETE must be followed by <<<END")
-                i += 1
-                blocks.append(EditBlock(rel_path, "delete", "".join(search_lines), ""))
-                continue
-        else:
-            raise (PatchRangeError if re.match(r"<<<RANGE(?:\s|$)", directive) else PatchParseError)(
-                f"line {i + 1}: expected <<<SEARCH, <<<RANGE, <<<CREATE, or <<<DELETE after <<<FILE {rel_path}"
-            )
-
-        replace_lines: list[str] = []
-        while i < total and lines[i].rstrip("\r\n") != "<<<END":
-            replace_lines.append(lines[i])
-            i += 1
-        if i >= total:
-            raise PatchParseError(f"{rel_path}: missing <<<END")
-        i += 1
-        replacement = "".join(replace_lines)
-        if is_range:
-            blocks.append(EditBlock(rel_path, "range", "", replacement, start_line=start,
-                                    end_line=end, anchors=tuple(anchor_lines)))
-        else:
-            blocks.append(EditBlock(rel_path, "edit", "".join(search_lines), replacement))
-
-    if not blocks:
-        raise PatchParseError("no structured edit blocks found")
-    return blocks
+def parse_block(text: str) -> EditBlock:
+    lines = text.splitlines(keepends=True)
+    bare = [line.rstrip("\r\n") for line in lines]
+    rel = _normalize_rel_path(bare[0].removeprefix("<<<FILE "))
+    if len(bare) < 3 or bare[-1] != "<<<END":
+        raise PatchError(f"{rel}: missing <<<END")
+    directive, body, shown = bare[1], lines[2:-1], bare[2:-1]
+    if directive == "<<<CREATE":
+        return EditBlock(rel, "create", "", "".join(body))
+    if directive == "<<<DELETE" and not body:
+        return EditBlock(rel, "delete", "", "")
+    middle = next((i for i, line in enumerate(shown) if line in ("<<<REPLACE", "<<<DELETE")), None)
+    if middle is None:
+        raise PatchError(f"{rel}: missing <<<REPLACE after {directive!r}")
+    replacement = "".join(body[middle + 1:])
+    if shown[middle] == "<<<DELETE" and replacement:
+        raise PatchError(f"{rel}: <<<DELETE must be followed by <<<END")
+    if directive == "<<<SEARCH":
+        if any(line in ("<<<END", "<<<FILE") or line.startswith("<<<FILE ") for line in shown[:middle]):
+            raise PatchError(f"{rel}: another block starts before <<<REPLACE")
+        return EditBlock(rel, "delete" if shown[middle] == "<<<DELETE" else "edit", "".join(body[:middle]), replacement)
+    if not (match := _RANGE.fullmatch(directive)):
+        raise PatchError(f"{rel}: expected <<<RANGE, <<<SEARCH, <<<CREATE or <<<DELETE, got {directive!r}")
+    try:
+        start, end = int(match[1]), int(match[2] or match[1])
+    except ValueError as exc:
+        raise PatchError(f"{rel}: invalid <<<RANGE line number") from exc
+    if (not 1 <= start <= end or middle != (1 if start == end else 2) or shown[middle] == "<<<DELETE"
+            or any(map(_MARKER.fullmatch, shown[:middle]))):
+        raise PatchError(f"{rel}: {directive} needs its exact first line, and its last line if it spans several, before <<<REPLACE")
+    return EditBlock(rel, "range", "", replacement, start, end, tuple(shown[:middle]))
 
 
 def _resolve_target(root: Path, rel_path: str) -> Path:
@@ -252,7 +121,7 @@ def _resolve_target(root: Path, rel_path: str) -> Path:
         try:
             candidate.resolve().relative_to(root)
         except ValueError as exc:
-            raise PatchApplyError(f"{rel_path}: {label} escapes repository root") from exc
+            raise PatchError(f"{rel_path}: {label} escapes repository root") from exc
     return target
 
 
@@ -307,481 +176,156 @@ def _replacement(text: str, eof_no_nl: bool, newline: str) -> str:
     return text if newline == "\n" else text.replace("\n", newline)
 
 
-def _apply_ranges(rel: str, original: str, ranges: list[EditBlock]) -> str:
-    lines = original.splitlines(keepends=True)
-    for block in ranges:
-        start, end = block.start_line, block.end_line
-        if type(start) is not int or type(end) is not int or not 1 <= start <= end <= len(lines):
-            raise PatchRangeError(f"{rel}: invalid or out-of-bounds <<<RANGE {start}-{end} ({len(lines)} lines)")
-        boundaries = (start,) if start == end else (start, end)
-        if len(block.anchors) != len(boundaries):
-            raise PatchRangeError(f"{rel}: <<<RANGE {start}-{end} requires {len(boundaries)} anchor line(s)")
-        for number, expected in zip(boundaries, block.anchors):
-            actual = lines[number - 1].rstrip("\r\n")
-            if actual != expected:
-                raise PatchRangeError(
-                    f"{rel}: anchor mismatch at line {number}: expected {expected!r}, actual {actual!r}"
-                )
+def _anchor(lines: Sequence[str], number: int, expected: str) -> int:
+    """The line a range means: its number if the quoted text is there, else the only match within two lines."""
+    near = {n: lines[n - 1].rstrip("\r\n") for n in range(max(1, number - 2), min(len(lines), number + 2) + 1)}
+    if near.get(number) == expected:
+        return number
+    matches = [n for n, line in near.items() if line == expected]
+    if len(matches) == 1:
+        return matches[0]
+    actual = repr(near[number]) if number in near else f"past the end ({len(lines)} lines)"
+    raise PatchError(f"line {number} is {actual}, not {expected!r}")
 
-    ranges.sort(key=attrgetter("start_line", "end_line"))
-    for prev, cur in pairwise(ranges):
-        if cur.start_line <= prev.end_line:
-            raise PatchRangeError(f"{rel}: overlapping ranges at line {cur.start_line}")
+
+def _apply_ranges(original: str, ranges: Mapping[int, EditBlock], failed: dict[int, str]) -> tuple[str, int]:
+    lines = original.splitlines(keepends=True)
+    spans, snapped = [], 0
+    for index, block in ranges.items():
+        try:
+            found = [_anchor(lines, number, text) for number, text in zip((block.start_line, block.end_line), block.anchors)]
+            if found[0] > found[-1]:
+                raise PatchError("its last line is above its first")
+            spans.append((found[0], found[-1], index))
+            snapped += found[0] != block.start_line or found[-1] != block.end_line
+        except PatchError as exc:
+            failed[index] = f"{block.path}: <<<RANGE {block.start_line}-{block.end_line}: {exc}"
+    spans.sort()
+    kept = []
+    for first, last, index in spans:
+        if kept and first <= kept[-1][1]:
+            failed[index] = f"{ranges[index].path}: <<<RANGE {first}-{last} overlaps {kept[-1][0]}-{kept[-1][1]}"
+        else:
+            kept.append((first, last, index))
 
     # Descending splices leave every earlier boundary and its preceding line intact.
-    has_cr = "\r" in original
-    for block in reversed(ranges):
-        first, end = block.start_line - 1, block.end_line
-        had_trailing_nl = lines[end - 1].endswith(("\n", "\r"))
-        newline = "\n"
-        if has_cr:
-            line = lines[first]
-            if first and not line.endswith(("\n", "\r")):
-                line = lines[first - 1]
-            newline = line[len(line.rstrip("\r\n")):] or "\n"
-        replacement = _replacement(block.replace, not had_trailing_nl, newline)
-        lines[first:end] = replacement.splitlines(keepends=True) if replacement else []
-    return "".join(lines)
+    for first, last, index in reversed(kept):
+        source = lines[first - 1] if first == 1 or lines[first - 1].endswith(("\n", "\r")) else lines[first - 2]
+        newline = source[len(source.rstrip("\r\n")):] or "\n"
+        replacement = _replacement(ranges[index].replace, not lines[last - 1].endswith(("\n", "\r")), newline)
+        lines[first - 1:last] = replacement.splitlines(keepends=True)
+    return "".join(lines), snapped
 
 
-def apply_structured_patch(
-    repo_root: str | os.PathLike[str],
-    text_or_blocks: str | Sequence[EditBlock],
-    *,
-    dry_run: bool = False,
-    expected_blobs: Mapping[str, bytes] | None = None,
-) -> ApplyResult:
-    """Validate and atomically apply structured edit blocks to ``repo_root``."""
+def _apply_edit(current: str | None, block: EditBlock) -> str | None:
+    if block.action == "create" or block.action == "edit" and not block.search:
+        if current or current is not None and block.action == "create":
+            raise PatchError("cannot create a file that exists")
+        return block.replace
+    if current is None:
+        raise PatchError("the file does not exist")
+    # Match the logical lines seen by the writer, but splice only the original byte span.
+    logical = current.replace("\r\n", "\n").replace("\r", "\n")
+    search = block.search.replace("\r\n", "\n")
+    if block.action == "delete":
+        if search and logical != search and (logical.endswith("\n") or logical + "\n" != search):
+            raise PatchError("the content to delete does not match")
+        return None
+    matches, eof_no_nl = _find_line_aligned_matches(logical, search)
+    if len(matches) != 1:
+        raise PatchError(f"<<<SEARCH matches {len(matches)} places: {search.splitlines()[0][:80]!r}")
+    start, end = matches[0]
+    newline = "\n"
+    if "\r" in current:
+        # Each CRLF before a logical offset adds one byte to the source span.
+        first = logical.count("\n", 0, start)
+        last = logical.count("\n", start, end) + first
+        for i, match in enumerate(re.finditer(r"\r\n?|\n", current)):
+            if i <= first:
+                newline = match.group()
+            if i >= last:
+                break
+            if i < first and match.group() == "\r\n":
+                start += 1
+            end += len(match.group()) - 1
+    return current[:start] + _replacement(block.replace, eof_no_nl, newline) + current[end:]
+
+
+def apply_blocks(repo_root: str | os.PathLike[str], texts: Sequence[str], shown: Mapping[str, bytes]) -> Applied:
+    """Apply every block atomically, or raise naming each one that fails. ``shown`` holds the numbered files as shown."""
     root = Path(repo_root).resolve(strict=True)
-    if not root.is_dir():
-        raise PatchApplyError(f"repository root is not a directory: {root}")
-
-    parsed = isinstance(text_or_blocks, str)
-    blocks = parse_structured_patch(text_or_blocks) if parsed else list(text_or_blocks)
-    if not blocks:
-        raise PatchParseError("no structured edit blocks supplied")
-
-    # Phase 1: Pure in-memory validation and staging.
-    originals: dict[str, str | None] = {}
-    staged: dict[str, str | None] = {}
-    targets: dict[str, Path] = {}
-    order: dict[str, int] = {}
-    ranges: dict[str, list[EditBlock]] = {}
-    edits: list[tuple[int, str, EditBlock]] = []
-
-    for idx, block in enumerate(blocks, 1):
-        rel = block.path if parsed else _normalize_rel_path(block.path)
-        order.setdefault(rel, idx)
-        if block.action == "range":
-            ranges.setdefault(rel, []).append(block)
-        else:
-            edits.append((idx, rel, block))
-
-    def load(rel: str) -> None:
-        batch = ranges.get(rel)
-        if batch and (expected_blobs is None or rel not in expected_blobs):
-            raise PatchRangeError(f"{rel}: no shown numbered snapshot for <<<RANGE; use <<<SEARCH")
-        target = targets[rel] = _resolve_target(root, rel)
+    failed: dict[int, str] = {}
+    by_path: dict[str, dict[int, EditBlock]] = {}
+    for index, text in enumerate(texts):
         try:
-            raw_bytes = target.read_bytes() if target.is_file() else None
-            if batch and (raw_bytes is None or raw_bytes != expected_blobs[rel]):
-                raise PatchRangeError(f"{rel}: file changed since shown snapshot; use <<<SEARCH")
-            if raw_bytes is None and target.exists():
-                raise PatchApplyError(f"block {order[rel]} ({rel}): target is not a regular file")
-            text = raw_bytes.decode("utf-8") if raw_bytes is not None else None
-        except (OSError, UnicodeDecodeError) as exc:
-            raise PatchApplyError(f"{rel}: cannot read UTF-8 text: {exc}") from exc
-        originals[rel] = text
-        staged[rel] = _apply_ranges(rel, text, batch) if batch else text
+            block = parse_block(text)
+            by_path.setdefault(block.path, {})[index] = block
+        except PatchError as exc:
+            failed[index] = str(exc)
 
-    for rel in ranges:
-        load(rel)
-
-    for idx, rel, block in edits:
-        if rel not in staged:
-            load(rel)
-        current = staged[rel]
-
-        if block.action == "create":
-            if current is not None:
-                raise PatchApplyError(f"block {idx} ({rel}): cannot create existing file")
-            staged[rel] = block.replace
+    changes: dict[str, tuple[Path, bytes | None, bytes | None]] = {}
+    snapped = 0
+    for rel, blocks in by_path.items():
+        try:
+            target = _resolve_target(root, rel)
+            raw = target.read_bytes() if target.is_file() else None
+            if raw is None and target.exists():
+                raise PatchError(f"{rel}: not a regular file")
+            text = None if raw is None else raw.decode("utf-8")
+        except (OSError, ValueError) as exc:
+            failed.update(dict.fromkeys(blocks, str(exc)))
             continue
+        if ranges := {index: block for index, block in blocks.items() if block.action == "range"}:
+            if text is None or raw != shown.get(rel):
+                failed.update(dict.fromkeys(ranges, f"{rel}: not shown with line numbers, or changed since; use <<<SEARCH"))
+            else:
+                text, count = _apply_ranges(text, ranges, failed)
+                snapped += count
+        for index, block in blocks.items():
+            if block.action != "range":
+                try:
+                    text = _apply_edit(text, block)
+                except PatchError as exc:
+                    failed[index] = f"{rel}: {exc}"
+        if (after := None if text is None else text.encode("utf-8")) != raw:
+            changes[rel] = target, raw, after
+    if failed:
+        raise PatchError(failed=dict(sorted(failed.items())))
+    if not texts:
+        raise PatchError("no structured edit blocks supplied")
 
-        # Match the logical lines seen by the writer, but splice only the original byte span.
-        logical = current.replace("\r\n", "\n").replace("\r", "\n") if current else current
-        search = block.search.replace("\r\n", "\n")
-        if block.action == "delete":
-            if current is None:
-                raise PatchApplyError(f"block {idx} ({rel}): cannot delete missing file")
-            if block.search:
-                if logical != search and not (
-                    not logical.endswith("\n") and (logical + "\n") == search
-                ):
-                    raise PatchApplyError(
-                        f"block {idx} ({rel}): DELETE verification SEARCH did not match file content"
-                    )
-            staged[rel] = None
-            continue
-
-        if not block.search:
-            if current is None or current == "":
-                staged[rel] = block.replace
-                continue
-            raise PatchApplyError(
-                f"block {idx} ({rel}): empty SEARCH block on existing non-empty file"
-            )
-
-        if current is None:
-            raise PatchApplyError(f"block {idx} ({rel}): target file does not exist")
-
-        matches, eof_no_nl = _find_line_aligned_matches(logical, search)
-        if not matches:
-            raise PatchApplyError(f"block {idx} ({rel}): exact SEARCH block not found")
-        if len(matches) > 1:
-            raise PatchApplyError(
-                f"block {idx} ({rel}): SEARCH block is ambiguous ({len(matches)} exact matches)"
-            )
-        start, end = matches[0]
-        newline = "\n"
-        if "\r" in current:
-            # Each CRLF before a logical offset adds one byte to the source span.
-            first = logical.count("\n", 0, start)
-            last = logical.count("\n", start, end) + first
-            for i, match in enumerate(re.finditer(r"\r\n?|\n", current)):
-                if i <= first:
-                    newline = match.group()
-                if i >= last:
-                    break
-                if i < first and match.group() == "\r\n":
-                    start += 1
-                end += len(match.group()) - 1
-        replacement = _replacement(block.replace, eof_no_nl, newline)
-        staged[rel] = current[:start] + replacement + current[end:]
-
-    created: list[str] = []
-    modified: list[str] = []
-    deleted: list[str] = []
-    for rel in order:
-        before = originals[rel]
-        after = staged[rel]
-        if before == after:
-            continue
-        if before is None and after is not None:
-            created.append(rel)
-        elif before is not None and after is None:
-            deleted.append(rel)
-        else:
-            modified.append(rel)
-
-    result = ApplyResult(
-        applied_blocks=len(blocks),
-        files_modified=tuple(modified),
-        files_created=tuple(created),
-        files_deleted=tuple(deleted),
-    )
-    if dry_run:
-        return result
-
-    # Phase 2: Transactional disk commit with full rollback on any OS failure.
-    created_dirs: list[Path] = []
-    committed: list[tuple[Path, str | None, int | None]] = []
-
+    created: list[Path] = []
+    committed: list[tuple[Path, bytes | None, int | None]] = []
     try:
-        for rel in order:
-            before = originals[rel]
-            after = staged[rel]
-            if before == after:
-                continue
-            target = targets[rel]
+        for target, before, after in changes.values():
             mode = target.stat().st_mode & 0o7777 if before is not None else None
-
             if after is None:
                 target.unlink()
-                committed.append((target, before, mode))
             else:
-                missing_parents: list[Path] = []
-                parent = target.parent
-                while not parent.exists():
-                    missing_parents.append(parent)
-                    parent = parent.parent
-                for directory in reversed(missing_parents):
+                missing = [parent for parent in target.parents if not parent.exists()]
+                for directory in reversed(missing):
                     directory.mkdir(mode=0o755)
-                    created_dirs.append(directory)
-                _write_atomic(target, after.encode("utf-8"), mode)
-                committed.append((target, before, mode))
+                    created.append(directory)
+                _write_atomic(target, after, mode)
+            committed.append((target, before, mode))
     except BaseException as exc:
-        for target, orig_data, orig_mode in reversed(committed):
-            try:
-                if orig_data is None:
-                    target.unlink(missing_ok=True)
-                else:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    _write_atomic(target, orig_data.encode("utf-8"), orig_mode)
-            except OSError:
-                pass
-        for directory in reversed(created_dirs):
-            try:
-                directory.rmdir()
-            except OSError:
-                pass
-        raise PatchApplyError(f"atomic commit failed and rolled back: {exc}") from exc
-
-    return result
-
-
-def _is_file_header_pair(lines: list[str], idx: int) -> bool:
-    return (
-        idx + 1 < len(lines)
-        and lines[idx].startswith(("--- a/", "--- /dev/null"))
-        and lines[idx + 1].startswith(("+++ b/", "+++ /dev/null"))
-    )
-
-
-def _is_hunk_boundary(lines: list[str], idx: int) -> bool:
-    cur = lines[idx]
-    return cur.startswith("diff --git ") or bool(_HUNK_HEADER_RE.match(cur)) or _is_file_header_pair(lines, idx)
-
-
-def repair_unified_diff(text: str) -> str:
-    """Deterministically repair unified diff hunk headers, blank context lines, and EOF newline."""
-    cleaned = strip_outer_fence(text)
-    if not cleaned.strip():
-        return ""
-
-    raw_lines = [line.rstrip("\r") for line in cleaned.splitlines()]
-    out: list[str] = []
-    i = 0
-    total = len(raw_lines)
-    is_new_file = False
-    is_deleted_file = False
-    delta = 0
-
-    while i < total:
-        line = raw_lines[i]
-        if line.startswith("diff --git "):
-            is_new_file = False
-            is_deleted_file = False
-            delta = 0
-            out.append(line)
-            i += 1
-            continue
-
-        if _is_file_header_pair(raw_lines, i) or (
-            line.startswith("--- ") and i + 1 < total and raw_lines[i + 1].startswith("+++ ")
-        ):
-            is_new_file = line.startswith("--- /dev/null")
-            is_deleted_file = raw_lines[i + 1].startswith("+++ /dev/null")
-            delta = 0
-            out.append(line)
-            out.append(raw_lines[i + 1])
-            i += 2
-            continue
-
-        m = _HUNK_HEADER_RE.match(line)
-        if not m:
-            if line.startswith(_DIFF_META_PREFIXES) or line.strip():
-                out.append(line)
-            i += 1
-            continue
-
-        old_start = int(m.group(1))
-        declared_old = int(m.group(2)) if m.group(2) is not None else 1
-        declared_new = int(m.group(4)) if m.group(4) is not None else 1
-        tail = m.group(5)
-        i += 1
-
-        body: list[str] = []
-        while i < total and not _is_hunk_boundary(raw_lines, i):
-            body.append(raw_lines[i])
-            i += 1
-
-        trailing_empty = 0
-        while body and body[-1] == "":
-            body.pop()
-            trailing_empty += 1
-
-        normalized_body: list[str] = []
-        old_len = 0
-        new_len = 0
-        for bline in body:
-            if bline == "":
-                normalized_body.append(" ")
-                old_len += 1
-                new_len += 1
-            elif bline[0] == " ":
-                normalized_body.append(bline)
-                old_len += 1
-                new_len += 1
-            elif bline[0] == "-":
-                normalized_body.append(bline)
-                old_len += 1
-            elif bline[0] == "+":
-                normalized_body.append(bline)
-                new_len += 1
+        for target, before, mode in reversed(committed):
+            if before is None:
+                target.unlink(missing_ok=True)
             else:
-                normalized_body.append(bline)
-
-        while trailing_empty > 0 and old_len < declared_old and new_len < declared_new:
-            normalized_body.append(" ")
-            old_len += 1
-            new_len += 1
-            trailing_empty -= 1
-
-        if is_new_file or (old_len == 0 and old_start == 0):
-            adj_old_start = 0
-            adj_new_start = 1 if new_len > 0 else 0
-        elif is_deleted_file:
-            adj_old_start = old_start
-            adj_new_start = 0
-        elif old_len == 0 and new_len > 0:
-            adj_old_start = old_start
-            adj_new_start = old_start + delta + 1
-        elif new_len == 0 and old_len > 0:
-            adj_old_start = old_start
-            adj_new_start = max(0, old_start + delta - 1)
-        else:
-            adj_old_start = old_start
-            adj_new_start = old_start + delta
-
-        delta += new_len - old_len
-        out.append(f"@@ -{adj_old_start},{old_len} +{adj_new_start},{new_len} @@{tail}")
-        out.extend(normalized_body)
-
-    return "\n".join(out) + "\n"
-
-
-def detect_patch_format(text: str) -> str:
-    """Detect whether ``text`` is a ``structured`` edit payload or ``unified`` diff."""
-    cleaned = strip_outer_fence(text)
-    for line in cleaned.splitlines():
-        if not line.strip():
-            continue
-        if line.startswith("<<<FILE "):
-            return "structured"
-        if line.startswith(("diff --git ", "--- ")):
-            return "unified"
-        break
-    if "\n<<<FILE " in cleaned or cleaned.startswith("<<<FILE "):
-        return "structured"
-    if "diff --git " in cleaned or ("--- " in cleaned and "+++ " in cleaned and "@@ -" in cleaned):
-        return "unified"
-    raise PatchParseError("unable to detect structured or unified diff format")
-
-
-def _unified_diff_files(diff_text: str) -> tuple[str, ...]:
-    lines = diff_text.splitlines()
-    files: dict[str, None] = {}
-    for i in range(len(lines) - 1):
-        if _is_file_header_pair(lines, i):
-            for header in lines[i:i + 2]:
-                path = header[4:].split("\t", 1)[0]
-                if path != "/dev/null":
-                    files[path[2:]] = None
-    return tuple(files)
-
-
-def _has_zero_context_hunk(diff_text: str) -> bool:
-    """Return True if any hunk in ``diff_text`` lacks a leading or trailing context line."""
-    lines = diff_text.splitlines()
-    i, total = 0, len(lines)
-    while i < total:
-        if not _HUNK_HEADER_RE.match(lines[i]):
-            i += 1
-            continue
-        i += 1
-        first: str | None = None
-        last: str | None = None
-        while i < total and not _is_hunk_boundary(lines, i):
-            if not lines[i].startswith("\\ "):
-                if first is None:
-                    first = lines[i]
-                last = lines[i]
-            i += 1
-        if first is not None and (not first.startswith(" ") or not last.startswith(" ")):
-            return True
-    return False
+                _write_atomic(target, before, mode)
+        for directory in reversed(created):
+            directory.rmdir()
+        raise PatchError(f"the edits were rolled back: {exc}") from exc
+    return Applied(tuple(changes), snapped)
 
 
 def compute_worktree_sha(repo_root: str | os.PathLike[str]) -> str | None:
-    """Compute the full Git tree SHA of ``repo_root`` without mutating ``.git/index``."""
-    root = Path(repo_root).resolve(strict=True)
-    probe = subprocess.run(["git", "-C", str(root), "rev-parse", "--git-dir"], capture_output=True, text=True, check=False)
-    if probe.returncode != 0:
-        return None
-    git_dir = Path(probe.stdout.strip())
-    if not git_dir.is_absolute():
-        git_dir = (root / git_dir).resolve()
-    fd, tmp_index = tempfile.mkstemp(prefix=".fastpatch-idx-", dir=git_dir)
-    os.close(fd)
-    try:
-        os.unlink(tmp_index)
-        env = {**os.environ, "GIT_INDEX_FILE": tmp_index}
-        for sub in (("read-tree", "HEAD"), ("add", "-A")):
-            if subprocess.run(["git", "-C", str(root), *sub], env=env, capture_output=True, text=True, check=False).returncode != 0:
-                return None
-        res = subprocess.run(["git", "-C", str(root), "write-tree"], env=env, capture_output=True, text=True, check=False)
-        return res.stdout.strip() or None if res.returncode == 0 else None
-    finally:
-        try:
-            os.unlink(tmp_index)
-        except OSError:
-            pass
-
-
-def verify_and_apply(
-    repo_root: str | os.PathLike[str],
-    patch_text: str,
-    *,
-    apply: bool = True,
-    expected_blobs: Mapping[str, bytes] | None = None,
-) -> VerifyApplyResult:
-    """Auto-detect, repair if unified diff, validate, and optionally apply to ``repo_root``."""
-    try:
-        mode = detect_patch_format(patch_text)
-    except PatchError as exc:
-        return VerifyApplyResult(ok=False, mode="unknown", repaired=False, files=(), error=str(exc))
-
-    if mode == "structured":
-        kinds = _BLOCK_RE.findall(patch_text)
-        counts = dict(range_blocks=(ranges := kinds.count("RANGE")), search_blocks=len(kinds) - ranges)
-        try:
-            res = apply_structured_patch(repo_root, patch_text, dry_run=not apply, expected_blobs=expected_blobs)
-        except PatchError as exc:
-            return VerifyApplyResult(ok=False, mode="structured", repaired=False, files=(), error=str(exc),
-                                     range_rejected=isinstance(exc, PatchRangeError), **counts)
-        files = res.files_modified + res.files_created + res.files_deleted
-        tree_sha = compute_worktree_sha(repo_root) if apply else None
-        return VerifyApplyResult(ok=True, mode="structured", repaired=False, files=files, tree_sha=tree_sha, **counts)
-
-    repaired_text = repair_unified_diff(patch_text)
-    repaired = repaired_text != patch_text
-    cmd = ["git", "-C", str(Path(repo_root).resolve()), "apply"]
-    if _has_zero_context_hunk(repaired_text):
-        cmd.append("--unidiff-zero")
-    if not apply:
-        cmd.append("--check")
-    proc = subprocess.run(
-        cmd,
-        input=repaired_text,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout).strip() or f"git apply exited {proc.returncode}"
-        return VerifyApplyResult(
-            ok=False,
-            mode="unified",
-            repaired=repaired,
-            files=_unified_diff_files(repaired_text),
-            error=err,
-        )
-    tree_sha = compute_worktree_sha(repo_root) if apply else None
-    return VerifyApplyResult(
-        ok=True,
-        mode="unified",
-        repaired=repaired,
-        files=_unified_diff_files(repaired_text),
-        tree_sha=tree_sha,
-    )
+    """The Git tree of the checkout's files, written through a copy of its index."""
+    git = ["git", "-C", str(repo_root)]
+    with tempfile.TemporaryDirectory(prefix="fast-index-") as folder:
+        env = {**os.environ, "GIT_INDEX_FILE": shutil.copy2(Path(repo_root, ".git/index"), folder)}
+        if subprocess.run([*git, "add", "-A"], env=env, capture_output=True).returncode:
+            return None
+        written = subprocess.run([*git, "write-tree"], env=env, capture_output=True, text=True)
+        return written.stdout.strip() or None

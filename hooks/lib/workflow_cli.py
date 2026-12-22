@@ -384,32 +384,9 @@ def _fast(identity: RepoIdentity, intent: str) -> JsonObject | None:
                 if (value := os.environ.get(env_key, "").strip())
             }
             result = run_fast_path(root, intent, quality_gate=gate, project_root=identity.root, **overrides)
-            usage = {dst: result[src] for src, dst in (
-                ("requests", "requests"), ("total_tokens", "totalTokens"),
-                ("input_tokens", "inputTokens"), ("cached_input_tokens", "cachedInputTokens"),
-                ("output_tokens", "outputTokens"), ("uncached_tokens", "uncachedTokens"),
-                ("profile_status", "profileStatus"), ("profile_summary", "profileSummary"),
-                ("failed_probes", "failedProbes"),
-                ("wall_s", "wallS"), ("probe_wall_s", "probeWallS"),
-            ) if src in result}
-            if "calls" in result:
-                usage["calls"] = [{
-                    "name": call["name"], "wallS": call["wall_s"], "requests": call["requests"],
-                    "toolCalls": call["tool_calls"], "totalTokens": call["total_tokens"],
-                    "uncachedTokens": call["uncached_tokens"], "outputTokens": call["output_tokens"],
-                    **{dst: call[src] for src, dst in (
-                        ("call", "call"), ("cause", "cause"), ("range_blocks", "rangeBlocks"),
-                        ("search_blocks", "searchBlocks"), ("edit_error", "editError"),
-                        ("range_rejected", "rangeRejected"),
-                    ) if src in call},
-                } for call in result["calls"]]
-            if result.get("review_error"):
-                usage["reviewError"] = result["review_error"]
-            if result.get("failure_stage"):
-                return {"fast": "fallback", "stage": result["failure_stage"], "error": result["failure_error"], **usage}
-            tree = result["tree_sha"]
-            if not (result["applied"] and result["syntax_ok"] and tree and result["verify_rc"] in (None, 0)):
-                return None
+            if "stage" in result:
+                return {"fast": "fallback", **result}
+            tree = result["tree"]
             # Git can leave earlier files changed if it cannot write a later directory.
             for path in changed_paths(scratch, base, tree):
                 directory = next(p for p in (identity.root / path).parents if p.exists())
@@ -419,16 +396,7 @@ def _fast(identity: RepoIdentity, intent: str) -> JsonObject | None:
         if not patch or clean_head() != base:
             return None
         _git(identity, "apply", "--whitespace=nowarn", "-", stdin=patch)
-        return {
-            "fast": "applied", "tree": tree, **usage,
-            **{dst: result[src] for src, dst in (
-                ("review_status", "reviewStatus"),
-                ("review_reverted", "reviewReverted"),
-                ("probe_count", "probeCount"),
-                ("probe_mismatches", "probeMismatches"),
-                ("probe_repaired", "probeRepaired"),
-            ) if src in result},
-        }
+        return {"fast": "applied", **result}
     except (OSError, ValueError, subprocess.SubprocessError, RuntimeError):
         return None
 
@@ -446,11 +414,11 @@ def _try_begin_fast(identity: RepoIdentity, args: argparse.Namespace, intent: st
         return None
     result = _fast(identity, intent)
     if result and result["fast"] == "applied":
-        statuses = result.get("profileStatus", {})
-        notes = "".join(f" Missing evidence ({tree}): {'; '.join(missing)}."
-                        for tree, status in statuses.items() if (missing := status.get("missing")))
+        if unmet := result.get("open"):
+            return {**result, "nextAction": "resolve", "next": "Fast path applied the edits. Resolve these in the checkout, run "
+                    "the repository's check, then stop: " + "; ".join(unmet)}
         return {**result, "nextAction": "complete",
-                "next": "Fast path applied the verified edits and passed the quality gate. No further workflow call is needed." + notes}
+                "next": "Fast path applied the verified edits and passed the quality gate. No further workflow call is needed."}
     return result
 
 

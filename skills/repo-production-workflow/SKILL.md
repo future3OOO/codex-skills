@@ -23,8 +23,10 @@ to wait on or poll.
 
 - `["begin", "--slug", "<task>"]` tries the fast path first on a fresh task.
   For a clean checkout and a nonempty request, it generates and verifies edits
-  in a private checkout and applies them only after the quality gate passes.
+  in a private checkout. The original and each candidate run the repository's check and are compared for output and CPU time.
   On success, `nextAction` is `complete`. Stop there. No workflow pass is created.
+  `resolve` means the edits are applied but `open` lists what they leave unfinished:
+  fix that in the checkout, run the repository's check and stop.
   A failed attempt, a missing request or a same-task resume uses the normal workflow.
   Use plain `begin` unless the user asks to opt out with `--no-fast` or
   `WORKFLOW_NO_FAST=1`. In a fresh session the opening message supplies the
@@ -127,7 +129,7 @@ a repair that could not be applied, a look's open question, which an edit or a
 
 ### 7. Completion
 
-A fast completion reports the applied tree and model usage directly. It creates
+A fast completion reports the applied tree, measurements and model usage directly. It creates
 no ledger or probe folder and needs no follow-up call. For the normal pass,
 completion is a state, with no call left: every probe passes, the
 gate passes, no finding is open, and the code and folder are exactly those the final

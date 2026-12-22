@@ -531,75 +531,11 @@ sys.exit(status)
 '''
 
 
-SIZES = ((8, 8), (32, 8), (8, 32))
 _METRICS = ("cpuSeconds", "over", "peakBytes", "blockWriteBytes", "writes", "writeBytes")
-WORK = ("cost", "rowsRead", "rowsRewritten", "setup", "deferred", "filesWritten", "rewrittenBytes", "storedBytes", "writes", "writeBytes")
 
 
 def usage_fields(lines):
     return dict(zip(_METRICS, json.loads(lines[-1]) if lines else [None, 0]))
-
-
-def stored(root):
-    files, pending = {}, [root]
-    while pending:
-        with os.scandir(pending.pop()) as entries:
-            for entry in entries:
-                if entry.is_dir(follow_symlinks=False):
-                    if entry.name != ".git":
-                        pending.append(entry.path)
-                elif entry.is_file(follow_symlinks=False):
-                    info = entry.stat(follow_symlinks=False)
-                    files[entry.path] = (info.st_size, info.st_mtime_ns, info.st_ino, info.st_ctime_ns)
-    return files
-
-
-def measure(run, args, root, before, initial):
-    """One fresh supervised process; the caller owns the persistent sandbox."""
-    with tempfile.TemporaryFile() as ctrl:
-        start = time.monotonic()
-        proc = run(["python3", "-I", "-S", "-c", _CPU_SUPERVISOR, str(ctrl.fileno()),
-                    str(1 << 31), "", *args], fds=(ctrl.fileno(),))
-        elapsed = time.monotonic() - start
-        ctrl.seek(0)
-        row = usage_fields(ctrl.read().splitlines())
-    if row.pop("over") or not row.get("peakBytes") or any(row.get(k) is None for k in _METRICS if k != "over"):
-        raise ValueError("missing rusage or memory limit")
-    after = stored(root)
-    count = written = retained = 0
-    for path, entry in after.items():
-        if before.get(path) != entry:
-            count += 1
-            written += entry[0]
-        if initial.get(path) != entry:
-            retained += entry[0]
-    row.update(_protocol(proc.stdout, proc.stderr))
-    if "protocolError" in row:
-        raise ValueError(row["protocolError"])
-    declared = "result" in row
-    result = row.pop("result", None)
-    output = json.dumps(result, sort_keys=True, allow_nan=False).encode() if declared else proc.stdout
-    valid = result not in (None, "", [], {}) if declared else bool(output.strip())
-    row.update(filesWritten=count, rewrittenBytes=written, storedBytes=retained, seconds=round(elapsed, 6),
-               digest=hashlib.sha256(output).hexdigest() if valid else "", outputBytes=len(output), declared=declared)
-    return row, after
-
-
-def compare_work(left, right, label, notes, problems, *, active=False):
-    same = left["digest"] == right["digest"] and left["declared"] == right["declared"]
-    if not active and not same:
-        problems.append(f"{label}: preserved output differs")
-    if left.get("costUnit") != right.get("costUnit"):
-        problems.append(f"{label}: inconsistent work units")
-    for key in (*WORK, "blockWriteBytes", "cpuSeconds", "seconds", "peakBytes"):
-        if (key in left) != (key in right):
-            problems.append(f"{label}: missing {key}")
-        elif key in left and right[key] > left[key] and (notes is not None or same and key in WORK):
-            note = f"{label} {key} {left[key]}→{right[key]} output={'equal' if same else 'changed'}"
-            if notes is not None:
-                notes.append(note)
-            if same and key in WORK:
-                problems.append(note)
 
 
 def _difference(expected: object, actual: object, path: str = "result") -> str | None:
