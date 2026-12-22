@@ -9,7 +9,7 @@
 
 Models state intent and code. They never set a limit, and nothing they write can discard a patch: a tree is broken only
 when the original passes the repository's check and it does not, or when it does not parse. The review's patch replaces
-the Writer's unless it is broken or only adds cost. The caller falls back only when no tree works.
+the Writer's unless it is broken; findings and slowdowns go to the caller, who falls back only when no tree works.
 """
 from __future__ import annotations
 
@@ -70,7 +70,9 @@ _RUN_GUIDE = (
     "The engine runs it on the original and on the change, compares the output and measures CPU time, growth, repeated runs "
     "and a one-file edit. Use one command from the checkout root, quoted as for a shell but without pipes, redirects, `&&`, variables "
     "or network. Output must be "
-    "deterministic and real, never a timing. Keep state and build output under /tmp.\n"
+    "deterministic and real, never a timing. Work on this checkout's own files where the operation reads files, leave the state it "
+    "saves in place under /tmp, and pass every option that turns off a step the change does not touch: a command over two "
+    "seconds is too slow to compare.\n"
 )
 
 _LOCATE_INSTRUCTIONS = (
@@ -97,7 +99,8 @@ _WORK_INSTRUCTIONS = (
     "Several blocks for one file may follow a single `<<<FILE` line, each with its own `<<<END`. Use `<<<CREATE` and the content "
     "for a new file, and `<<<DELETE` for a deleted one.\n"
     "Fix dominant measured costs at source, including owners the request does not name. A smaller win never excuses leaving the "
-    "dominant cost. Replace and consolidate in place. Delete duplication, obsolete code and needless branches. No parallel "
+    "dominant cost. A repeated run, or a run after a one-line edit, that costs nearly as much as a fresh one is redoing work it "
+    "already had. Replace and consolidate in place. Delete duplication, obsolete code and needless branches. No parallel "
     "paths, flags, wrappers or speculative state. Edit only existing tests the change directly breaks, and add none.\n"
 )
 
@@ -110,8 +113,9 @@ _DRIVER_DIRECTIVE = (
     "After the edits, give the engine one command to compare. " + _RUN_GUIDE +
     "If no existing command does this, add a driver in the repository's language, built the way the check builds code:\n"
     "<<<DRIVER new/relative/path\nsource\n<<<END\nBUILD: command\nRUN: command\n"
-    "It reads a size from 1 to millions in environment variable N, makes realistic input of that size, performs the operation "
-    "once and prints a summary of the result, then prints the results of small boundary inputs whose behavior must not change. "
+    "It reads a size from 1 to millions in environment variable N, makes realistic input of that size (for an operation on project "
+    "files, a request of that size), performs the operation once and prints a summary of the result, then prints the results of "
+    "small boundary inputs whose behavior must not change. "
     "No repetition, assertions, mocks or caches. Omit BUILD if nothing needs building.\n"
 )
 
@@ -120,10 +124,10 @@ _REVIEWER_DIRECTIVE = (
     "changes at boundaries, delimiters, characters, whitespace, empty input, errors, state transitions and teardown, and for "
     "requirements the change misses. The results below are facts: decide for each output difference whether the task asked for "
     "it, and remove regressions and dominant costs at source. Delete new tests, duplication and obsolete code.\n"
-    "Reply CLEAN if nothing is worth changing. Otherwise reply with edits against the CURRENT candidate, after one "
-    "`DEFECT: input, wrong result, cause` line for each real defect they fix. Edits without a DEFECT line are kept only if they "
-    "do not measure slower. Write `OPEN: requirement, reason` only for a task requirement the change misses and you cannot fix "
-    "from what is shown.\n"
+    "Reply CLEAN only if nothing is worth changing and no measured phase still redoes work it already had. Otherwise reply with "
+    "edits against the CURRENT candidate, after one `DEFECT: input, wrong result, cause` line for each real defect they fix. "
+    "They are applied if the check passes, so give up measured speed only to fix a defect. Write `OPEN: requirement, reason` only "
+    "for a task requirement the change misses and you cannot fix from what is shown, never for a remaining cost.\n"
 )
 
 
@@ -157,7 +161,7 @@ class Candidate:
     check: Run | None
     broken: str
     gate: str
-    report: Report
+    report: Report  # against the original
 
 
 def _is_excluded_path(rel: str) -> bool:
@@ -618,6 +622,8 @@ def parse_reply(text: str) -> Reply:
                 body.append(inner)
                 if inner.rstrip("\r\n") == "<<<END":
                     break
+            if blocks and len(body) == 1 and re.fullmatch(r"<<<END>+", line):  # redundant trailing closer
+                continue
             if line.startswith("<<<DRIVER ") and (path := _safe_rel_path(line.removeprefix("<<<DRIVER "))):
                 drivers[path] = "".join(body[1:-1])
                 continue
@@ -674,15 +680,15 @@ def _syntax_error(root: Path, files: Sequence[str], lab: Lab, tree: str) -> str:
     return ""
 
 
-def _check_text(command: str, original: Run | None, candidate: Run | None = None) -> str:
-    """How the check ended on each version and, for the Writer, how it reaches the code."""
+def _check_text(command: str, original: Run | None, candidate: Run | None = None, *, recipe=False) -> str:
+    """How the check ended on each version and, for a Writer who needs a driver, how it reaches the code."""
     if original is None:
         return ""
     lines = [f"=== CHECK: {command} ==="]
     for name, run in (("original", original), ("candidate", candidate)):
         if run:
             lines.append(f"{name}: exit {run.rc}" + (f"\n{run.tail[-3000:]}" if run.rc else ""))
-    if original.commands and not candidate:
+    if recipe and original.commands:
         lines += ["It builds and runs code with:", *original.commands, *original.sources]
     return "\n".join(lines) + "\n\n"
 
@@ -1122,15 +1128,17 @@ def run_fast_path(
             try:
                 return lab.measure(operation, trees)
             except (Unmeasured, OSError, ValueError, subprocess.SubprocessError) as exc:
-                return Report(f"not measured: {exc}", measured=False)
+                return Report(f"RUN: {operation.run}\nnot measured: {exc}", measured=False)
 
-        def assess(files, before):
-            """Check, gate and measure the scratch checkout as it stands."""
+        def assess(files, draft: str | None = None):
+            """Check, gate and measure the scratch checkout against the original."""
             tree = compute_worktree_sha(root)
             if not tree:
                 raise FastPathError("the candidate tree could not be written")
             checked = pool.submit(lab.check, tree, command) if command else None
-            compared = pool.submit(measure, operation, before, tree)
+            compared = pool.submit(measure, operation, head, tree)
+            if draft:
+                revision = pool.submit(measure, operation, draft, tree) if operation and draft != head else compared
             try:
                 gate = quality_gate(tree)
             except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:
@@ -1138,6 +1146,8 @@ def run_fast_path(
             check = checked.result() if checked else None
             failed = check and check.rc and not original.rc
             broken = _syntax_error(root, files, lab, tree) or (f"{command}: exit {check.rc}\n{check.tail}" if failed else "")
+            if draft:
+                result["reviewMeasurement"] = revision.result().text
             return Candidate(tree, check, broken, gate, compared.result())
 
         try:
@@ -1152,6 +1162,7 @@ def run_fast_path(
             if (chosen := located.notes.get("CHECK", [named])[0]) != named:
                 checks = {chosen: pool.submit(lab.check, head, chosen, trace=True), **checks}
             baseline = measure(located.operation, head)
+            result["originalMeasurement"] = baseline.text
             for command, run in checks.items():
                 if not (original := run.result()).rc:
                     break
@@ -1162,12 +1173,12 @@ def run_fast_path(
             written, files = edit(
                 role("writer", model, effort, instructions), "writer", "call2",
                 f"{task_section}{_WRITER_DIRECTIVE}{'' if baseline.measured else _DRIVER_DIRECTIVE}\n{facts}"
-                f"{_check_text(command, original)}=== ORIGINAL, MEASURED ===\n{baseline.text}\n\n=== SOURCE EXCERPTS ===\n{excerpts}",
+                f"{_check_text(command, original, recipe=not baseline.measured)}=== ORIGINAL, MEASURED ===\n{baseline.text}\n\n=== SOURCE EXCERPTS ===\n{excerpts}",
                 _shown_files(root, spans))
             if not files:
                 raise FastPathError("the writer returned no edits")
             operation = located.operation if baseline.measured else written.operation
-            best = first = assess(files, head)
+            best = first = assess(files)
 
             stage = "review"
             spans = []
@@ -1182,19 +1193,17 @@ def run_fast_path(
                     _shown_files(root, spans))
                 result["reviewStatus"] = "clean"
                 if changed:
-                    second = assess((*files, *changed), first.tree)
                     defects = reply.notes.get("DEFECT", ())
-                    dropped = ("" if first.broken and not second.broken else "it breaks the check" if second.broken
-                               else "" if defects or first.gate and not second.gate
-                               else "it only adds quality-gate findings" if second.gate and not first.gate
-                               else "it only adds cost" if second.report.ratio > 1 else "")
-                    result.update(reviewStatus=f"dropped: {dropped}" if dropped else "repaired", defects=list(defects),
-                                  reviewMeasurement=second.report.text)
-                    best = first if dropped else second
+                    second = assess((*files, *changed), draft=None if defects else first.tree)
+                    result.update(reviewStatus="dropped: it breaks the check" if second.broken else "repaired",
+                                  defects=list(defects))
+                    best = first if second.broken else second
                 unmet = reply.notes.get("OPEN", [])
             except (FastPathError, PatchError) as exc:
                 result["reviewStatus"], unmet = f"failed: {exc}"[:300], ["the change was not reviewed"]
-            result.update(tree=best.tree, measurement=first.report.text, check=command,
+            if best.report.slower:
+                unmet = [*unmet, "slower than the original, which the request must need or the code must fix: " + "; ".join(best.report.slower)]
+            result.update(tree=best.tree, measurement=best.report.text, check=command,
                           open=[*unmet, *([f"quality gate:\n{best.gate[:3000]}"] if best.gate else [])])
             if best.broken:
                 raise FastPathError(best.broken)
