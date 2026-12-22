@@ -24,8 +24,10 @@ import os
 import re
 import subprocess
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from itertools import pairwise
+from operator import attrgetter
 from pathlib import Path, PurePosixPath
 
 _FENCE_OPEN_RE = re.compile(r"^```[A-Za-z0-9_+-]*[ \t]*$")
@@ -52,9 +54,12 @@ class PatchApplyError(PatchError):
 @dataclass(frozen=True, slots=True)
 class EditBlock:
     path: str
-    action: str  # "edit" | "create" | "delete"
+    action: str  # "edit" | "range" | "create" | "delete"
     search: str
     replace: str
+    start_line: int | None = None
+    end_line: int | None = None
+    anchors: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,7 +119,7 @@ def _normalize_rel_path(raw: str) -> str:
 
 
 def parse_structured_patch(text: str) -> list[EditBlock]:
-    """Parse ``<<<FILE`` / ``<<<SEARCH`` / ``<<<REPLACE`` / ``<<<END`` blocks."""
+    """Parse structured file edits with exact searches or anchored line ranges."""
     cleaned = strip_outer_fence(text)
     lines = cleaned.splitlines(keepends=True)
     blocks: list[EditBlock] = []
@@ -157,31 +162,57 @@ def parse_structured_patch(text: str) -> list[EditBlock]:
             blocks.append(EditBlock(rel_path, "delete", "", ""))
             continue
 
-        if directive != "<<<SEARCH":
-            raise PatchParseError(
-                f"line {i + 1}: expected <<<SEARCH, <<<CREATE, or <<<DELETE after <<<FILE {rel_path}"
-            )
-        i += 1
-        search_lines: list[str] = []
-        while i < total and lines[i].rstrip("\r\n") not in ("<<<REPLACE", "<<<DELETE"):
-            cur_dir = lines[i].rstrip("\r\n")
-            if cur_dir in ("<<<END", "<<<FILE") or cur_dir.startswith("<<<FILE "):
-                raise PatchParseError(
-                    f"line {i + 1}: unexpected {cur_dir!r} before <<<REPLACE in {rel_path}"
-                )
-            search_lines.append(lines[i])
+        is_range = directive.startswith("<<<RANGE ")
+        if is_range:
+            first, dash, last = directive[len("<<<RANGE "):].partition("-")
+            if not (directive.isascii() and first.isdecimal() and (not dash or last.isdecimal())):
+                raise PatchParseError(f"{rel_path}: invalid {directive}")
+            try:
+                start = int(first)
+                end = int(last) if dash else start
+            except ValueError as exc:
+                raise PatchParseError(f"{rel_path}: invalid <<<RANGE line number") from exc
+            if not 1 <= start <= end:
+                raise PatchParseError(f"{rel_path}: invalid {directive}")
+            count = 1 if start == end else 2
+            anchor_lines = []
             i += 1
-        if i >= total:
-            raise PatchParseError(f"{rel_path}: missing <<<REPLACE or <<<DELETE")
+            while i < total and len(anchor_lines) < count:
+                anchor = lines[i].rstrip("\r\n")
+                if (anchor in ("<<<REPLACE", "<<<END", "<<<FILE", "<<<DELETE", "<<<SEARCH", "<<<RANGE", "<<<CREATE")
+                        or anchor.startswith(("<<<FILE ", "<<<RANGE "))):
+                    raise PatchParseError(f"line {i + 1}: unexpected {anchor!r} in anchors for {rel_path}")
+                anchor_lines.append(anchor)
+                i += 1
+            if i >= total or lines[i].rstrip("\r\n") != "<<<REPLACE":
+                raise PatchParseError(f"{rel_path}: {directive} requires exactly {count} anchor line(s) before <<<REPLACE")
+            i += 1
+        elif directive == "<<<SEARCH":
+            i += 1
+            search_lines: list[str] = []
+            while i < total and lines[i].rstrip("\r\n") not in ("<<<REPLACE", "<<<DELETE"):
+                cur_dir = lines[i].rstrip("\r\n")
+                if cur_dir in ("<<<END", "<<<FILE") or cur_dir.startswith("<<<FILE "):
+                    raise PatchParseError(
+                        f"line {i + 1}: unexpected {cur_dir!r} before <<<REPLACE in {rel_path}"
+                    )
+                search_lines.append(lines[i])
+                i += 1
+            if i >= total:
+                raise PatchParseError(f"{rel_path}: missing <<<REPLACE or <<<DELETE")
 
-        sep = lines[i].rstrip("\r\n")
-        i += 1
-        if sep == "<<<DELETE":
-            if i >= total or lines[i].rstrip("\r\n") != "<<<END":
-                raise PatchParseError(f"{rel_path}: <<<DELETE must be followed by <<<END")
+            sep = lines[i].rstrip("\r\n")
             i += 1
-            blocks.append(EditBlock(rel_path, "delete", "".join(search_lines), ""))
-            continue
+            if sep == "<<<DELETE":
+                if i >= total or lines[i].rstrip("\r\n") != "<<<END":
+                    raise PatchParseError(f"{rel_path}: <<<DELETE must be followed by <<<END")
+                i += 1
+                blocks.append(EditBlock(rel_path, "delete", "".join(search_lines), ""))
+                continue
+        else:
+            raise PatchParseError(
+                f"line {i + 1}: expected <<<SEARCH, <<<RANGE, <<<CREATE, or <<<DELETE after <<<FILE {rel_path}"
+            )
 
         replace_lines: list[str] = []
         while i < total and lines[i].rstrip("\r\n") != "<<<END":
@@ -190,9 +221,12 @@ def parse_structured_patch(text: str) -> list[EditBlock]:
         if i >= total:
             raise PatchParseError(f"{rel_path}: missing <<<END")
         i += 1
-        blocks.append(
-            EditBlock(rel_path, "edit", "".join(search_lines), "".join(replace_lines))
-        )
+        replacement = "".join(replace_lines)
+        if is_range:
+            blocks.append(EditBlock(rel_path, "range", "", replacement, start_line=start,
+                                    end_line=end, anchors=tuple(anchor_lines)))
+        else:
+            blocks.append(EditBlock(rel_path, "edit", "".join(search_lines), replacement))
 
     if not blocks:
         raise PatchParseError("no structured edit blocks found")
@@ -256,22 +290,64 @@ def _write_atomic(target: Path, data: bytes, mode: int | None) -> None:
         raise
 
 
+def _replacement(text: str, eof_no_nl: bool, newline: str) -> str:
+    if eof_no_nl and text.endswith("\n"):
+        text = text[:-1].removesuffix("\r")
+    text = text.replace("\r\n", "\n")
+    return text if newline == "\n" else text.replace("\n", newline)
+
+
+def _apply_ranges(rel: str, original: str, ranges: list[EditBlock]) -> str:
+    lines = original.splitlines(keepends=True)
+    for block in ranges:
+        start, end = block.start_line, block.end_line
+        if type(start) is not int or type(end) is not int or not 1 <= start <= end <= len(lines):
+            raise PatchApplyError(f"{rel}: invalid or out-of-bounds <<<RANGE {start}-{end} ({len(lines)} lines)")
+        boundaries = (start,) if start == end else (start, end)
+        if len(block.anchors) != len(boundaries):
+            raise PatchApplyError(f"{rel}: <<<RANGE {start}-{end} requires {len(boundaries)} anchor line(s)")
+        for number, expected in zip(boundaries, block.anchors):
+            actual = lines[number - 1].rstrip("\r\n")
+            if actual != expected:
+                raise PatchApplyError(
+                    f"{rel}: anchor mismatch at line {number}: expected {expected!r}, actual {actual!r}"
+                )
+
+    ranges.sort(key=attrgetter("start_line", "end_line"))
+    for prev, cur in pairwise(ranges):
+        if cur.start_line <= prev.end_line:
+            raise PatchApplyError(f"{rel}: overlapping ranges at line {cur.start_line}")
+
+    # Descending splices leave every earlier boundary and its preceding line intact.
+    has_cr = "\r" in original
+    for block in reversed(ranges):
+        first, end = block.start_line - 1, block.end_line
+        had_trailing_nl = lines[end - 1].endswith(("\n", "\r"))
+        newline = "\n"
+        if has_cr:
+            line = lines[first]
+            if first and not line.endswith(("\n", "\r")):
+                line = lines[first - 1]
+            newline = line[len(line.rstrip("\r\n")):] or "\n"
+        replacement = _replacement(block.replace, not had_trailing_nl, newline)
+        lines[first:end] = replacement.splitlines(keepends=True) if replacement else []
+    return "".join(lines)
+
+
 def apply_structured_patch(
     repo_root: str | os.PathLike[str],
     text_or_blocks: str | Sequence[EditBlock],
     *,
     dry_run: bool = False,
+    expected_blobs: Mapping[str, bytes] | None = None,
 ) -> ApplyResult:
-    """Validate and atomically apply structured search/replace blocks to ``repo_root``."""
+    """Validate and atomically apply structured edit blocks to ``repo_root``."""
     root = Path(repo_root).resolve(strict=True)
     if not root.is_dir():
         raise PatchApplyError(f"repository root is not a directory: {root}")
 
-    blocks = (
-        parse_structured_patch(text_or_blocks)
-        if isinstance(text_or_blocks, str)
-        else list(text_or_blocks)
-    )
+    parsed = isinstance(text_or_blocks, str)
+    blocks = parse_structured_patch(text_or_blocks) if parsed else list(text_or_blocks)
     if not blocks:
         raise PatchParseError("no structured edit blocks supplied")
 
@@ -279,27 +355,41 @@ def apply_structured_patch(
     originals: dict[str, str | None] = {}
     staged: dict[str, str | None] = {}
     targets: dict[str, Path] = {}
-    order: list[str] = []
+    order: dict[str, int] = {}
+    ranges: dict[str, list[EditBlock]] = {}
+    edits: list[tuple[int, str, EditBlock]] = []
 
     for idx, block in enumerate(blocks, 1):
-        rel = _normalize_rel_path(block.path)
-        if rel not in staged:
-            target = _resolve_target(root, rel)
-            targets[rel] = target
-            order.append(rel)
-            if target.exists():
-                if not target.is_file():
-                    raise PatchApplyError(f"block {idx} ({rel}): target is not a regular file")
-                try:
-                    text = target.read_bytes().decode("utf-8")
-                except (OSError, UnicodeDecodeError) as exc:
-                    raise PatchApplyError(f"{rel}: cannot read UTF-8 text: {exc}") from exc
-                originals[rel] = text
-                staged[rel] = text
-            else:
-                originals[rel] = None
-                staged[rel] = None
+        rel = block.path if parsed else _normalize_rel_path(block.path)
+        order.setdefault(rel, idx)
+        if block.action == "range":
+            ranges.setdefault(rel, []).append(block)
+        else:
+            edits.append((idx, rel, block))
 
+    def load(rel: str) -> None:
+        batch = ranges.get(rel)
+        if batch and (expected_blobs is None or rel not in expected_blobs):
+            raise PatchApplyError(f"{rel}: no shown numbered snapshot for <<<RANGE; use <<<SEARCH")
+        target = targets[rel] = _resolve_target(root, rel)
+        try:
+            raw_bytes = target.read_bytes() if target.is_file() else None
+            if batch and (raw_bytes is None or raw_bytes != expected_blobs[rel]):
+                raise PatchApplyError(f"{rel}: file changed since shown snapshot; use <<<SEARCH")
+            if raw_bytes is None and target.exists():
+                raise PatchApplyError(f"block {order[rel]} ({rel}): target is not a regular file")
+            text = raw_bytes.decode("utf-8") if raw_bytes is not None else None
+        except (OSError, UnicodeDecodeError) as exc:
+            raise PatchApplyError(f"{rel}: cannot read UTF-8 text: {exc}") from exc
+        originals[rel] = text
+        staged[rel] = _apply_ranges(rel, text, batch) if batch else text
+
+    for rel in ranges:
+        load(rel)
+
+    for idx, rel, block in edits:
+        if rel not in staged:
+            load(rel)
         current = staged[rel]
 
         if block.action == "create":
@@ -343,14 +433,11 @@ def apply_structured_patch(
                 f"block {idx} ({rel}): SEARCH block is ambiguous ({len(matches)} exact matches)"
             )
         start, end = matches[0]
-        replacement = block.replace
-        if eof_no_nl and replacement.endswith("\n"):
-            replacement = replacement[:-1].removesuffix("\r")
+        newline = "\n"
         if "\r" in current:
             # Each CRLF before a logical offset adds one byte to the source span.
             first = logical.count("\n", 0, start)
             last = logical.count("\n", start, end) + first
-            newline = "\n"
             for i, match in enumerate(re.finditer(r"\r\n?|\n", current)):
                 if i <= first:
                     newline = match.group()
@@ -359,9 +446,7 @@ def apply_structured_patch(
                 if i < first and match.group() == "\r\n":
                     start += 1
                 end += len(match.group()) - 1
-            replacement = replacement.replace("\r\n", "\n").replace("\n", newline)
-        else:
-            replacement = replacement.replace("\r\n", "\n")
+        replacement = _replacement(block.replace, eof_no_nl, newline)
         staged[rel] = current[:start] + replacement + current[end:]
 
     created: list[str] = []
@@ -639,6 +724,7 @@ def verify_and_apply(
     patch_text: str,
     *,
     apply: bool = True,
+    expected_blobs: Mapping[str, bytes] | None = None,
 ) -> VerifyApplyResult:
     """Auto-detect, repair if unified diff, validate, and optionally apply to ``repo_root``."""
     try:
@@ -648,7 +734,7 @@ def verify_and_apply(
 
     if mode == "structured":
         try:
-            res = apply_structured_patch(repo_root, patch_text, dry_run=not apply)
+            res = apply_structured_patch(repo_root, patch_text, dry_run=not apply, expected_blobs=expected_blobs)
         except PatchError as exc:
             return VerifyApplyResult(ok=False, mode="structured", repaired=False, files=(), error=str(exc))
         files = res.files_modified + res.files_created + res.files_deleted
