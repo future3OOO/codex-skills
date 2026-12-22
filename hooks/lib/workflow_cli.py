@@ -397,6 +397,11 @@ def _fast(identity: RepoIdentity, intent: str) -> JsonObject | None:
                     "name": call["name"], "wallS": call["wall_s"], "requests": call["requests"],
                     "toolCalls": call["tool_calls"], "totalTokens": call["total_tokens"],
                     "uncachedTokens": call["uncached_tokens"], "outputTokens": call["output_tokens"],
+                    **{dst: call[src] for src, dst in (
+                        ("call", "call"), ("cause", "cause"), ("range_blocks", "rangeBlocks"),
+                        ("search_blocks", "searchBlocks"), ("edit_error", "editError"),
+                        ("range_rejected", "rangeRejected"),
+                    ) if src in call},
                 } for call in result["calls"]]
             if result.get("review_error"):
                 usage["reviewError"] = result["review_error"]

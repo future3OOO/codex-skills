@@ -31,6 +31,9 @@ from operator import attrgetter
 from pathlib import Path, PurePosixPath
 
 _FENCE_OPEN_RE = re.compile(r"^```[A-Za-z0-9_+-]*[ \t]*$")
+_LINE_BREAKS = r"\r\n\v\f\x1c-\x1e\x85\u2028\u2029"
+_BLOCK_RE = re.compile(rf"<<<FILE (?<![^{_LINE_BREAKS}]<<<FILE )"  # Scan for the literal before checking its boundary.
+                       rf"[^{_LINE_BREAKS}]*(?:\r\n|[{_LINE_BREAKS}])<<<(RANGE(?=\s|$)|SEARCH(?=[\r\n]|$))")
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
 _DIFF_META_PREFIXES = (
     "index ", "old mode ", "new mode ", "deleted file mode ", "new file mode ",
@@ -49,6 +52,10 @@ class PatchParseError(PatchError):
 
 class PatchApplyError(PatchError):
     """Raised when a patch fails validation or application."""
+
+
+class PatchRangeError(PatchError):
+    """Raised when an anchored line range is rejected."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +85,9 @@ class VerifyApplyResult:
     files: tuple[str, ...]
     tree_sha: str | None = None
     error: str = ""
+    range_rejected: bool = False
+    range_blocks: int = 0
+    search_blocks: int = 0
 
 
 def strip_outer_fence(text: str) -> str:
@@ -166,14 +176,14 @@ def parse_structured_patch(text: str) -> list[EditBlock]:
         if is_range:
             first, dash, last = directive[len("<<<RANGE "):].partition("-")
             if not (directive.isascii() and first.isdecimal() and (not dash or last.isdecimal())):
-                raise PatchParseError(f"{rel_path}: invalid {directive}")
+                raise PatchRangeError(f"{rel_path}: invalid {directive}")
             try:
                 start = int(first)
                 end = int(last) if dash else start
             except ValueError as exc:
-                raise PatchParseError(f"{rel_path}: invalid <<<RANGE line number") from exc
+                raise PatchRangeError(f"{rel_path}: invalid <<<RANGE line number") from exc
             if not 1 <= start <= end:
-                raise PatchParseError(f"{rel_path}: invalid {directive}")
+                raise PatchRangeError(f"{rel_path}: invalid {directive}")
             count = 1 if start == end else 2
             anchor_lines = []
             i += 1
@@ -181,11 +191,11 @@ def parse_structured_patch(text: str) -> list[EditBlock]:
                 anchor = lines[i].rstrip("\r\n")
                 if (anchor in ("<<<REPLACE", "<<<END", "<<<FILE", "<<<DELETE", "<<<SEARCH", "<<<RANGE", "<<<CREATE")
                         or anchor.startswith(("<<<FILE ", "<<<RANGE "))):
-                    raise PatchParseError(f"line {i + 1}: unexpected {anchor!r} in anchors for {rel_path}")
+                    raise PatchRangeError(f"line {i + 1}: unexpected {anchor!r} in anchors for {rel_path}")
                 anchor_lines.append(anchor)
                 i += 1
             if i >= total or lines[i].rstrip("\r\n") != "<<<REPLACE":
-                raise PatchParseError(f"{rel_path}: {directive} requires exactly {count} anchor line(s) before <<<REPLACE")
+                raise PatchRangeError(f"{rel_path}: {directive} requires exactly {count} anchor line(s) before <<<REPLACE")
             i += 1
         elif directive == "<<<SEARCH":
             i += 1
@@ -210,7 +220,7 @@ def parse_structured_patch(text: str) -> list[EditBlock]:
                 blocks.append(EditBlock(rel_path, "delete", "".join(search_lines), ""))
                 continue
         else:
-            raise PatchParseError(
+            raise (PatchRangeError if re.match(r"<<<RANGE(?:\s|$)", directive) else PatchParseError)(
                 f"line {i + 1}: expected <<<SEARCH, <<<RANGE, <<<CREATE, or <<<DELETE after <<<FILE {rel_path}"
             )
 
@@ -302,21 +312,21 @@ def _apply_ranges(rel: str, original: str, ranges: list[EditBlock]) -> str:
     for block in ranges:
         start, end = block.start_line, block.end_line
         if type(start) is not int or type(end) is not int or not 1 <= start <= end <= len(lines):
-            raise PatchApplyError(f"{rel}: invalid or out-of-bounds <<<RANGE {start}-{end} ({len(lines)} lines)")
+            raise PatchRangeError(f"{rel}: invalid or out-of-bounds <<<RANGE {start}-{end} ({len(lines)} lines)")
         boundaries = (start,) if start == end else (start, end)
         if len(block.anchors) != len(boundaries):
-            raise PatchApplyError(f"{rel}: <<<RANGE {start}-{end} requires {len(boundaries)} anchor line(s)")
+            raise PatchRangeError(f"{rel}: <<<RANGE {start}-{end} requires {len(boundaries)} anchor line(s)")
         for number, expected in zip(boundaries, block.anchors):
             actual = lines[number - 1].rstrip("\r\n")
             if actual != expected:
-                raise PatchApplyError(
+                raise PatchRangeError(
                     f"{rel}: anchor mismatch at line {number}: expected {expected!r}, actual {actual!r}"
                 )
 
     ranges.sort(key=attrgetter("start_line", "end_line"))
     for prev, cur in pairwise(ranges):
         if cur.start_line <= prev.end_line:
-            raise PatchApplyError(f"{rel}: overlapping ranges at line {cur.start_line}")
+            raise PatchRangeError(f"{rel}: overlapping ranges at line {cur.start_line}")
 
     # Descending splices leave every earlier boundary and its preceding line intact.
     has_cr = "\r" in original
@@ -370,12 +380,12 @@ def apply_structured_patch(
     def load(rel: str) -> None:
         batch = ranges.get(rel)
         if batch and (expected_blobs is None or rel not in expected_blobs):
-            raise PatchApplyError(f"{rel}: no shown numbered snapshot for <<<RANGE; use <<<SEARCH")
+            raise PatchRangeError(f"{rel}: no shown numbered snapshot for <<<RANGE; use <<<SEARCH")
         target = targets[rel] = _resolve_target(root, rel)
         try:
             raw_bytes = target.read_bytes() if target.is_file() else None
             if batch and (raw_bytes is None or raw_bytes != expected_blobs[rel]):
-                raise PatchApplyError(f"{rel}: file changed since shown snapshot; use <<<SEARCH")
+                raise PatchRangeError(f"{rel}: file changed since shown snapshot; use <<<SEARCH")
             if raw_bytes is None and target.exists():
                 raise PatchApplyError(f"block {order[rel]} ({rel}): target is not a regular file")
             text = raw_bytes.decode("utf-8") if raw_bytes is not None else None
@@ -733,13 +743,16 @@ def verify_and_apply(
         return VerifyApplyResult(ok=False, mode="unknown", repaired=False, files=(), error=str(exc))
 
     if mode == "structured":
+        kinds = _BLOCK_RE.findall(patch_text)
+        counts = dict(range_blocks=(ranges := kinds.count("RANGE")), search_blocks=len(kinds) - ranges)
         try:
             res = apply_structured_patch(repo_root, patch_text, dry_run=not apply, expected_blobs=expected_blobs)
         except PatchError as exc:
-            return VerifyApplyResult(ok=False, mode="structured", repaired=False, files=(), error=str(exc))
+            return VerifyApplyResult(ok=False, mode="structured", repaired=False, files=(), error=str(exc),
+                                     range_rejected=isinstance(exc, PatchRangeError), **counts)
         files = res.files_modified + res.files_created + res.files_deleted
         tree_sha = compute_worktree_sha(repo_root) if apply else None
-        return VerifyApplyResult(ok=True, mode="structured", repaired=False, files=files, tree_sha=tree_sha)
+        return VerifyApplyResult(ok=True, mode="structured", repaired=False, files=files, tree_sha=tree_sha, **counts)
 
     repaired_text = repair_unified_diff(patch_text)
     repaired = repaired_text != patch_text
