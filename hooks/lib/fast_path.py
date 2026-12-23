@@ -27,11 +27,11 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 
 from hooks.lib.command_runner import split_assignments
-from hooks.lib.runtime_compare import Lab, Operation, Report, Run, Unmeasured
+from hooks.lib.runtime_compare import Lab, Operation, Report, Run, Unmeasured, env_command
 from hooks.lib.structured_patch import PatchError, apply_blocks, compute_worktree_sha
 
 CALL_SECONDS = 1800
@@ -65,11 +65,13 @@ _DECL = re.compile(
     r"|(?:export\s+)?(?:const|let|var)\s+[\w$]+[^;]*=>)"
 )
 
+_OPENER = re.compile(r"<{3,}[ \t]*(?:FILE|RANGE|SEARCH|REPLACE|CREATE|DELETE|DRIVER)\b")
+
 _RUN_GUIDE = (
     "`RUN: command` performs the changed operation once, through its real public entry point, and prints its result. "
-    "The engine runs it on the original and on the change, compares the output and measures CPU time, growth, repeated runs "
-    "and a one-file edit. Use one command from the checkout root, quoted as for a shell but without pipes, redirects, `&&`, variables "
-    "or network. Output must be "
+    "The engine runs it on the original and on the change, compares the output and measures CPU time, growth, repeated runs, "
+    "a one-file edit and a repeat after it. Never name the repository's check here. Use one command from the checkout root, "
+    "quoted as for a shell but without pipes, redirects, `&&`, variables or network. Output must be "
     "deterministic and real, never a timing. Work on this checkout's own files where the operation reads files, leave the state it "
     "saves in place under /tmp, and pass every option that turns off a step the change does not touch: a command over two "
     "seconds is too slow to compare.\n"
@@ -111,12 +113,18 @@ _WRITER_DIRECTIVE = (
 
 _DRIVER_DIRECTIVE = (
     "After the edits, give the engine one command to compare. " + _RUN_GUIDE +
-    "If no existing command does this, add a driver in the repository's language, built the way the check builds code:\n"
+    "If no existing command does this, add a driver in the repository's language, built the way the check builds code and with "
+    "the variables the check sets:\n"
     "<<<DRIVER new/relative/path\nsource\n<<<END\nBUILD: command\nRUN: command\n"
     "It reads a size from 1 to millions in environment variable N, makes realistic input of that size (for an operation on project "
     "files, a request of that size), performs the operation once and prints a summary of the result, then prints the results of "
     "small boundary inputs whose behavior must not change. "
     "No repetition, assertions, mocks or caches. Omit BUILD if nothing needs building.\n"
+)
+
+_RECOVERY_DIRECTIVE = (
+    "The candidate was not measured, for the reason given below. Unless your edits remove that reason, your reply also needs a "
+    "working command, after CLEAN too. " + _DRIVER_DIRECTIVE
 )
 
 _REVIEWER_DIRECTIVE = (
@@ -622,7 +630,8 @@ def parse_reply(text: str) -> Reply:
                 body.append(inner)
                 if inner.rstrip("\r\n") == "<<<END":
                     break
-            if blocks and len(body) == 1 and re.fullmatch(r"<<<END>+", line):  # redundant trailing closer
+            if (blocks and line != "<<<END" and not _OPENER.match(line) and re.fullmatch(r"<{3,}[ \t]*[^<>\s]+>*", line)
+                    and not "".join(body[1:]).strip()):  # a misspelled closer alone after the last block
                 continue
             if line.startswith("<<<DRIVER ") and (path := _safe_rel_path(line.removeprefix("<<<DRIVER "))):
                 drivers[path] = "".join(body[1:-1])
@@ -680,7 +689,7 @@ def _syntax_error(root: Path, files: Sequence[str], lab: Lab, tree: str) -> str:
     return ""
 
 
-def _check_text(command: str, original: Run | None, candidate: Run | None = None, *, recipe=False) -> str:
+def _check_text(project: Path, command: str, original: Run | None, candidate: Run | None = None, *, recipe=False) -> str:
     """How the check ended on each version and, for a Writer who needs a driver, how it reaches the code."""
     if original is None:
         return ""
@@ -689,8 +698,17 @@ def _check_text(command: str, original: Run | None, candidate: Run | None = None
         if run:
             lines.append(f"{name}: exit {run.rc}" + (f"\n{run.tail[-3000:]}" if run.rc else ""))
     if recipe and original.commands:
-        lines += ["It builds and runs code with:", *original.commands, *original.sources]
+        # As a command from the checkout root names its files, so that a long location hides no argument.
+        lines += ["It builds and runs code with:", *(command.replace(f"{project}/", "")[:300] for command in original.commands), *original.sources]
     return "\n".join(lines) + "\n\n"
+
+
+def _operation_text(operation: Operation | None) -> str:
+    """A command that could not be measured, as it was given."""
+    if operation is None:
+        return ""
+    drivers = "".join(f"<<<DRIVER {path}\n{source}<<<END\n" for path, source in operation.files.items())
+    return f"=== THE COMMAND THAT WAS NOT MEASURED ===\n{drivers}BUILD: {operation.build}\nRUN: {operation.run}\n\n"
 
 
 def _hotspot_source(root, sites, limit, covered, shown=None):
@@ -1122,10 +1140,22 @@ def run_fast_path(
                         raise
             return reply, ()
 
+        def invocation(text):
+            try:
+                words, _ = split_assignments(shlex.split(text))
+            except ValueError:
+                return None
+            words, _ = env_command(words)
+            if "/" in words[0]:
+                words[0] = str(project / words[0])
+            return words
+
         def measure(operation, *trees):
             if operation is None:
                 return Report("not measured: no command performs the operation", measured=False)
             try:
+                if command and (words := invocation(command)) and words == invocation(operation.run):
+                    raise Unmeasured("this is the repository's check, whose cost says nothing about the change")
                 return lab.measure(operation, trees)
             except (Unmeasured, OSError, ValueError, subprocess.SubprocessError) as exc:
                 return Report(f"RUN: {operation.run}\nnot measured: {exc}", measured=False)
@@ -1158,14 +1188,17 @@ def run_fast_path(
             located = ask(role("selector", selector_model or model, selector_effort, _LOCATE_INSTRUCTIONS),
                           "selector", "call1", f"{task_section}=== REPOSITORY OUTLINE ===\n{outline}")
             excerpts, spans, _ = _select_ranges(root, located.ranges, max_total_lines)
-            command, original, checks = "", None, {named: early} if early else {}
-            if (chosen := located.notes.get("CHECK", [named])[0]) != named:
-                checks = {chosen: pool.submit(lab.check, head, chosen, trace=True), **checks}
-            baseline = measure(located.operation, head)
-            result["originalMeasurement"] = baseline.text
+            original, checks = None, {named: early} if early else {}
+            command = located.notes.get("CHECK", [named])[0]
+            if command != named:
+                checks = {command: pool.submit(lab.check, head, command, trace=True), **checks}
+            # Only the selected check disqualifies a command. Overlap measurement when there is no fallback to choose.
+            baseline = measure(located.operation, head) if len(checks) <= 1 else None
             for command, run in checks.items():
                 if not (original := run.result()).rc:
                     break
+            baseline = baseline or measure(located.operation, head)
+            result["originalMeasurement"] = baseline.text
             excerpts += _hotspot_source(root, _repository_sites(root, baseline), max_total_lines, spans, shown=spans)
 
             stage = "writer"
@@ -1173,11 +1206,13 @@ def run_fast_path(
             written, files = edit(
                 role("writer", model, effort, instructions), "writer", "call2",
                 f"{task_section}{_WRITER_DIRECTIVE}{'' if baseline.measured else _DRIVER_DIRECTIVE}\n{facts}"
-                f"{_check_text(command, original, recipe=not baseline.measured)}=== ORIGINAL, MEASURED ===\n{baseline.text}\n\n=== SOURCE EXCERPTS ===\n{excerpts}",
+                f"{_check_text(project, command, original, recipe=not baseline.measured)}=== ORIGINAL, MEASURED ===\n{baseline.text}\n\n=== SOURCE EXCERPTS ===\n{excerpts}",
                 _shown_files(root, spans))
             if not files:
                 raise FastPathError("the writer returned no edits")
-            operation = located.operation if baseline.measured else written.operation
+            # A supplied command runs in the environment the check gives its own; a command line of the project runs as a user's does.
+            supplied = {"environment": original.environment} if original else {}
+            operation = located.operation if baseline.measured else written.operation and replace(written.operation, **supplied)
             best = first = assess(files)
 
             stage = "review"
@@ -1185,25 +1220,36 @@ def run_fast_path(
             gate = f"=== QUALITY GATE FINDINGS ===\n{first.gate}\n\n" if first.gate else ""
             context = build_review_context(root, files, covered=spans)
             context += _hotspot_source(root, _repository_sites(root, first.report), 1500, spans, shown=spans)
+            unmeasured = not first.report.measured
             try:
                 reply, changed = edit(
                     role("review", review_model or model, review_effort, instructions), "reviewer", "call3",
-                    f"{task_section}{_REVIEWER_DIRECTIVE}\n{_check_text(command, original, first.check)}{gate}"
-                    f"=== ORIGINAL (before) AND CANDIDATE (after), MEASURED ===\n{first.report.text}\n\n{context}",
+                    f"{task_section}{_REVIEWER_DIRECTIVE}{_RECOVERY_DIRECTIVE if unmeasured else ''}\n{facts if unmeasured else ''}"
+                    f"{_check_text(project, command, original, first.check, recipe=unmeasured)}{gate}"
+                    f"{_operation_text(operation) if unmeasured else ''}=== ORIGINAL (before) AND CANDIDATE (after), MEASURED ===\n{first.report.text}\n\n{context}",
                     _shown_files(root, spans))
                 result["reviewStatus"] = "clean"
+                if recovered := unmeasured and reply.operation:
+                    operation = replace(recovered, **supplied)
                 if changed:
                     defects = reply.notes.get("DEFECT", ())
                     second = assess((*files, *changed), draft=None if defects else first.tree)
                     result.update(reviewStatus="dropped: it breaks the check" if second.broken else "repaired",
                                   defects=list(defects))
                     best = first if second.broken else second
+                if recovered and best is first:
+                    best = replace(first, report=measure(operation, head, first.tree))
                 unmet = reply.notes.get("OPEN", [])
+                # The review has judged the slowdowns it was shown.
+                accepted = {phase.text.partition(":")[0]: phase.ratio * 1.25 for phase in first.report.slower}
             except (FastPathError, PatchError) as exc:
-                result["reviewStatus"], unmet = f"failed: {exc}"[:300], ["the change was not reviewed"]
-            if best.report.slower:
-                unmet = [*unmet, "slower than the original, which the request must need or the code must fix: " + "; ".join(best.report.slower)]
-            result.update(tree=best.tree, measurement=best.report.text, check=command,
+                result["reviewStatus"], unmet, accepted = f"failed: {exc}"[:300], ["the change was not reviewed"], {}
+            if slower := [phase.text for phase in best.report.slower if phase.ratio > accepted.get(phase.text.partition(":")[0], 1)]:
+                unmet = [*unmet, "slower than the original, which the request must need or the code must fix: " + "; ".join(slower)]
+            if best.check and best.check.rc and not best.broken:
+                unmet = [*unmet, f"{command} exits {original.rc} on the original and {best.check.rc} on the result, "
+                                f"so it did not verify the change:\n{best.check.tail[-1500:]}"]
+            result.update(tree=best.tree, measurement=best.report.text, check=command or "",
                           open=[*unmet, *([f"quality gate:\n{best.gate[:3000]}"] if best.gate else [])])
             if best.broken:
                 raise FastPathError(best.broken)
