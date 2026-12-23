@@ -114,7 +114,7 @@ _WRITER_DIRECTIVE = (
 _DRIVER_DIRECTIVE = (
     "After the edits, give the engine one command to compare. " + _RUN_GUIDE +
     "If no existing command does this, add a driver in the repository's language, built the way the check builds code, but "
-    "optimised, with debug information and names kept, and with the variables the check sets:\n"
+    "optimised, with debug information or a source map, and names kept, and with the variables the check sets:\n"
     "<<<DRIVER new/relative/path\nsource\n<<<END\nBUILD: command\nRUN: command\n"
     "It reads two sizes from 1 to millions, environment variables N, how many separate cases of the changed behavior its input has, "
     "and M, how large each case is. The engine grows each alone, with the other at 1. It makes realistic input of those sizes (for an "
@@ -917,6 +917,14 @@ def make_codex_runner(*, model: str = "gpt-6.3-astra", effort: str = "low", inst
     )), None)
     if auth_src is None:
         raise FastPathError(f"codex auth.json not found at {default_auth}")
+    # The model's own entry asks for tools that no feature turns off.
+    try:
+        listed = json.loads((auth_src.parent / "models_cache.json").read_bytes())["models"]
+        entry = next(entry for entry in listed if entry["slug"] == model)
+        catalog = json.dumps({"models": [{**{key: entry[key] for key in entry.keys() - {"tool_mode", "apply_patch_tool_type"}},
+                                          "experimental_supported_tools": [], "supports_search_tool": False, "shell_type": "disabled"}]})
+    except (OSError, ValueError, LookupError, TypeError, StopIteration):
+        catalog = ""
 
     def _run(name: str, prompt: str, call_dir: Path) -> CallUsage:
         call_dir = call_dir.absolute()
@@ -934,6 +942,8 @@ def make_codex_runner(*, model: str = "gpt-6.3-astra", effort: str = "low", inst
         instr_path.write_text(instructions, encoding="utf-8")
         (ch / "config.toml").write_text(
             f'{config}\n[projects.{project_key}]\ntrust_level = "trusted"\n', encoding="utf-8")
+        if catalog:
+            (ch / "models.json").write_text(catalog, encoding="utf-8")
         (call_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
         out_msg = call_dir / "reply.txt"
         out_msg.unlink(missing_ok=True)
@@ -945,6 +955,9 @@ def make_codex_runner(*, model: str = "gpt-6.3-astra", effort: str = "low", inst
             f"model_instructions_file={json.dumps(str(instr_path))}",
             "skills.bundled.enabled=false",
             "include_collaboration_mode_instructions=false",
+            "include_permissions_instructions=false",
+            "include_environment_context=false",
+            *((f"model_catalog_json={json.dumps(str(ch / 'models.json'))}",) if catalog else ()),
             'features.multi_agent_v2={disable_native_tools=true,root_agent_usage_hint_text="",multi_agent_mode_hint_text=""}',
             "tools.experimental_request_user_input={enabled=false}",
             # Trusted project configuration can override CODEX_HOME, including on resume.

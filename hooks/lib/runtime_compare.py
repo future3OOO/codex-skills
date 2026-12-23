@@ -53,6 +53,32 @@ _SAMPLE = ("record", "-q", "-N", "-B", "-m", "16", "-c", "1000000",
 _FRAME = re.compile(r"\t\s*([0-9a-f]+) (.*?)(?:\+0x([0-9a-f]+))?(?: \((/.*|\[[^()]*\])\))?$")
 _PLACE = re.compile(r"(/.*):(\d+)")
 _ARGUMENTS = re.compile(r"(?<=[\w~>=+*-])<[^<>]*>|(?<!\.)\([^()]*\)(?: const)?")
+# V8 names places in the code it ran. The source map that generated code names in its last comment says where each came from.
+_TRACE = r"""
+const fs = require('fs'), {SourceMap} = require('module'), {fileURLToPath: path} = require('url'), maps = {}
+function open(url) {
+  try {
+    const link = fs.readFileSync(new URL(url), 'utf8')
+      .match(/^[ \t]*\/[/*][#@][ \t]*sourceMappingURL=(?!.*^[ \t]*\/[/*][#@][ \t]*sourceMappingURL=)(\S+)/ms)[1]
+    const at = new URL(link, url), inline = at.protocol === 'data:'
+    const map = JSON.parse(inline ? Buffer.from(link.slice(link.indexOf(',') + 1), 'base64') : fs.readFileSync(at))
+    return [new SourceMap(map), new URL((map.sourceRoot || '.').replace(/\/?$/, '/'), inline ? url : at)]
+  } catch { return [] }
+}
+for (const name of fs.readdirSync(__dirname).filter(name => name.endsWith('.cpuprofile'))) {
+  const file = __dirname + '/' + name, profile = JSON.parse(fs.readFileSync(file))
+  for (const {callFrame: frame} of profile.nodes) {
+    const {url, lineNumber, columnNumber} = frame
+    if (!url.startsWith('file:')) continue
+    const [map, base] = maps[url] ??= open(url)
+    // Code that no source gave, such as a bundler's own, gets the entry of an earlier line.
+    const {generatedLine, originalSource, originalLine} = map?.findEntry(lineNumber, columnNumber) ?? {}
+    const source = generatedLine === lineNumber && originalSource ? new URL(originalSource, base) : {}
+    ;[frame.url, frame.lineNumber] = source.protocol === 'file:' ? [path(source), originalLine] : [path(url), lineNumber]
+  }
+  fs.writeFileSync(file, JSON.stringify(profile))
+}
+"""
 
 
 def env_command(words: list[str]) -> tuple[list[str], dict[str, str]]:
@@ -123,10 +149,9 @@ class _Phase:
     wrote: tuple[float, ...] = (0.0,)  # by each version, in bytes
 
     def worse(self, judged: Sequence[_Phase]) -> bool:
-        """Failing, or settled slower than the first version or writing more, unless a review has judged about as much."""
-        seen = next((phase for phase in judged if phase.name == self.name), _Phase(""))
-        return (self.least > 1.05 and self.ratio > (1.25 * seen.ratio if 1.05 < seen.ratio < math.inf else 1)
-                or self.wrote[-1] > 1.25 * max(self.wrote[0], seen.wrote[-1], 8000))
+        """Failing, or settled slower than the first version, unless a review has judged about as much."""
+        seen = next((phase.ratio for phase in judged if phase.name == self.name), 1)
+        return self.least > 1.05 and self.ratio > (1.25 * seen if 1.05 < seen < math.inf else 1)
 
     @property
     def name(self) -> str:
@@ -140,6 +165,7 @@ class _Version:
     bytecode: Path
     git: tuple[Path, ...] = ()
     commit: bytes = b""
+    tree: str = ""
 
 
 class Lab:
@@ -203,7 +229,7 @@ class Lab:
             target = layer / os.fsdecode(name)
             target.parent.mkdir(parents=True, exist_ok=True)
             os.mknod(target, stat.S_IFCHR, 0)
-        return _Version((layer,), empty, bytecode)
+        return _Version((layer,), empty, bytecode, tree=tree)
 
     def _built(self, version: _Version, operation: Operation) -> _Version:
         """The version with the operation's files, as one clean commit on the original's history, and its build."""
@@ -367,12 +393,22 @@ class Lab:
         return Run(124 if timed_out else rc, out, err, max(usage["cpuSeconds"] or 0, 1e-4), usage.get("elapsedSeconds", RUN_SECONDS),
                    max(0, usage.get("writeBytes", 0) - len(out) - len(err)), tuple(commands), tuple(read), environment=changed)
 
+    def _files(self, tree: str, names: Sequence[str]) -> list[str]:
+        """The names that are files of a tree."""
+        known = self.tracked.setdefault(tree, {})
+        if new := [name for name in names if name not in known and "\n" not in name]:
+            kinds = self._git("cat-file", "--batch-check=%(objecttype)", input=os.fsencode("".join(f"{tree}:{name}\n" for name in new)))
+            known.update(zip(new, (kind == b"blob" for kind in kinds.splitlines())))
+        return [name for name in names if known.get(name)]
+
     def _tracked(self, read: Sequence[str]) -> list[tuple[int, str]]:
         """The tracked files among those a run read, smallest first."""
-        if new := [name for name in read if name not in self.tracked and "\n" not in name]:
-            kinds = self._git("cat-file", "--batch-check=%(objecttype)", input=os.fsencode("".join(f"HEAD:{name}\n" for name in new)))
-            self.tracked.update(zip(new, (kind == b"blob" for kind in kinds.splitlines())))
-        return sorted((path.stat().st_size, name) for name in read if self.tracked.get(name) and (path := self.project / name).is_file())
+        return sorted((path.stat().st_size, name) for name in self._files("HEAD", read) if (path := self.project / name).is_file())
+
+    def _sources(self, version: _Version, paths: set[str]) -> set[str]:
+        """The paths that are the version's own source, and not its driver, a build product or a dependency."""
+        root = f"{self.project}/"
+        return {root + name for name in self._files(version.tree, [path.removeprefix(root) for path in paths if path.startswith(root)])}
 
     def check(self, tree: str, command: str, *, trace=False) -> Run:
         """The repository's own check on a tree."""
@@ -602,13 +638,16 @@ class Lab:
             (place / "sitecustomize.py").write_text(
                 "import atexit,cProfile,os\np=cProfile.Profile()\n"
                 "atexit.register(lambda: (p.disable(), p.dump_stats(f'/tmp/.profile/{os.getpid()}.pstats')))\np.enable()\n")
-            places = f"{self.project}/", "/tmp/"
+            run, sources = partial(self._run, version=version, state=state, env={"LC_ALL": "C"}, saved=saved), partial(self._sources, version)
             costs = None
             # A user may lock only so much memory, so one of several samplers can be refused. It then runs nothing.
             if any(launch(state, profile=sampler, saved=saved).usable for sampler in dict.fromkeys((self._system_profiler(version), ()))):
-                costs = _profiled(place, places)
+                if any(place.glob("*.cpuprofile")):
+                    (place / "trace.js").write_text(_TRACE)
+                    run("node /tmp/.profile/trace.js")
+                costs = _profiled(place, sources)
                 if not costs[2] and (place / _SAMPLES).is_file():
-                    costs = _sampled(partial(self._run, version=version, state=state, env={"LC_ALL": "C"}), self.profiler[0], places)
+                    costs = _sampled(run, self.profiler[0], (f"{self.project}/", "/tmp/"), sources)
             phases[phase] = costs
             shutil.rmtree(place)
 
@@ -632,6 +671,9 @@ class Lab:
     def _owners(self, versions) -> tuple[list[str], tuple[tuple[str, int], ...]]:
         """The functions that spend the time, and those that decide to spend it again: their own time is small, but with
         what they call their cost disappears in one phase and returns in another."""
+        profiles = [costs for phases in versions.values() for costs in phases.values() if costs]
+        if any(cost >= .01 for _, _, cost in profiles) and not any(own for own, _, _ in profiles):
+            return ["cost by function: not measured, none of it traces to the project's source"], ()
         shared = [phase for phase in next(iter(versions.values()), ()) if any(phases[phase] for phases in versions.values())]
         spent = {name: [phases[phase][2] if phases[phase] else 0 for phase in shared] for name, phases in versions.items()}
         # The first run with enough of the project's own time to share out: the original may have none, and neither may a fresh run.
@@ -671,14 +713,10 @@ def _unescaped(text: str) -> str:
     return os.fsdecode(text.encode().decode("unicode_escape").encode("latin-1")) if "\\" in text else text
 
 
-def _profiled(folder: Path, places: tuple[str, ...]) -> tuple[Counter, Counter, float]:
-    """Cost by function in `places`: its own, with anything it calls elsewhere, and the total with everything it calls. A
-    truncated profile is skipped."""
-    own, total, duration = Counter(), Counter(), 0.0
-
-    def named(path):
-        return path.startswith(places) and not path.startswith("/tmp/.profile/")
-
+def _profiled(folder: Path, sources: Callable[[set[str]], set[str]]) -> tuple[Counter, Counter, float]:
+    """Cost by function of the project's source: its own, with anything it calls elsewhere, and the total with everything it
+    calls. Without such a function, the last is the cost that traces to none. A truncated profile is skipped."""
+    own, total, duration, elsewhere = Counter(), Counter(), 0.0, 0.0
     for path in folder.iterdir():
         if path.suffix == ".pstats":
             try:
@@ -687,19 +725,24 @@ def _profiled(folder: Path, places: tuple[str, ...]) -> tuple[Counter, Counter, 
                 continue
             # Attributed costs overlap when a library calls back into the project.
             # Only the profiler's own clock counts that interval once.
+            named = sources({owner[0] for owner in stats.stats})
+            if not named:
+                elsewhere += stats.total_tt
+                continue
             duration += stats.total_tt
             for owner, (_, _, spent, everything, callers) in stats.stats.items():
-                if named(owner[0]):
+                if owner[0] in named:
                     own[owner] += spent
                     total[owner] += everything
                 else:
                     for caller, (_, _, _, spent) in callers.items():
-                        if named(caller[0]):
+                        if caller[0] in named:
                             own[caller] += spent
         elif path.suffix == ".cpuprofile":
             profile = json.loads(path.read_text())
             nodes = {node["id"]: node["callFrame"] for node in profile["nodes"]}
             parents = {child: node["id"] for node in profile["nodes"] for child in node.get("children", ())}
+            named = sources({frame["url"].removeprefix("file://") for frame in nodes.values()})
             # V8 intervals are microseconds; pstats reports seconds. Hits alone have no shared unit.
             elapsed = Counter()
             for sample, delta in zip(profile["samples"], profile["timeDeltas"]):
@@ -707,7 +750,7 @@ def _profiled(folder: Path, places: tuple[str, ...]) -> tuple[Counter, Counter, 
             for at, seconds in elapsed.items():
                 stack = {}
                 while at is not None:
-                    if named(file := nodes[at]["url"].removeprefix("file://")):
+                    if (file := nodes[at]["url"].removeprefix("file://")) in named:
                         stack[file, nodes[at]["lineNumber"] + 1, nodes[at]["functionName"]] = None
                     at = parents.get(at)
                 for owner in stack:
@@ -715,10 +758,13 @@ def _profiled(folder: Path, places: tuple[str, ...]) -> tuple[Counter, Counter, 
                 if stack:
                     duration += seconds
                     own[next(iter(stack))] += seconds
-    return own, total, duration if total else 0.0
+                else:
+                    elsewhere += seconds
+    return own, total, duration if own else elsewhere
 
 
-def _sampled(run: Callable[[str], Run], perf: str, places: tuple[str, ...]) -> tuple[Counter, Counter, float]:
+def _sampled(run: Callable[[str], Run], perf: str, places: tuple[str, ...],
+             sources: Callable[[set[str]], set[str]]) -> tuple[Counter, Counter, float]:
     """The same from a system profiler, in seconds of samples. Each moment was sampled twice: compiled code that keeps no
     frame pointers has unwind tables, and code without tables keeps the pointers. The way that finds more callers is right."""
     listed = run(shlex.join(("sh", "-c", f"{shlex.quote(perf)} script -i /tmp/.profile/{_SAMPLES} -F event,ip,sym,symoff,dso,srcline "
@@ -751,12 +797,11 @@ def _sampled(run: Callable[[str], Run], perf: str, places: tuple[str, ...]) -> t
 
     def owner(_, name, start, program, source):
         place = _PLACE.match(first.get((program, start), source))
-        path, line = (os.path.normpath(place[1]), int(place[2])) if place else ("" if program in read else program, 0)
-        return path, line, name
+        return (os.path.normpath(place[1]), int(place[2]), name) if place else ("", 0, name)
 
-    # Only a program without debug information is named in place of its sources.
-    read = {frame[3] for stack in stacks for frame in stack if _PLACE.match(first.get((frame[3], frame[2]), frame[4]))}
-    owners = [[found for frame in stack if (found := owner(*frame))[0].startswith(places)] for stack in stacks]
+    owners = [[owner(*frame) for frame in stack] for stack in stacks]
+    named = sources({path for stack in owners for path, _, _ in stack})
+    owners = [[found for found in stack if found[0] in named] for stack in owners]
     lines = {}
     for path, line, name in (found for stack in owners for found in stack):
         lines[path, name] = min(filter(None, (line, lines.get((path, name)))), default=0)  # a compiler gives its own code line 0
@@ -774,7 +819,7 @@ def _sampled(run: Callable[[str], Run], perf: str, places: tuple[str, ...]) -> t
         named = dict.fromkeys(sites[path, name] for path, _, name in stack)
         total.update(dict.fromkeys(named, _SAMPLE_SECONDS))
         own[next(iter(named))] += _SAMPLE_SECONDS
-    return own, total, own.total()
+    return own, total, own.total() or len(stacks) * _SAMPLE_SECONDS
 
 
 def _difference(versions: Sequence[_Version], pair: Sequence[Run]) -> tuple[bytes, bytes] | None:
