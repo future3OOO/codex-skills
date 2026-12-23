@@ -4,7 +4,8 @@ A version is the project's own checkout with a layer of changed files over it, s
 absolute paths are the real ones. Every run is a fresh process without network whose writes stay in private copies of
 the checkout, its Git folder, /tmp and every cache folder the environment names; every other file is read-only. Compared
 versions differ only in their source: each is one clean commit on the same history, and none inherits a cache that a check
-has warmed. CPU time is compared in side-by-side pairs until a 99% interval settles it. Nothing here depends on a language.
+has warmed. CPU time is compared in side-by-side pairs until a 99% interval settles it, and shown with the time that passed and
+the bytes written. Nothing here depends on a language.
 """
 from __future__ import annotations
 
@@ -44,6 +45,14 @@ _STARTED = re.compile(rf"execve\({_WORD}, \[((?:{_WORD}(?:, )?)*)\], \[((?:{_WOR
 _NOT_PASSED_ON = frozenset({"_", "PWD", "OLDPWD", "SHLVL", "TMPDIR", "PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE"})
 _COMMIT = ("sh -c 'git add -A && git -c user.name=x -c user.email=x -c commit.gpgsign=false -c core.hooksPath=/dev/null "
            "-c maintenance.auto=false commit {} --allow-empty -qm version && git rev-parse HEAD'")
+# Every millisecond of CPU time, on a clock that needs no hardware counter and no privilege, with the callers found in two ways.
+# The buffer is small enough for several samplers at once.
+_SAMPLE_SECONDS, _SAMPLES = .001, "perf.data"
+_SAMPLE = ("record", "-q", "-N", "-B", "-m", "16", "-c", "1000000",
+           "-e", "cpu-clock/call-graph=dwarf,stack-size=8192/u", "-e", "cpu-clock/call-graph=fp/u")
+_FRAME = re.compile(r"\t\s*([0-9a-f]+) (.*?)(?:\+0x([0-9a-f]+))?(?: \((/.*|\[[^()]*\])\))?$")
+_PLACE = re.compile(r"(/.*):(\d+)")
+_ARGUMENTS = re.compile(r"(?<=[\w~>=+*-])<[^<>]*>|(?<!\.)\([^()]*\)(?: const)?")
 
 
 def env_command(words: list[str]) -> tuple[list[str], dict[str, str]]:
@@ -59,12 +68,16 @@ def env_command(words: list[str]) -> tuple[list[str], dict[str, str]]:
 
 
 class Unmeasured(RuntimeError):
-    """The operation gave no usable evidence."""
+    """The operation gave no usable evidence, but may have shown a version that fails."""
+
+    def __init__(self, reason: str, failures: Sequence[_Phase] = ()):
+        super().__init__("\n".join((reason, *(phase.text for phase in failures))))
+        self.failures = tuple(failures)
 
 
 @dataclass(frozen=True, slots=True)
 class Operation:
-    """A command that performs the changed operation at the size in the environment variable N."""
+    """A command that performs the changed operation for the input sizes in the environment variables N and M."""
     run: str
     build: str = ""
     files: Mapping[str, str] = field(default_factory=dict)
@@ -77,7 +90,8 @@ class Run:
     out: bytes
     err: bytes
     cpu: float
-    seconds: float
+    seconds: float  # from the command's start to the end of its last process
+    wrote: int = 0  # bytes written beside its output, on any file system
     commands: tuple[str, ...] = ()
     read: tuple[str, ...] = ()
     sources: tuple[str, ...] = ()  # the smallest tracked files it read
@@ -95,17 +109,28 @@ class Run:
 @dataclass(frozen=True, slots=True)
 class Report:
     text: str
-    ratio: float = 1.0  # the last version's settled cost over the first's, multiplied across phases
     sites: tuple[tuple[str, int], ...] = ()
     measured: bool = True
-    slower: tuple[_Phase, ...] = ()
+    phases: tuple[_Phase, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class _Phase:
     text: str  # its name, a colon and what it cost
-    ratio: float = 1.0
-    cost: float = 0.0  # of the last version
+    ratio: float = 1.0  # the last version's cost over the first's
+    least: float = 1.0  # that the pairs allow, at 99%
+    cost: float = 0.0  # of the last version, in ms of CPU
+    wrote: tuple[float, ...] = (0.0,)  # by each version, in bytes
+
+    def worse(self, judged: Sequence[_Phase]) -> bool:
+        """Failing, or settled slower than the first version or writing more, unless a review has judged about as much."""
+        seen = next((phase for phase in judged if phase.name == self.name), _Phase(""))
+        return (self.least > 1.05 and self.ratio > (1.25 * seen.ratio if 1.05 < seen.ratio < math.inf else 1)
+                or self.wrote[-1] > 1.25 * max(self.wrote[0], seen.wrote[-1], 8000))
+
+    @property
+    def name(self) -> str:
+        return self.text.partition(":")[0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,7 +149,7 @@ class Lab:
         self.project, self.objects = Path(project), Path(objects)
         self.identity = RepoIdentity(CanonicalRoot(str(self.project)), "")
         self.base, self.versions, self.tracked = Path(tempfile.mkdtemp(prefix="workflow-lab-")), {}, {}
-        self.preparing, self.warm, self.costs, self.empty = {}, {}, {}, self._folder()
+        self.preparing, self.warm, self.costs, self.empty, self.profiler = {}, {}, {}, self._folder(), None
         # A linked worktree keeps its index, objects and refs outside the checkout.
         common = Path(os.fsdecode(subprocess.run(["git", "-C", str(self.project), "rev-parse", "--path-format=absolute", "--git-common-dir"],
                                                  check=True, capture_output=True).stdout).rstrip("\n"))
@@ -214,8 +239,8 @@ class Lab:
                        git=(*version.git, *(state / "git" for _ in self.git_dir)))
 
     def _run(self, command: str, version: _Version, state: Path, *, trace=False,
-             env: Mapping[str, str] | None = None, profile=False, saved: Path | None = None, given: Mapping[str, str] = {},
-             warm=True) -> Run:
+             env: Mapping[str, str] | None = None, profile: Sequence[str] | None = None, saved: Path | None = None,
+             given: Mapping[str, str] = {}, warm=True) -> Run:
         """Run a command: a check or a build over the user's caches and what the first check added to them, or with `env` an
         operation, whose general cache starts empty. `given` are variables that the command's own assignments override."""
         args = shlex.split(command)
@@ -270,9 +295,11 @@ class Lab:
             environment["XDG_CACHE_HOME"] = "/tmp/.cache"
             directories.add("/tmp/.cache")
         environment.update({"TMPDIR": "/tmp", "PYTHONPYCACHEPREFIX": "/tmp/.bytecode", **(env or {})})
-        if profile:
+        if profile is not None:
             environment["NODE_OPTIONS"] = f"{environment.get('NODE_OPTIONS', '')} --cpu-prof --cpu-prof-dir=/tmp/.profile".strip()
             environment["PYTHONPATH"] = f"/tmp/.profile{os.pathsep}{environment['PYTHONPATH']}"
+            if profile:
+                words = [*profile, "-o", f"/tmp/.profile/{_SAMPLES}", "--", *words]
         if trace and shutil.which("strace"):
             # Only checks need a recipe. A measured command's trace contributes just the files it read.
             # A Linux exec string can span 32 pages, including a child's configuration.
@@ -299,7 +326,6 @@ class Lab:
                 binds += ["--bind", str(version.bytecode), "/tmp/.bytecode"]
         for target in directories:
             binds += ["--dir", target]
-        started = time.monotonic()
         with tempfile.TemporaryFile() as control:
             out, err, rc, timed_out = run(
                 ["bwrap", "--die-with-parent", "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "--bind", "/proc", "/proc", *binds,
@@ -307,7 +333,7 @@ class Lab:
                  "python3", "-I", "-S", "-c", _CPU_SUPERVISOR, str(control.fileno()), str(_memory_available() // 4), "", *words],
                 self.identity, RUN_SECONDS, env=environment, split=True, pass_fds=(control.fileno(),))
             control.seek(0)
-            cpu = usage_fields(control.read().splitlines())["cpuSeconds"]
+            usage = usage_fields(control.read().splitlines())
         commands, read, changed = {}, {}, {}
         if trace and (log := state / "tmp/.trace").is_file():
             with log.open(errors="replace") as lines:
@@ -337,8 +363,9 @@ class Lab:
                             target.parent.mkdir(parents=True)
                         (state / name).rename(target)
                         self.warm.setdefault(path, (kept,))
-        cpu = max(cpu or 0, 1e-4)  # the clock can miss a short run
-        return Run(124 if timed_out else rc, out, err, cpu, time.monotonic() - started, tuple(commands), tuple(read), environment=changed)
+        # The clock can miss a short run.
+        return Run(124 if timed_out else rc, out, err, max(usage["cpuSeconds"] or 0, 1e-4), usage.get("elapsedSeconds", RUN_SECONDS),
+                   max(0, usage.get("writeBytes", 0) - len(out) - len(err)), tuple(commands), tuple(read), environment=changed)
 
     def _tracked(self, read: Sequence[str]) -> list[tuple[int, str]]:
         """The tracked files among those a run read, smallest first."""
@@ -363,66 +390,97 @@ class Lab:
             remove_execution_tree(state)
 
     def measure(self, operation: Operation, trees: Sequence[str]) -> Report:
-        """Describe the operation on one tree, or compare it on two."""
+        """Describe the operation on one tree, or compare it on two.
+
+        Saved-state repeats require a regular file left by the run, not just a write or a build product.
+        The edit also requires a tracked file read by every version. Drivers use the N run for both.
+        """
         versions = [self._version(tree, operation) for tree in trees]
         names = ("original",) if len(trees) == 1 else ("before", "after")
         lanes = 1 if len(trees) == 1 else 4 if (cores := len(os.sched_getaffinity(0))) >= 24 else 2 if cores >= 12 else 1
 
-        def launch(version, state, size, **options):
-            return self._run(operation.run, version, state, env={"N": str(size)}, given=operation.environment, **options)
+        def launch(version, state, sizes, **options):
+            return self._run(operation.run, version, state, env={"N": "1", **({"M": "1"} if operation.files else {}), **sizes}, given=operation.environment, **options)
 
-        def fresh(version, size):
+        def fresh(version, sizes):
             state = folder()
             try:
-                return launch(version, state, size)
+                return launch(version, state, sizes)
             finally:
                 remove_execution_tree(state)
 
-        with self._area() as folder, ThreadPoolExecutor(8) as pool:
-            def grow(size, *, trace=False):
+        with self._area() as folder, ThreadPoolExecutor(12) as pool:
+            def grow(sizes, *, trace=False):
                 folders = [folder() for _ in versions]
-                return list(pool.map(partial(launch, trace=trace), versions, folders, (size,) * len(versions))), folders
+                return list(pool.map(partial(launch, trace=trace), versions, folders, (sizes,) * len(versions))), folders
 
-            size, empty = 1, not any(versions[-1].bytecode.iterdir())
-            initial, states = grow(size)
+            def broken(rows, at=""):
+                """The versions without a result. Where the original has one, the lead must hear of it."""
+                return [_Phase(f"{name}{at}: exit {row.rc}: {row.tail[-1200:] or 'no output'}", *(math.inf if name == "after" else 1.0,) * 2)
+                        for name, row in zip(names, rows) if not row.usable]
+
+            def climb(name, states):
+                """Grow one size until its work outweighs start-up, but never to runs of over a second: a verdict needs at least 16."""
+                size, rows = 1, {1: initial}
+                while True:
+                    # The cheapest run is start-up alone. The first may also have filled a cache.
+                    idle = [min(row.cpu for row in runs) for runs in zip(*rows.values())]
+                    work, last = (max(row.cpu - spent for row, spent in zip(rows[at], idle)) for at in (size, max(1, size // 4)))
+                    share, start = min(row.cpu / spent for row, spent in zip(rows[size], idle)), max(idle)
+                    rise = min(16, max(4, work / last)) if last > .005 else 16
+                    # One cold start is not a growth prediction.
+                    if size > 1 and (size >= 1 << 22 or start + work >= .03 and share >= 3 or start + max(work, .005) * rise > 1):
+                        break
+                    sizes = {name: str(size * 4)}
+                    if name == "M":  # Only N seeds saved-state runs.
+                        grown, folders = list(pool.map(partial(fresh, sizes=sizes), versions)), ()
+                    else:
+                        grown, folders = grow(sizes)
+                    usable = all(row.usable and row.seconds <= SLOW_SECONDS and row.cpu <= 1 for row in grown)
+                    for state in states if usable else folders:
+                        remove_execution_tree(state)
+                    if not usable:
+                        # A size that only one version survives says more than any cost.
+                        if len(stopped := broken(grown, f" at {name}={size * 4}")) < len(grown):
+                            failures.extend(stopped)
+                        break
+                    size, states = size * 4, folders
+                    rows[size] = grown
+                return size, rows, states, work > .01 and work > .3 * max(idle)
+
+            empty = not any(versions[-1].bytecode.iterdir())
+            initial, states = grow({})
             compiled = empty and any(versions[-1].bytecode.iterdir())  # a first run that also filled its cache is no fresh run
-            rows = {size: initial}
-            failed = [f"{name}: exit {row.rc}: {row.tail[-1200:] or 'no output'}" for name, row in zip(names, initial) if not row.usable]
-            if len(failed) == len(trees):
-                raise Unmeasured("\n".join(failed))
-            start = max(row.cpu for row in initial)
+            failures = broken(initial)
+            failed = bool(failures)
+            if len(failures) == len(trees):
+                raise Unmeasured("\n".join(phase.text for phase in failures))
             if max(row.seconds for row in initial) > SLOW_SECONDS:
-                raise Unmeasured("\n".join(["too slow to compare by repeated runs, one run each: " + " -> ".join(
-                    f"{row.cpu:.1f}" for row in initial) + " s CPU", *failed]))
-            scales = not failed and operation.files
-            while scales and size < 1 << 22:
-                # Grow until the work outweighs start-up, but never to runs of over a second: a verdict needs at least 16.
-                work, last = (max(row.cpu for row in rows[at]) - start for at in (size, max(1, size // 4)))
-                share = min(row.cpu / first.cpu for row, first in zip(rows[size], initial))
-                rise = min(16, max(4, work / last)) if last > .005 else 16
-                if start + work >= .03 and share >= 3 or start + max(work, .005) * rise > 1:
-                    break
-                grown, folders = grow(size * 4)
-                usable = all(row.usable and row.seconds <= SLOW_SECONDS and row.cpu <= 1 for row in grown)
-                for state in states if usable else folders:
-                    remove_execution_tree(state)
-                if not usable:
-                    break
-                size, states = size * 4, folders
-                rows[size] = grown
+                raise Unmeasured("too slow to compare by repeated runs, one run each: " + " -> ".join(
+                    f"{row.cpu:.1f}" for row in initial) + " s CPU", failures)
+            # Many small cases and one large one spend their time in different code, so each size is grown and compared alone.
+            views = [("fresh process", "N", 1, {1: initial})]
+            if not failed and operation.files:
+                large = pool.submit(climb, "M", ())
+                size, rows, states, _ = climb("N", states)
+                views = [("many small cases", "N", size, rows)]
+                size, rows, _, grows = large.result()
+                if grows:
+                    views.append(("one large case", "M", size, rows))
+                del large, rows  # Don't keep unused outputs alive through settlement.
+            at = {"N": str(views[0][2])}
 
-            lines, stateful = [f"RUN: {operation.run}" + (f" (N={size})" if size > 1 else ""), *failed], False
-            for index, (name, row, state) in enumerate(zip(names, rows[size], states)):
+            lines, stateful = [f"RUN: {operation.run}", *(phase.text for phase in failures)], False
+            for name, row, state in zip(names, views[0][3][views[0][2]], states):
                 if row.usable:
                     left = [info.st_size for part in state.iterdir() if not part.name.endswith("-work")
                             for path in part.rglob("*") if stat.S_ISREG((info := path.lstat()).st_mode)]
                     stateful |= bool(left)
-                    growth = f"{row.cpu / rows[size // 4][index].cpu:.1f}x the CPU for 4x the size, " if size > 1 else ""
-                    lines.append(f"{name}: {growth}leaves {len(left)} files ({sum(left):,} bytes)")
+                    lines.append(f"{name}: leaves {len(left)} files ({sum(left):,} bytes)")
 
             def traced():
                 """The tracked files every version reads, spread over their sizes."""
-                runs, seeds = grow(size, trace=True)
+                runs, seeds = grow(at, trace=True)
                 if any(not row.usable for row in runs):
                     return seeds, None
                 read = [name for _, name in self._tracked(sorted(set.intersection(*(set(row.read) for row in runs))))]
@@ -433,7 +491,7 @@ class Lab:
                 def sample(version, seed, state, turns):
                     if turns:
                         self._append(version, state, next(turns), seed)
-                    return launch(version, state, size, saved=seed)
+                    return launch(version, state, at, saved=seed)
 
                 return _settle(versions, phase, [[partial(sample, *arm, islice(cycle(edits), i, None, lanes) if edits else None)
                                                   for arm in zip(versions, seeds, lane)] for i, lane in enumerate(folders)])
@@ -453,24 +511,36 @@ class Lab:
                 # Every lane has just run on its last edit, so nothing has changed since.
                 return [changed, saved("repeated after that edit, nothing changed", seeds, folders)] if changed.cost else [changed]
 
-            sample = fresh if len(versions) > 1 or compiled and size == 1 else lambda *_: rows[size][0]
-            phases = [lambda: [_settle(versions, "fresh process", [[partial(sample, version, size) for version in versions]] * lanes)]]
             if stateful and not failed:
                 reads = pool.submit(traced)
-                phases += [repeated, edited]
-            settled = [pool.submit(phase) for phase in ([] if failed else phases)]
-            costs = {name: pool.submit(self._profiles, version, (operation.run, size), folder, partial(launch, version, size=size),
-                                       lambda: (reads.result()[1] or [""])[0] if stateful and not failed else None)
-                     for name, version, row in zip(names, versions, rows[size]) if row.usable}
-            if len(trees) == 2 and not failed:
-                lines.append(self._output(versions, rows, names, fresh))
-            results = [phase for future in settled for phase in future.result()]
-            for at, phase in enumerate(results[1:], 1):
-                if phase.cost and results[0].cost:
-                    results[at] = replace(phase, text=f"{phase.text}, {phase.cost / results[0].cost:.0%} of a fresh run")
-            shown, sites = self._owners({name: cost.result() for name, cost in costs.items()})
-        return Report("\n".join((*lines, *(phase.text for phase in results if phase.text), *shown)), math.prod(phase.ratio for phase in results),
-                      sites, not failed, tuple(phase for phase in results if phase.ratio > 1))
+            settled, tables = [], []
+            for phase, axis, size, rows in views:
+                sizes = {axis: str(size)}
+                sample = fresh if len(versions) > 1 or compiled and size == 1 else lambda *_, row=rows[size][0]: row
+                if not failed:
+                    settled.append(pool.submit(_settle, versions, phase, [[partial(sample, version, sizes) for version in versions]] * lanes))
+                tables.append({name: pool.submit(
+                    self._profiles, version, (operation.run, *sizes.items()), folder, partial(launch, version, sizes=sizes), phase,
+                    lambda state=stateful and not failed and axis == "N": (reads.result()[1] or [""])[0] if state else None)
+                    for name, version, row in zip(names, versions, rows[size]) if row.usable})
+            saves = [pool.submit(phase) for phase in ((repeated, edited) if stateful and not failed else ())]
+            for phase, axis, size, rows in views:
+                if size > 1:
+                    lines.append(f"{phase}, {axis}={size}: " + ", ".join(f"{name} {last.cpu / row.cpu:.1f}x the CPU for 4x {axis}" for name, row, last
+                                                                         in zip(names, rows[size // 4], rows[size])))
+                if len(trees) == 2 and not failed and (axis == "N" or not _difference(versions, initial)):
+                    lines.append(self._output(versions, axis, rows, names, fresh))
+            first, *others = [phase.result() for phase in settled] or [_Phase("")]
+            results = [first]
+            for phase in (phase for future in saves for phase in future.result()):
+                if phase.cost and first.cost:
+                    phase = replace(phase, text=f"{phase.text}, {phase.cost / first.cost:.0%} of a fresh run"
+                                    + (f" and {phase.wrote[-1] / first.wrote[-1]:.0%} of its writes" if first.wrote[-1] >= 1000 else ""))
+                results.append(phase)
+            results += others
+            shown, sites = zip(*(self._owners({name: cost.result() for name, cost in table.items()}) for table in tables))
+        return Report("\n".join((*lines, *(phase.text for phase in results if phase.text), *(line for table in shown for line in table))),
+                      tuple(dict.fromkeys(site for table in sites for site in table)), not failed, (*results, *failures))
 
     def _append(self, version: _Version, state: Path, name: str, seed: Path | None = None) -> None:
         """Add a line to one file in this state, keeping its mode."""
@@ -496,42 +566,59 @@ class Lab:
         with target.open("ab") as stream:
             stream.write(b"\n")
 
-    def _output(self, versions, rows, names, fresh) -> str:
+    def _output(self, versions, name, rows, names, fresh) -> str:
         """The first size at which the two versions print different results, or the sizes at which they agree."""
-        sizes = f" at N={', '.join(map(str, rows))}" if len(rows) > 1 else ""
+        sizes = f" at {name}={', '.join(map(str, rows))}" if len(rows) > 1 else ""
         for size, pair in rows.items():
             if difference := _difference(versions, pair):
                 before, after = difference
-                repeat = fresh(versions[0], size)
+                repeat = fresh(versions[0], {name: str(size)})
                 if not repeat.usable or repeat.out != before:
                     return "output: varies between runs of the same version" + sizes
                 diff = difflib.unified_diff(
                     *(data.decode("utf-8", "backslashreplace").splitlines(keepends=True) for data in (before, after)),
                     *names, n=0)
                 shown = "\n".join(line[:300].rstrip("\n") + ("" if line.endswith("\n") else " [no final newline]") for line in diff)
-                return (f"compared{sizes}\n" if sizes else "") + f"output differs at N={size}:\n{shown[:1500]}"
+                return (f"compared{sizes}\n" if sizes else "") + f"output differs at {name}={size}:\n{shown[:1500]}"
         return "output: identical" + sizes
 
-    def _profiles(self, version, command, folder, launch, edited) -> dict[str, tuple[Counter, Counter, float] | None]:
-        """Own cost and cost with everything it calls, by function, in each phase, from the profilers a runtime can start
-        through its environment. `edited` gives the file to change once the state is saved, or None when nothing is saved."""
+    def _system_profiler(self, version) -> tuple[str, ...]:
+        """A sampler for programs whose runtime has no profiler to start, if one works inside these runs. A distribution's
+        `perf` can be a script that wants the running kernel's exact version, so the installed programs are tried too."""
+        with self.preparing.setdefault("profiler", Lock()):
+            if self.profiler is None:
+                found = filter(None, (shutil.which("perf"), *map(str, sorted(Path("/usr/lib").glob("linux-tools*/perf"), reverse=True))))
+                self.profiler = next(((perf, *_SAMPLE) for perf in found if not self._run(
+                    shlex.join((perf, *_SAMPLE, "-o", "/dev/null", "true")), version, self._folder(), warm=False).rc), ())
+            return self.profiler
+
+    def _profiles(self, version, key, folder, launch, phase, edited) -> dict[str, tuple[Counter, Counter, float] | None]:
+        """Own cost and cost with everything it calls, by function, in each phase: from the profilers a runtime can start
+        through its environment, else from the system's. `edited` gives the file to change once the state is saved, or None
+        when nothing is saved."""
         def profile(phase, state, saved=None):
             place = state / "tmp/.profile"
             place.mkdir(parents=True)
             (place / "sitecustomize.py").write_text(
                 "import atexit,cProfile,os\np=cProfile.Profile()\n"
                 "atexit.register(lambda: (p.disable(), p.dump_stats(f'/tmp/.profile/{os.getpid()}.pstats')))\np.enable()\n")
-            usable = launch(state, profile=True, saved=saved).usable
-            phases[phase] = _profiled(place, (f"{self.project}/", "/tmp/")) if usable else None
+            places = f"{self.project}/", "/tmp/"
+            costs = None
+            # A user may lock only so much memory, so one of several samplers can be refused. It then runs nothing.
+            if any(launch(state, profile=sampler, saved=saved).usable for sampler in dict.fromkeys((self._system_profiler(version), ()))):
+                costs = _profiled(place, places)
+                if not costs[2] and (place / _SAMPLES).is_file():
+                    costs = _sampled(partial(self._run, version=version, state=state, env={"LC_ALL": "C"}), self.profiler[0], places)
+            phases[phase] = costs
             shutil.rmtree(place)
 
         name = edited()
         # The original meets every candidate, and its costs do not change.
-        key = version, command, name
+        key = version, key, name
         with self.preparing.setdefault(key, Lock()):
             if key not in self.costs:
                 state, phases = folder(), {}
-                profile("fresh", state)
+                profile(phase, state)
                 if name is not None:
                     # As in the timed runs, repeat and edit each start from the fresh state.
                     profile("repeated", folder(), saved=state)
@@ -547,8 +634,9 @@ class Lab:
         what they call their cost disappears in one phase and returns in another."""
         shared = [phase for phase in next(iter(versions.values()), ()) if any(phases[phase] for phases in versions.values())]
         spent = {name: [phases[phase][2] if phases[phase] else 0 for phase in shared] for name, phases in versions.items()}
-        # The first run in which a profiler sees any function: the original may have none, and neither may a fresh run.
-        basis, whole = next(((f"{name} {phase}", cost) for name, costs in spent.items() for phase, cost in zip(shared, costs) if cost), ("", 0))
+        # The first run with enough of the project's own time to share out: the original may have none, and neither may a fresh run.
+        basis, whole = next(((f"{name} {phase}", cost) for name, phases in versions.items() for phase, cost in zip(shared, spent[name])
+                             if phases[phase] and phases[phase][0].total() >= .01), ("", 0))
         if not whole:
             return [], ()
         # A version may move a function, so the same function is the one of that name, in order, in the same file.
@@ -630,6 +718,65 @@ def _profiled(folder: Path, places: tuple[str, ...]) -> tuple[Counter, Counter, 
     return own, total, duration if total else 0.0
 
 
+def _sampled(run: Callable[[str], Run], perf: str, places: tuple[str, ...]) -> tuple[Counter, Counter, float]:
+    """The same from a system profiler, in seconds of samples. Each moment was sampled twice: compiled code that keeps no
+    frame pointers has unwind tables, and code without tables keeps the pointers. The way that finds more callers is right."""
+    listed = run(shlex.join(("sh", "-c", f"{shlex.quote(perf)} script -i /tmp/.profile/{_SAMPLES} -F event,ip,sym,symoff,dso,srcline "
+                                         "--full-source-path | { c++filt || cat; }")))
+    ways, stack = {}, []
+    for line in listed.out.decode("utf-8", "replace").splitlines():
+        if frame := _FRAME.match(line):
+            stack.append([*frame.groups(""), ""])
+        elif "/call-graph=" in line:
+            ways.setdefault(line.strip(), []).append(stack := [])
+        elif line and stack:
+            stack[-1][-1] = line.strip()
+    stacks = max(ways.values(), key=lambda way: sum(map(len, way)), default=[])
+    # GNU addr2line misreads the file table of some Go programs. Their line table still has a row for where each function starts.
+    unread = {}
+    for stack in stacks:
+        for frame in stack:
+            at, _, offset, program, source = frame
+            frame[2] = f"{int(at, 16) - int(offset or '0', 16):x}"
+            if source.endswith(":0") and not source.startswith("?") and program.startswith(places):
+                unread.setdefault(program, set()).add(frame[2])
+    first = {}
+    for program, starts in unread.items():
+        path, rows = "", run(shlex.join(("sh", "-c", f"readelf -wL {shlex.quote(program)} | grep -E ':$|0x({'|'.join(starts)})\\b'")))
+        for row in rows.out.decode("utf-8", "replace").splitlines():
+            if row.endswith(":"):
+                path = row
+            elif location := re.search(r"\s(\d+)\s+0x([0-9a-f]+)\b", row):
+                first.setdefault((program, location[2]), f"{path}{location[1]}")
+
+    def owner(_, name, start, program, source):
+        place = _PLACE.match(first.get((program, start), source))
+        path, line = (os.path.normpath(place[1]), int(place[2])) if place else ("" if program in read else program, 0)
+        return path, line, name
+
+    # Only a program without debug information is named in place of its sources.
+    read = {frame[3] for stack in stacks for frame in stack if _PLACE.match(first.get((frame[3], frame[2]), frame[4]))}
+    owners = [[found for frame in stack if (found := owner(*frame))[0].startswith(places)] for stack in stacks]
+    lines = {}
+    for path, line, name in (found for stack in owners for found in stack):
+        lines[path, name] = min(filter(None, (line, lines.get((path, name)))), default=0)  # a compiler gives its own code line 0
+    # Keep overloads distinct when locating them. Shorten only symbols that would lose their name in the table.
+    sites = {}
+    for key, line in lines.items():
+        path, name = key
+        if len(name) > 60:
+            while (plain := _ARGUMENTS.sub("", name)) != name:
+                name = plain
+            name = name.rpartition(" ")[2].rpartition("/")[2] or key[1]
+        sites[key] = path, line, name
+    own, total = Counter(), Counter()
+    for stack in filter(None, owners):
+        named = dict.fromkeys(sites[path, name] for path, _, name in stack)
+        total.update(dict.fromkeys(named, _SAMPLE_SECONDS))
+        own[next(iter(named))] += _SAMPLE_SECONDS
+    return own, total, own.total()
+
+
 def _difference(versions: Sequence[_Version], pair: Sequence[Run]) -> tuple[bytes, bytes] | None:
     """Compare the private commit ids at equal widths, without consuming adjacent result bytes."""
     before, after = pair[0].out, pair[1].out
@@ -654,7 +801,7 @@ def _settle(versions, phase, lanes) -> _Phase:
     # Exact two-sided sign intervals, allowing for repeated looks. For independent pairs
     # sum(2 * sum(comb(n,i) for i in range(cut+1)) / 2**n) over these looks is 0.0098.
     cuts = {8: 0, 16: 1, 20: 2, 24: 3, 28: 4, 32: 6, 36: 6, 40: 7}
-    pairs, changed, end, verdict = [], 0, time.monotonic() + SETTLE_SECONDS, "not settled"
+    pairs, changed, end, verdict, low = [], 0, time.monotonic() + SETTLE_SECONDS, "not settled", 0.0
     with ThreadPoolExecutor(sum(map(len, lanes))) as pool:
         # Pairs count only once a look is reached, so the time limit may stop at a look but not just short of one.
         while verdict == "not settled" and len(pairs) < 40 and time.monotonic() < end + (len(pairs) not in cuts) * SETTLE_SECONDS:
@@ -663,17 +810,22 @@ def _settle(versions, phase, lanes) -> _Phase:
                 for name, row in zip(("before", "after"), rows):
                     if not row.usable:
                         return _Phase(f"{phase}: {name} exit {row.rc}: {row.tail[-500:]}")
-                if len(rows) == 1:
-                    return _Phase(f"{phase}: {rows[0].cpu * 1000:.1f} ms CPU", 1.0, rows[0].cpu * 1000)
-                pairs.append([row.cpu for row in rows])
-                changed += _difference(versions, rows) is not None
+                changed += len(rows) > 1 and _difference(versions, rows) is not None
+                pairs.append([replace(row, out=b"", err=b"") for row in rows])
+            if len(versions) == 1:
+                break
             if (cut := cuts.get(len(pairs))) is not None:
-                ranked = sorted(math.log(after / before) for before, after in pairs)
+                ranked = sorted(math.log(after.cpu / before.cpu) for before, after in pairs)
                 low, high = ranked[cut], ranked[-1 - cut]
                 verdict = ("slower" if low > MARGIN else "faster" if high < -MARGIN
                            else "same" if low > -MARGIN and high < MARGIN else verdict)
-    ratio = median(after / before for before, after in pairs)
-    before, after = (median(costs) * 1000 for costs in zip(*pairs))
-    return _Phase(f"{phase}: {before:.1f} -> {after:.1f} ms CPU, {ratio:.2f}x, {verdict} ({len(pairs)} pairs)"
+    cost, elapsed, wrote = ([median(getattr(row, name) for row in side) for side in zip(*pairs)] for name in ("cpu", "seconds", "wrote"))
+    ratio = median(rows[-1].cpu / rows[0].cpu for rows in pairs)
+    return _Phase(f"{phase}: {_shown(cost, 1000, 1)} ms CPU" + (f", {ratio:.2f}x, {verdict} ({len(pairs)} pairs)" if len(versions) > 1 else "")
+                  + f", {_shown(elapsed, 1000)} ms elapsed" + (f", writes {_shown(wrote, 1e-3)} KB" if max(wrote) >= 1000 else "")
                   + (f", prints a different result in {changed}" if changed else ""),
-                  ratio if verdict in ("slower", "faster") else 1.0, after)
+                  ratio, math.exp(low), cost[-1] * 1000, tuple(wrote))
+
+
+def _shown(values: Sequence[float], scale: float, digits: int = 0) -> str:
+    return " -> ".join(f"{value * scale:,.{digits}f}" for value in values)

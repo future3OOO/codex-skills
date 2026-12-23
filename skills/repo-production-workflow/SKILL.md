@@ -23,7 +23,7 @@ to wait on or poll.
 
 - `["begin", "--slug", "<task>"]` tries the fast path first on a fresh task.
   For a clean checkout and a nonempty request, it generates and verifies edits
-  in a private checkout. The original and each candidate run the repository's check and are compared for output and CPU time.
+  in a private checkout. The original and each candidate run the repository's check and are compared for output, CPU time, elapsed time and bytes written.
   On success, `nextAction` is `complete`. Stop there. No workflow pass is created.
   `resolve` means the edits are applied but `open` lists what they leave unfinished:
   fix that in the checkout, run the repository's check and stop.

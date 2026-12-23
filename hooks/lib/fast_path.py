@@ -69,9 +69,9 @@ _OPENER = re.compile(r"<{3,}[ \t]*(?:FILE|RANGE|SEARCH|REPLACE|CREATE|DELETE|DRI
 
 _RUN_GUIDE = (
     "`RUN: command` performs the changed operation once, through its real public entry point, and prints its result. "
-    "The engine runs it on the original and on the change, compares the output and measures CPU time, growth, repeated runs, "
-    "a one-file edit and a repeat after it. Never name the repository's check here. Use one command from the checkout root, "
-    "quoted as for a shell but without pipes, redirects, `&&`, variables or network. Output must be "
+    "The engine runs it on the original and on the change, compares the output and measures CPU time, elapsed time, bytes "
+    "written, growth, repeated runs, a one-file edit and a repeat after it. Never name the repository's check here. Use one command "
+    "from the checkout root, quoted as for a shell but without pipes, redirects, `&&`, variables or network. Output must be "
     "deterministic and real, never a timing. Work on this checkout's own files where the operation reads files, leave the state it "
     "saves in place under /tmp, and pass every option that turns off a step the change does not touch: a command over two "
     "seconds is too slow to compare.\n"
@@ -101,8 +101,8 @@ _WORK_INSTRUCTIONS = (
     "Several blocks for one file may follow a single `<<<FILE` line, each with its own `<<<END`. Use `<<<CREATE` and the content "
     "for a new file, and `<<<DELETE` for a deleted one.\n"
     "Fix dominant measured costs at source, including owners the request does not name. A smaller win never excuses leaving the "
-    "dominant cost. A repeated run, or a run after a one-line edit, that costs nearly as much as a fresh one is redoing work it "
-    "already had. Replace and consolidate in place. Delete duplication, obsolete code and needless branches. No parallel "
+    "dominant cost. A repeated run, or a run after a one-line edit, that costs or writes nearly as much as a fresh one is redoing "
+    "work it already had. Replace and consolidate in place. Delete duplication, obsolete code and needless branches. No parallel "
     "paths, flags, wrappers or speculative state. Edit only existing tests the change directly breaks, and add none.\n"
 )
 
@@ -113,12 +113,13 @@ _WRITER_DIRECTIVE = (
 
 _DRIVER_DIRECTIVE = (
     "After the edits, give the engine one command to compare. " + _RUN_GUIDE +
-    "If no existing command does this, add a driver in the repository's language, built the way the check builds code and with "
-    "the variables the check sets:\n"
+    "If no existing command does this, add a driver in the repository's language, built the way the check builds code, but "
+    "optimised, with debug information and names kept, and with the variables the check sets:\n"
     "<<<DRIVER new/relative/path\nsource\n<<<END\nBUILD: command\nRUN: command\n"
-    "It reads a size from 1 to millions in environment variable N, makes realistic input of that size (for an operation on project "
-    "files, a request of that size), performs the operation once and prints a summary of the result, then prints the results of "
-    "small boundary inputs whose behavior must not change. "
+    "It reads two sizes from 1 to millions, environment variables N, how many separate cases of the changed behavior its input has, "
+    "and M, how large each case is. The engine grows each alone, with the other at 1. It makes realistic input of those sizes (for an "
+    "operation on project files, a request of those sizes), performs the operation once and prints a summary of the result, then "
+    "prints the results of small boundary inputs whose behavior must not change. "
     "No repetition, assertions, mocks or caches. Omit BUILD if nothing needs building.\n"
 )
 
@@ -1158,17 +1159,15 @@ def run_fast_path(
                     raise Unmeasured("this is the repository's check, whose cost says nothing about the change")
                 return lab.measure(operation, trees)
             except (Unmeasured, OSError, ValueError, subprocess.SubprocessError) as exc:
-                return Report(f"RUN: {operation.run}\nnot measured: {exc}", measured=False)
+                return Report(f"RUN: {operation.run}\nnot measured: {exc}", measured=False, phases=getattr(exc, "failures", ()))
 
-        def assess(files, draft: str | None = None):
+        def assess(files):
             """Check, gate and measure the scratch checkout against the original."""
             tree = compute_worktree_sha(root)
             if not tree:
                 raise FastPathError("the candidate tree could not be written")
             checked = pool.submit(lab.check, tree, command) if command else None
             compared = pool.submit(measure, operation, head, tree)
-            if draft:
-                revision = pool.submit(measure, operation, draft, tree) if operation and draft != head else compared
             try:
                 gate = quality_gate(tree)
             except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:
@@ -1176,8 +1175,6 @@ def run_fast_path(
             check = checked.result() if checked else None
             failed = check and check.rc and not original.rc
             broken = _syntax_error(root, files, lab, tree) or (f"{command}: exit {check.rc}\n{check.tail}" if failed else "")
-            if draft:
-                result["reviewMeasurement"] = revision.result().text
             return Candidate(tree, check, broken, gate, compared.result())
 
         try:
@@ -1214,6 +1211,7 @@ def run_fast_path(
             supplied = {"environment": original.environment} if original else {}
             operation = located.operation if baseline.measured else written.operation and replace(written.operation, **supplied)
             best = first = assess(files)
+            result["draftMeasurement"] = first.report.text
 
             stage = "review"
             spans = []
@@ -1233,19 +1231,19 @@ def run_fast_path(
                     operation = replace(recovered, **supplied)
                 if changed:
                     defects = reply.notes.get("DEFECT", ())
-                    second = assess((*files, *changed), draft=None if defects else first.tree)
+                    second = assess((*files, *changed))
                     result.update(reviewStatus="dropped: it breaks the check" if second.broken else "repaired",
                                   defects=list(defects))
                     best = first if second.broken else second
                 if recovered and best is first:
                     best = replace(first, report=measure(operation, head, first.tree))
                 unmet = reply.notes.get("OPEN", [])
-                # The review has judged the slowdowns it was shown.
-                accepted = {phase.text.partition(":")[0]: phase.ratio * 1.25 for phase in first.report.slower}
+                # The review has judged what it was shown.
+                judged = first.report.phases
             except (FastPathError, PatchError) as exc:
-                result["reviewStatus"], unmet, accepted = f"failed: {exc}"[:300], ["the change was not reviewed"], {}
-            if slower := [phase.text for phase in best.report.slower if phase.ratio > accepted.get(phase.text.partition(":")[0], 1)]:
-                unmet = [*unmet, "slower than the original, which the request must need or the code must fix: " + "; ".join(slower)]
+                result["reviewStatus"], unmet, judged = f"failed: {exc}"[:300], ["the change was not reviewed"], ()
+            if slower := [phase.text for phase in best.report.phases if phase.worse(judged)]:
+                unmet = [*unmet, "worse than the original, which the request must need or the code must fix: " + "; ".join(slower)]
             if best.check and best.check.rc and not best.broken:
                 unmet = [*unmet, f"{command} exits {original.rc} on the original and {best.check.rc} on the result, "
                                 f"so it did not verify the change:\n{best.check.tail[-1500:]}"]

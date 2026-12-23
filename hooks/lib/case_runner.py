@@ -451,6 +451,10 @@ _CPU_SUPERVISOR = '''import _signal as signal,ctypes,os,sys,time
 if ctypes.CDLL(None,use_errno=True).prctl(36,1,0,0,0):
     raise OSError(ctypes.get_errno(),"cannot supervise case descendants")
 ctrl=int(sys.argv[1]);share=int(sys.argv[2]);over=0;session=sys.argv[3]
+def written():
+    with open("/proc/self/io") as f: io=dict(line.split() for line in f)
+    return int(io["syscw:"]),int(io["wchar:"])
+setup=written();began=time.monotonic()
 pid=os.fork()
 if pid==0:
     os.close(ctrl)
@@ -519,10 +523,10 @@ while True:
     peak=max(peak,usage.ru_maxrss*1024)
     blocks+=usage.ru_oublock
     if child==pid: status=os.waitstatus_to_exitcode(result)
+elapsed=time.monotonic()-began
 signal.setitimer(signal.ITIMER_REAL,0)
-with open("/proc/self/io") as f:
-    io=dict(line.split() for line in f)
-os.write(ctrl,b"[%r,%d,%d,%d,%s,%s]\\n"%(cpu,over,peak,blocks*512,io["syscw:"].encode(),io["wchar:"].encode()))
+writes,size=map(int.__sub__,written(),setup)
+os.write(ctrl,b"[%r,%d,%d,%d,%d,%d,%r]\\n"%(cpu,over,peak,blocks*512,writes,size,elapsed))
 os.close(ctrl)
 if status<0:
     if status!=-signal.SIGKILL: signal.signal(-status,signal.SIG_DFL)
@@ -531,7 +535,7 @@ sys.exit(status)
 '''
 
 
-_METRICS = ("cpuSeconds", "over", "peakBytes", "blockWriteBytes", "writes", "writeBytes")
+_METRICS = ("cpuSeconds", "over", "peakBytes", "blockWriteBytes", "writes", "writeBytes", "elapsedSeconds")
 
 
 def usage_fields(lines):
