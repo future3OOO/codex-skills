@@ -35,7 +35,7 @@ from hooks.lib.runtime_compare import Lab, Operation, Report, Run, Unmeasured, e
 from hooks.lib.structured_patch import PatchError, apply_blocks, compute_worktree_sha
 
 CALL_SECONDS = 1800
-_NOTE_RE = re.compile(r"(CHECK|BUILD|RUN|DEFECT|OPEN):\s*`?(\S.*?)`?")
+_NOTE_RE = re.compile(r"(CHECK|BUILD|RUN|DEFECT|OPEN|REMAINING):\s*`?(\S.*)")
 _RANGE_RE = re.compile(
     r"^(?:[-*+][ \t]+)?`?((?!\s)[^`:\x00-\x1f]+(?<!\s)):L?(\d+)(?:-L?(\d+))?`?(?:[ \t]*(?:#.*|\(.*\)))?$"
 )
@@ -133,10 +133,12 @@ _REVIEWER_DIRECTIVE = (
     "changes at boundaries, delimiters, characters, whitespace, empty input, errors, state transitions and teardown, and for "
     "requirements the change misses. The results below are facts: decide for each output difference whether the task asked for "
     "it, and remove regressions and dominant costs at source. Delete new tests, duplication and obsolete code.\n"
-    "Reply CLEAN only if nothing is worth changing and no measured phase still redoes work it already had. Otherwise reply with "
+    "Reply CLEAN only if nothing is worth changing and no measured phase still redoes avoidable work. Otherwise reply with "
     "edits against the CURRENT candidate, after one `DEFECT: input, wrong result, cause` line for each real defect they fix. "
     "They are applied if the check passes, so give up measured speed only to fix a defect. Write `OPEN: requirement, reason` only "
-    "for a task requirement the change misses and you cannot fix from what is shown, never for a remaining cost.\n"
+    "for a task requirement the change misses and you cannot fix from what is shown. Answer every REPEATED or GROWS row, "
+    "even with CLEAN: remove the work or write one `REMAINING: function, count, reason it cannot be avoided` line per row, "
+    "copying the function's path:line and name and giving the marked counts.\n"
 )
 
 
@@ -649,7 +651,8 @@ def parse_reply(text: str) -> Reply:
                 continue
             ranges.append((path, min(first, last), max(first, last)))
         elif match := _NOTE_RE.fullmatch(line):
-            notes.setdefault(match[1], []).append(match[2])
+            value = match[2]
+            notes.setdefault(match[1], []).append(value[:-1] if len(value) > 1 and value.endswith("`") else value)
     run, build = notes.get("RUN"), notes.get("BUILD", [""])
     return Reply(tuple(blocks), tuple(ranges), notes, Operation(run[0], build[0], drivers) if run else None)
 
@@ -1109,7 +1112,8 @@ def run_fast_path(
     root, project = Path(repo_root).resolve(strict=True), Path(project_root).resolve(strict=True)
     task_section, head = f"=== TASK ===\n{task.strip()}\n\n", _head_tree(root)
     calls: list[dict[str, object]] = []
-    result: dict[str, object] = {"calls": calls, "reviewStatus": "not reached"}
+    remaining = []
+    result: dict[str, object] = {"calls": calls, "reviewStatus": "not reached", "remaining": remaining}
     stage = "selector"
 
     with ExitStack() as cleanup:
@@ -1127,6 +1131,8 @@ def run_fast_path(
             if call.rc:
                 raise FastPathError(f"{name} failed with rc={call.rc}: {call.stderr}")
             reply = parse_reply(call.reply)
+            if name in ("reviewer", "reviewer_blocks"):
+                remaining.extend(reply.notes.get("REMAINING", ()))
             if name != "selector" and (reply.blocks or cause):
                 calls[-1].update(rangeBlocks=sum("\n<<<RANGE " in block for block in reply.blocks),
                                  searchBlocks=sum("\n<<<SEARCH" in block for block in reply.blocks))
@@ -1255,6 +1261,14 @@ def run_fast_path(
                 judged = first.report.phases
             except (FastPathError, PatchError) as exc:
                 result["reviewStatus"], unmet, judged = f"failed: {exc}"[:300], ["the change was not reviewed"], ()
+            # The review's own edits can move a function it answered for to another line.
+            answers = [re.sub(r":\d+ ", " ", answer, count=1) for answer in remaining]
+            for label, mark in best.report.marks:
+                named = re.sub(r":\d+ ", " ", label, count=1) + ","
+                if answer := next((answer for answer in answers if answer.startswith(named)), None):
+                    answers.remove(answer)
+                else:
+                    remaining.append(mark)
             if slower := [phase.text for phase in best.report.phases if phase.worse(judged)]:
                 unmet = [*unmet, "worse than the original, which the request must need or the code must fix: " + "; ".join(slower)]
             if best.check and best.check.rc and not best.broken:

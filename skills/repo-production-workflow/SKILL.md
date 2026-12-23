@@ -130,7 +130,9 @@ a repair that could not be applied, a look's open question, which an edit or a
 ### 7. Completion
 
 A fast completion reports the applied tree, measurements and model usage directly. It creates
-no ledger or probe folder and needs no follow-up call. For the normal pass,
+no ledger or probe folder and needs no follow-up call. In your final reply, give the before
+and after numbers for every `EDITED` function in `measurement` and every entry of `remaining`.
+These are for reporting, not a reason to edit anything. For the normal pass,
 completion is a state, with no call left: every probe passes, the
 gate passes, no finding is open, and the code and folder are exactly those the final
 advisor's second look judged clean, those its applied repair left, or those on which the lead's

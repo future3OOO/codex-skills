@@ -418,7 +418,9 @@ def _try_begin_fast(identity: RepoIdentity, args: argparse.Namespace, intent: st
             return {**result, "nextAction": "resolve", "next": "Fast path applied the edits. Resolve these in the checkout, run "
                     "the repository's check, then stop: " + "; ".join(unmet)}
         return {**result, "nextAction": "complete",
-                "next": "Fast path applied the verified edits and passed the quality gate. No further workflow call is needed."}
+                "next": "Fast path applied the verified edits and passed the quality gate. No further workflow call is needed. "
+                        "In your final reply give the before and after numbers for every EDITED function in measurement and "
+                        "every entry of remaining. These are for reporting, not a reason to edit anything."}
     return result
 
 
