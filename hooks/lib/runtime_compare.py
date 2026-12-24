@@ -179,6 +179,65 @@ class Report:
     measured: bool = True
     phases: tuple[_Phase, ...] = ()
     marks: tuple[tuple[str, str], ...] = ()
+    outputs: tuple[bytes, bytes] | None = None
+
+    def review_difference(self, review: Report) -> str:
+        """Output the draft preserved and the review changed, excluding variation in the original."""
+        if not self.outputs or not review.outputs:
+            return ""
+        before, draft = self.outputs
+        repeated, after = review.outputs
+        if after == before or after == draft or after == repeated:
+            return ""
+
+        normalized = {}
+        mask = re.compile(r"\b[0-9a-fA-F]{12,}\b|\d+").sub
+
+        def lines(data):
+            result = data.decode("utf-8", "backslashreplace").splitlines()
+            for index, line in enumerate(result):
+                value = normalized.get(line)
+                if value is None:
+                    normalized[line] = value = mask("#", line)
+                result[index] = value
+            return result
+
+        original = lines(before)
+        reviewed = lines(after)
+        if reviewed == original:
+            return ""
+
+        def changes(other):
+            for tag, start, end, left, right in difflib.SequenceMatcher(None, original, other, autojunk=False).get_opcodes():
+                if tag != "equal":
+                    yield start, end, left, right
+
+        excluded = set()
+        for data in (draft, repeated) if draft != repeated else (draft,):
+            if data == before:
+                continue
+            other = lines(data)
+            if other == reviewed:
+                return ""
+            if other != original:
+                for start, end, _, _ in changes(other):
+                    excluded.update(range(start, max(start + 1, end)))
+
+        count, examples = 0, []
+        for start, end, left, right in changes(reviewed):
+            previous = count
+            for index in range(start, max(start + 1, end)):
+                if index not in excluded:
+                    count += 1
+                    if index < end and len(examples) < 8:
+                        examples.append("    original and candidate: " + original[index][:212])
+            if count != previous:
+                for index in range(left, min(right, left + 8 - len(examples))):
+                    examples.append("    yours: " + reviewed[index][:229])
+        if not count:
+            return ""
+        return (f"- {count} lines of output that the original and the candidate both print, and yours does not "
+                "(digits shown as #):\n" + "\n".join(examples))
 
 
 class _Profiles(dict):
@@ -638,12 +697,16 @@ class Lab:
                     lambda state=stateful and not failed and axis == "N": (reads.result()[1] or [""])[0] if state else None)
                     for name, version, row in zip(names, versions, rows[size]) if row.usable})
             saves = [pool.submit(phase) for phase in ((repeated, edited) if stateful and not failed else ())]
+            outputs = None
+            if len(trees) == 2 and not failed:
+                difference = _difference(versions, initial)
+                outputs = difference or (initial[0].out, initial[0].out)
             for phase, axis, size, rows in views:
                 if size > 1:
                     lines.append(f"{phase}, {axis}={size}: " + ", ".join(f"{name} {last.cpu / row.cpu:.1f}x the CPU for 4x {axis}" for name, row, last
                                                                          in zip(names, rows[size // 4], rows[size])))
-                if len(trees) == 2 and not failed and (axis == "N" or not _difference(versions, initial)):
-                    lines.append(self._output(versions, axis, rows, names, fresh))
+                if outputs and (axis == "N" or not difference):
+                    lines.append(self._output(versions, axis, rows, names, fresh, difference))
             first, *others = [phase.result() for phase in settled] or [_Phase("")]
             results = [first]
             for phase in (phase for future in saves for phase in future.result()):
@@ -688,7 +751,7 @@ class Lab:
                 lines.insert(after_phases, "worse than the original: " + "; ".join(worse))
             if reasons:
                 lines.append("calls not counted: " + "; ".join(reasons))
-        return Report("\n".join(lines), tuple(sites), not failed, (*results, *failures), tuple(marks))
+        return Report("\n".join(lines), tuple(sites), not failed, (*results, *failures), tuple(marks), outputs)
 
     def _append(self, version: _Version, state: Path, name: str, seed: Path | None = None) -> None:
         """Add a line to one file in this state, keeping its mode."""
@@ -714,11 +777,11 @@ class Lab:
         with target.open("ab") as stream:
             stream.write(b"\n")
 
-    def _output(self, versions, name, rows, names, fresh) -> str:
+    def _output(self, versions, name, rows, names, fresh, initial_difference) -> str:
         """The first size at which the two versions print different results, or the sizes at which they agree."""
         sizes = f" at {name}={', '.join(map(str, rows))}" if len(rows) > 1 else ""
         for size, pair in rows.items():
-            if difference := _difference(versions, pair):
+            if difference := initial_difference if size == 1 else _difference(versions, pair):
                 before, after = difference
                 repeat = fresh(versions[0], {name: str(size)})
                 if not repeat.usable or repeat.out != before:

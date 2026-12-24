@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The fast path: three tool-less model turns around an engine that builds, checks, compares and measures.
+"""The fast path: tool-less model turns around an engine that builds, checks, compares and measures.
 
 1. Locate gets the outline and, when available, source and the named check's build recipe. It names the ranges, check
    and an existing command or a driver. The engine measures the original, allowing one correction to the driver.
@@ -7,9 +7,10 @@
    driver. The engine runs the check, the quality gate and the original-against-candidate comparison.
 3. The Reviewer gets those results as facts and returns CLEAN or a patch, which is judged the same way.
 
-Models state intent and code. They never set a limit, and nothing they write can discard a patch: a tree is broken only
-when the original passes the repository's check and it does not, or when it does not parse. The review's patch replaces
-the Writer's unless it is broken; findings and slowdowns go to the caller, who falls back only when no tree works.
+A tree is broken when it does not parse or fails a check the original passes. A working review replaces the draft.
+If it changes output the draft preserved without naming a defect, the Reviewer gets one chance to account for the
+change or restore the output. Otherwise the working draft wins, or the working review with an open finding if the
+draft is broken. Findings and slowdowns go to the caller, who falls back only when no tree works.
 """
 from __future__ import annotations
 
@@ -68,13 +69,14 @@ _DECL = re.compile(
 _OPENER = re.compile(r"<{3,}[ \t]*(?:FILE|RANGE|SEARCH|REPLACE|CREATE|DELETE|DRIVER)\b")
 
 _RUN_GUIDE = (
-    "`RUN: command` performs the changed operation once, through its real public entry point, and prints its result. "
+    "`RUN: command` performs the changed operation once, through its real public entry point, and prints its whole result "
+    "in the most complete output format it has. Use no option that shortens, limits or summarises it, and no digest. "
     "The engine runs it on the original and on the change, compares the output and measures CPU time, elapsed time, bytes "
     "written, growth, repeated runs, a one-file edit and a repeat after it. Never name the repository's check here. Use one command "
     "from the checkout root, quoted as for a shell but without pipes, redirects, `&&`, variables or network. Output must be "
     "deterministic and real, never a timing. Work on this checkout's own files where the operation reads files, leave the state it "
-    "saves in place under /tmp, and pass every option that turns off a step the change does not touch: a command over two "
-    "seconds is too slow to compare.\n"
+    "saves in place under /tmp, and pass every option that turns off a step the change does not touch without losing any "
+    "part of the result: a command over two seconds is too slow to compare.\n"
 )
 
 _LOCATE_INSTRUCTIONS = (
@@ -120,8 +122,9 @@ _DRIVER_DIRECTIVE = (
     "<<<DRIVER new/relative/path\nsource\n<<<END\nBUILD: command\nRUN: command\n"
     "It reads two sizes from 1 to millions, environment variables N, how many separate cases of the changed behavior its input has, "
     "and M, how large each case is. The engine grows each alone, with the other at 1. It makes realistic input of those sizes (for an "
-    "operation on project files, a request of those sizes), performs the operation once and prints a summary of the result, then "
-    "prints the results of small boundary inputs whose behavior must not change. "
+    "operation on project files, a request of those sizes), performs the operation once and prints the whole result when "
+    "N and M are both 1; at larger sizes a digest of it is enough. Then always print in full the results of small boundary "
+    "inputs whose behavior must not change. "
     "No repetition, assertions, mocks or caches. Omit BUILD if nothing needs building.\n"
 )
 
@@ -1324,24 +1327,70 @@ def run_fast_path(
             context += _hotspot_source(root, sites, 1500, spans, shown=spans)
             unmeasured = not first.report.measured
             try:
+                reviewer = role("review", review_model or model, review_effort, instructions)
+                shown = _shown_files(root, spans)
                 reply, changed = edit(
-                    role("review", review_model or model, review_effort, instructions), "reviewer", "call3",
+                    reviewer, "reviewer", "call3",
                     f"{task_section}{_REVIEWER_DIRECTIVE}{_RECOVERY_DIRECTIVE if unmeasured else ''}\n{facts if unmeasured else ''}"
                     f"{_check_text(project, command, original, first.check, recipe=unmeasured)}{gate}"
                     f"{_operation_text(operation) if unmeasured else ''}=== ORIGINAL (before) AND CANDIDATE (after), MEASURED ===\n{first.report.text}\n\n{context}",
-                    _shown_files(root, spans))
+                    shown)
                 result["reviewStatus"] = "clean"
                 if recovered := unmeasured and reply.operation:
                     operation = replace(recovered, **supplied)
+                unmet = reply.notes.get("OPEN", [])
                 if changed:
-                    defects = reply.notes.get("DEFECT", ())
+                    defects = list(reply.notes.get("DEFECT", ()))
                     second = assess((*files, *changed))
                     result.update(reviewStatus="dropped: it breaks the check" if second.broken else "repaired",
-                                  defects=list(defects))
+                                  defects=defects)
                     best = first if second.broken else second
+                    if not second.broken and not defects and (difference := first.report.review_difference(second.report)):
+                        question = (
+                            f"Your edits pass the check, and they change this:\n{difference}\n"
+                            "Did the task ask for this difference, or does it correct a wrong result? If so, write one "
+                            "`DEFECT: input, wrong result, cause` line for it and nothing else: your edits then stand as "
+                            "they are. If not, send your complete edits again against the same CURRENT candidate, changed "
+                            "only as far as needed to restore that output. They replace your earlier reply.\n"
+                        )
+                        accepted = False
+                        prior_calls = len(calls)
+                        try:
+                            answer = ask(reviewer, "reviewer", "call4", question, difference)
+                            defects.extend(answer.notes.get("DEFECT", ()))
+                            if answer.blocks:
+                                git = ["git", "-C", str(root), "--literal-pathspecs"]
+                                kept = subprocess.check_output(
+                                    [*git, "ls-tree", "-r", "--name-only", "-z", first.tree, "--", *changed])
+                                restore = set(os.fsdecode(kept).split("\0"))
+                                for path in changed:
+                                    if path not in restore:
+                                        (root / path).unlink(missing_ok=True)
+                                if kept:
+                                    subprocess.run([*git, "restore", "--worktree", f"--source={first.tree}",
+                                                    "--pathspec-from-file=-", "--pathspec-file-nul"],
+                                                   input=kept, check=True, capture_output=True)
+                                applied = apply_blocks(root, answer.blocks, shown)
+                                calls[-1]["snappedBlocks"] = applied.snapped
+                                revised = assess((*files, *applied.files))
+                                if not revised.broken and (defects or (
+                                        revised.report.outputs and not first.report.review_difference(revised.report))):
+                                    best, accepted = revised, True
+                            elif defects:
+                                accepted = True
+                        except (FastPathError, PatchError, OSError, subprocess.SubprocessError) as exc:
+                            if len(calls) == prior_calls:
+                                calls.append({"name": "reviewer", "call": "call4", "cause": difference[:300],
+                                              "wallS": 0, **dict.fromkeys(_USAGE_KEYS, 0)})
+                            calls[-1]["editError"] = str(exc)[:300]
+                        if not accepted:
+                            if first.broken:
+                                unmet = [*unmet, f"review changed output without accounting for it:\n{difference}"]
+                            else:
+                                best = first
+                                result["reviewStatus"] = "dropped: unexplained output change"
                 if recovered and best is first:
                     best = replace(first, report=measure(operation, head, first.tree))
-                unmet = reply.notes.get("OPEN", [])
                 # The review has judged what it was shown.
                 judged = first.report.phases
             except (FastPathError, PatchError) as exc:
