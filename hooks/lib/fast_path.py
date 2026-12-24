@@ -853,6 +853,23 @@ def _repository_sites(root: Path, report: Report) -> list[tuple[str, int]]:
     return [(rel, line) for rel, line in report.sites if _safe_rel_path(rel) == rel and (root / rel).is_file()]
 
 
+def _check_sites(project: Path, lab: Lab, tree: str, check: Run) -> list[tuple[str, int]]:
+    sites = {}
+    prefix = f"{project}/"
+    location = re.compile(r"""(?<![^\s('"`])(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"'`:]+)):([0-9]+)\b""")
+    for output in (check.out, check.err):
+        for match in location.finditer(output.decode("utf-8", "replace")):
+            path = match[1] or match[2] or match[3]
+            rel = _safe_rel_path(path.removeprefix(prefix))
+            number = match[4].lstrip("0")
+            if rel and number and len(number) <= 19:
+                sites[rel, int(number)] = None
+    if not sites:
+        return []
+    tracked = set(lab._files(tree, list(dict.fromkeys(rel for rel, _ in sites))))
+    return [site for site in sites if site[0] in tracked]
+
+
 def _shown_files(root: Path, spans: Sequence[tuple[str, int, int]]) -> dict[str, bytes]:
     return {rel: (root / rel).read_bytes() for rel in {rel for rel, _, _ in spans}}
 
@@ -1301,7 +1318,10 @@ def run_fast_path(
             spans = []
             gate = f"=== QUALITY GATE FINDINGS ===\n{first.gate}\n\n" if first.gate else ""
             context = build_review_context(root, files, covered=spans)
-            context += _hotspot_source(root, _repository_sites(root, first.report), 1500, spans, shown=spans)
+            sites = _repository_sites(root, first.report)
+            if first.check and first.check.rc and not original.rc:
+                sites[:0] = _check_sites(project, lab, first.tree, first.check)
+            context += _hotspot_source(root, sites, 1500, spans, shown=spans)
             unmeasured = not first.report.measured
             try:
                 reply, changed = edit(
