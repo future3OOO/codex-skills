@@ -106,7 +106,9 @@ _WORK_INSTRUCTIONS = (
     "dominant cost. Judge each EDITED function's work independently of whole-command CPU, however small its share: select, index "
     "or reuse before computing when calls inside grow with stored or unrelated data instead of the result. "
     "A repeated run, or a run after a one-line edit, that costs or writes nearly as much as a fresh one is redoing "
-    "work it already had. Replace and consolidate in place. Delete duplication, obsolete code and needless branches. No parallel "
+    "work it already had. Work saved in shared code is saved for every caller, mode and option whose result stays the same. "
+    "Never make it depend on what the measured command happens to pass. "
+    "Replace and consolidate in place. Delete duplication, obsolete code and needless branches. No parallel "
     "paths, flags, wrappers or speculative state. Edit only existing tests the change directly breaks, and add none.\n"
 )
 
