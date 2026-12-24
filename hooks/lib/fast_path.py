@@ -117,14 +117,14 @@ _WRITER_DIRECTIVE = (
 
 _DRIVER_DIRECTIVE = (
     "If no existing command does this, add a driver in the repository's language. Keep the check's build settings and "
-    "variables even if you cannot use its build script as is. Optimise but never minify; keep names and provide a source "
+    "variables, but never use its build script if it writes no source map. Optimise but never minify; keep names and provide a source "
     "map or debug information naming the project's own files:\n"
     "<<<DRIVER new/relative/path\nsource\n<<<END\nBUILD: command\nRUN: command\n"
     "It reads two sizes from 1 to millions, environment variables N, how many separate cases of the changed behavior its input has, "
     "and M, how large each case is. The engine grows each alone, with the other at 1. It makes realistic input of those sizes (for an "
     "operation on project files, a request of those sizes), performs the operation once and prints the whole result when "
     "N and M are both 1; at larger sizes a digest of it is enough. Then always print in full the results of small boundary "
-    "inputs whose behavior must not change. "
+    "inputs whose behavior must not change. The driver exits 0 even when the original raises an error, which it prints. "
     "No repetition, assertions, mocks or caches. Omit BUILD if nothing needs building.\n"
 )
 
@@ -809,7 +809,7 @@ def _source_spans(root: Path, rel: str, intervals, limit: int, chunks: list[str]
             hits = [i for i, line in enumerate(lines, 1) if pat.search(line)]
             if 2 <= len(hits) <= 12:
                 intervals.extend(zip(hits, hits))
-        intervals = _parse_enclosing_spans(rel, src, intervals, size)
+        intervals = _parse_enclosing_spans(rel, src, intervals, size, exclude if mode == "hotspot" else None)
 
     merged = []
     for first, last in sorted(intervals):
@@ -1059,7 +1059,7 @@ def make_codex_runner(*, model: str = "gpt-6.3-astra", effort: str = "low", inst
 
 
 def _parse_enclosing_spans(rel: str, src: str, intervals: Sequence[tuple[int, int]],
-                           nlines: int) -> list[tuple[int, int]]:
+                           nlines: int, shown=None) -> list[tuple[int, int]]:
     """Map 1-based intervals to enclosing symbols or nearby source."""
     leaf_spans: list[tuple[int, int]] = []
     for oline in _outline_file(rel, src)[1:]:
@@ -1076,10 +1076,13 @@ def _parse_enclosing_spans(rel: str, src: str, intervals: Sequence[tuple[int, in
         cs = max(1, min(cs, nlines))
         ce = max(cs, min(ce, nlines))
         hits = [(s, e) for s, e in leaf_spans if s <= ce and e >= cs]
-        if hits:
-            selected.extend(hits)
-        else:
-            selected.append((max(1, cs - 20), min(nlines, ce + 20)))
+        if not hits:
+            hits = [(max(1, cs - 20), min(nlines, ce + 20))]
+        if shown is not None:
+            visible = any(first <= cs <= last for first, last in shown)
+            hits = [(max(s, cs - 20), min(e, cs + 20)) if e - s >= 200 and s < cs - 3 else (s, e)
+                    for s, e in hits if not visible or s >= cs - 3]
+        selected.extend(hits)
 
     return selected
 
@@ -1258,19 +1261,25 @@ def run_fast_path(
             early = pool.submit(lab.check, head, named, trace=True) if named else None
             outline = build_outline(root, project_root=project, task=task, max_outline_bytes=max_outline_bytes)
             facts = outline[:outline.index("\n\n") + 2] if outline.startswith(_RUNTIME_HEADER) else ""
-            prompt = f"{task_section}=== REPOSITORY OUTLINE ===\n{outline}"
+            source = ""
             instructions = _LOCATE_INSTRUCTIONS.format(context="the task and a repository outline")
             if early and (ranges := _locate_ranges(root, task, named, (checked := early.result()).read)):
-                source, _, _ = _select_ranges(root, ranges, 1500)
-                prompt += f"\n{_check_text(project, named, checked, recipe=True)}=== SOURCE EXCERPTS ===\n{source}"
+                source, selected, _ = _select_ranges(root, ranges, 1500)
+                whole = {(rel, end) for rel, start, end in selected if start == 1}
+                detail, index, rest = outline[len(facts):].partition("# [package-index]\n")
+                outline = facts + re.sub(
+                    r"(?m)^(# (.+) (\d+)\n)(?s:.*?)(?=^# |\Z)",
+                    lambda m: m[1] if (m[2], int(m[3])) in whole else m[0], detail,
+                ) + index + rest
+                source = f"\n{_check_text(project, named, checked, recipe=True)}=== SOURCE EXCERPTS ===\n{source}"
                 instructions = _LOCATE_INSTRUCTIONS.format(context="the supplied context") + (
                     "Include ranges for everything the Writer needs, even source shown here. "
                     "Only supply a driver if the source shown is enough to call the operation. It runs on the original "
-                    "first: use only what exists there and print any error the original raises as a result.\n"
+                    "first: use only what exists there.\n"
                     + _DRIVER_DIRECTIVE
                 )
             selector = role("selector", selector_model or model, selector_effort, instructions)
-            located = ask(selector, "selector", "call1", prompt)
+            located = ask(selector, "selector", "call1", f"{task_section}=== REPOSITORY OUTLINE ===\n{outline}{source}")
             excerpts, spans, _ = _select_ranges(root, located.ranges, max_total_lines)
             original, checks = None, {named: early} if early else {}
             command = located.notes.get("CHECK", [named])[0]

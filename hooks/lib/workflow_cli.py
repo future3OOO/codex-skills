@@ -414,6 +414,13 @@ def _try_begin_fast(identity: RepoIdentity, args: argparse.Namespace, intent: st
         return None
     result = _fast(identity, intent)
     if result and result["fast"] == "applied":
+        result.pop("originalMeasurement", None)
+        result.pop("draftMeasurement", None)
+        before, header, table = result.get("measurement", "").partition("cost by function with everything it calls, ")
+        if header:
+            result["measurement"] = before + header + "".join(
+                line for line in table.splitlines(keepends=True)
+                if "  EDITED  " in line or not re.search(r"  \S+:\d+ ", line))
         if unmet := result.get("open"):
             return {**result, "nextAction": "resolve", "next": "Fast path applied the edits. Resolve these in the checkout, run "
                     "the repository's check, then stop: " + "; ".join(unmet)}
