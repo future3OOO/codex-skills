@@ -119,7 +119,7 @@ _WRITER_DIRECTIVE = (
 
 _DRIVER_DIRECTIVE = (
     "If no existing command does this, add a driver in the repository's language. Keep the check's build settings and "
-    "variables, but never use its build script if it writes no source map. Optimise but never minify; keep names and provide a source "
+    "variables even if you cannot use its build script as is. Optimise but never minify; keep names and provide a source "
     "map or debug information naming the project's own files:\n"
     "<<<DRIVER new/relative/path\nsource\n<<<END\nBUILD: command\nRUN: command\n"
     "It reads two sizes from 1 to millions, environment variables N, how many separate cases of the changed behavior its input has, "
