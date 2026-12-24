@@ -22,7 +22,7 @@ import subprocess
 import tempfile
 import time
 from bisect import bisect_left, bisect_right
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -196,6 +196,9 @@ class _Costs:
     calls: Counter = field(default_factory=Counter)
     runtime: str = ""
     reason: str = ""
+    inside: Counter = field(default_factory=Counter)
+    outside: dict = field(default_factory=lambda: defaultdict(Counter))
+    direct: Counter = field(default_factory=Counter)
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,6 +208,7 @@ class _Phase:
     least: float = 1.0  # that the pairs allow, at 99%
     cost: float = 0.0  # of the last version, in ms of CPU
     wrote: tuple[float, ...] = (0.0,)  # by each version, in bytes
+    elapsed_worse: bool = False
 
     def worse(self, judged: Sequence[_Phase]) -> bool:
         """Failing, or settled slower than the first version, unless a review has judged about as much."""
@@ -579,12 +583,14 @@ class Lab:
             at = {"N": str(views[0][2])}
 
             lines, stateful = [f"RUN: {operation.run}", *(phase.text for phase in failures)], False
+            retained, worse = [], []
             for name, row, state in zip(names, views[0][3][views[0][2]], states):
                 if row.usable:
                     left = [info.st_size for part in state.iterdir() if not part.name.endswith("-work")
                             for path in part.rglob("*") if stat.S_ISREG((info := path.lstat()).st_mode)]
                     stateful |= bool(left)
-                    lines.append(f"{name}: leaves {len(left)} files ({sum(left):,} bytes)")
+                    retained.append(sum(left))
+                    lines.append(f"{name}: leaves {len(left)} files ({retained[-1]:,} bytes)")
 
             def traced():
                 """The tracked files every version reads, spread over their sizes."""
@@ -662,11 +668,24 @@ class Lab:
             edits = self._edited(trees, visible) if len(trees) == 2 and visible else {}
             sites, marks, reasons = {}, {}, {}
             lines.extend(phase.text for phase in results if phase.text)
+            after_phases = len(lines)
+            if len(trees) == 2:
+                def more_bytes(label, values):
+                    if len(values) == 2 and values[1] - values[0] > 8000 and 10 * values[1] > 11 * values[0]:
+                        worse.append(f"{label} {_shown(values, 1)} bytes")
+
+                for phase in results:
+                    if phase.elapsed_worse:
+                        worse.append(f"{phase.name} elapsed time")
+                    more_bytes(f"{phase.name} writes", phase.wrote)
+                more_bytes("left behind", retained)
             for table, (_, axis, size, _) in zip(profiles, views):
-                shown, places, marked = self._owners(table, edits, axis, size, names[-1], reasons)
+                shown, places, marked = self._owners(table, edits, axis, size, names[-1], reasons, worse)
                 lines.extend(shown)
                 sites.update(dict.fromkeys(places))
                 marks.update(dict.fromkeys(marked))
+            if worse:
+                lines.insert(after_phases, "worse than the original: " + "; ".join(worse))
             if reasons:
                 lines.append("calls not counted: " + "; ".join(reasons))
         return Report("\n".join(lines), tuple(sites), not failed, (*results, *failures), tuple(marks))
@@ -961,7 +980,7 @@ class Lab:
                     edits[name, path] = _parse_enclosing_spans(rel, source, spans, len(source.splitlines()))
         return edits
 
-    def _owners(self, versions, edits, axis, size, last, reasons):
+    def _owners(self, versions, edits, axis, size, last, reasons, worse=None):
         profiles = [cost for phases in versions.values() for phase, cost in phases.items() if phase and cost]
         if any(cost.duration >= .01 for cost in profiles) and not any(cost.own for cost in profiles):
             return [Report.NO_SOURCE], (), ()
@@ -970,6 +989,7 @@ class Lab:
             return [], (), ()
         shared = [phase for phase in next(iter(versions.values()), ()) if phase and any(p[phase] for p in versions.values())]
         tables, lines, most, touched = {}, {}, Counter(), {}
+        keys, longest, steady = {}, Counter(), Counter()
         for version, phases in versions.items():
             found, same = Counter(), {}
             for path, line, name in sorted({owner for phase, cost in phases.items() if phase and cost for owner in cost.total}):
@@ -978,6 +998,7 @@ class Lab:
                 lines[owner] = line
                 if re.match(r"\w", name) and any(start <= line <= end for start, end in edits.get((version, path), ())):
                     touched[owner] = None
+            keys[version] = {owner: key for key, owner in same.items()}
             tables[version] = table = {}
             for phase, cost in phases.items():
                 if cost and cost.reason:
@@ -986,18 +1007,30 @@ class Lab:
                     table[phase] = ({same[key]: value for key, value in cost.own.items() if key in same},
                                     {same[key]: value for key, value in cost.total.items() if key in same},
                                     {same[key]: value for key, value in cost.calls.items() if key in same})
+            active = [phase for phase in shared if phase in table]
+            durations = [phases[phase].duration or whole for phase in active]
             for owner in same.values():
-                totals = [table[phase][1].get(owner, 0) for phase in shared if phase in table]
-                returns = max(totals) / whole if min(totals) < max(totals) / 10 else 0
-                most[owner] = max(most[owner], returns, *(table[phase][0].get(owner, 0) / (phases[phase].duration or whole)
-                                                          for phase in shared if phase in table))
-        top = [owner for owner, share in most.most_common(16) if share > .02]
-        selected = set(top)
-        top.extend(owner for owner in touched if owner not in selected)
+                totals = [table[phase][1].get(owner, 0) for phase in active]
+                peak = max(totals)
+                longest[owner] = max(longest[owner], peak)
+                returns = peak / whole if min(totals) < peak / 10 else 0
+                if len(active) == len(shared):
+                    shares = [value / duration for value, duration in zip(totals, durations)]
+                    if min(shares) > .02 and max(shares) < .5:
+                        steady[owner] = max(steady[owner], min(shares))
+                most[owner] = max(most[owner], returns, *(table[phase][0].get(owner, 0) / duration
+                                                        for phase, duration in zip(active, durations)))
+        original = dict.fromkeys(owner for owner, share in most.most_common(16) if share > .02)
+        original.update(touched)
+        kept = keys.get(last, {})
+        sites = [(owner[0].removeprefix(f"{self.project}/"), lines[owner]) for owner in original if owner in kept]
+        for owner, share in steady.items():
+            most[owner] = max(most[owner], share)
+        top = sorted(touched, key=longest.get, reverse=True)
+        top.extend(owner for owner, share in most.most_common(16) if share > .02 and owner not in touched)
         if not top:
             return [], (), ()
-        shown, sites, marks = [], [], []
-        kept = set(same.values())
+        shown, marks = [], []
 
         def timed(seconds):
             return f"{seconds * 1e3:,.3g} ms" if seconds >= 1e-3 else f"{seconds * 1e6:.3g} µs"
@@ -1007,6 +1040,7 @@ class Lab:
             rel = path.removeprefix(f"{self.project}/")
             label = f"{rel}:{lines[owner]} {name[:60]}"
             cells, growth, flags = [], [], []
+            first, inside, detail = {}, {}, ""
             for phase in shared:
                 pair = []
                 for version, table in tables.items():
@@ -1019,11 +1053,32 @@ class Lab:
                                 else timed(seconds) if seconds else "-")
                     if count is None and owner in total and not versions[version][phase].reason:
                         reasons["no matching function counter"] = None
-                    # Its own work costs the repeat at least a tenth of what a fresh run paid, and enough of the phase to matter.
-                    if version == last and phase in ("repeated", "repeated after it") and re.match(r"\w", name):
-                        again, fresh = (table[at][0].get(owner, 0) if at in table else 0 for at in (phase, shared[0]))
-                        if again > .01 * versions[version][phase].duration and 10 * again >= fresh:
-                            flags.append(f"REPEATED {phase}: {f'{count:,} calls, ' if count else ''}{timed(again)} of its own")
+                    cost = versions[version][phase]
+                    key = keys[version].get(owner)
+                    if version not in first and (owner in total or count):
+                        first[version] = phase
+                        if owner in touched and key in cost.inside:
+                            inside[version] = cost.inside[key]
+                    if version != last:
+                        continue
+                    if phase == first.get(version) and name != "<module>" and (outside := cost.outside.get(key)):
+                        callee = max(outside, key=outside.get)
+                        spent = outside[callee]
+                        if cost.own[key] > 0 and spent > cost.own[key] / 5:
+                            file, function = callee
+                            number = cost.direct.get((key, callee))
+                            prefix = f"{number:,} x " if number is not None else ""
+                            location = ", " + "/".join(file.rsplit("/", 3)[-3:]) if file and file != "~" else ""
+                            detail = f"  [{spent / cost.own[key]:.0%} of its own time is inside {prefix}{function[:60]}{location}]"
+                    if phase in ("repeated", "repeated after it") and re.match(r"\w", name):
+                        column = int(owner in touched)
+                        again, fresh = (table[at][column].get(owner, 0) if at in table else 0 for at in (phase, shared[0]))
+                        if again > .01 * cost.duration and 10 * again >= fresh:
+                            if key in cost.inside and count:
+                                work = f"{count:,} calls with {round(cost.inside[key]):,} calls inside"
+                            else:
+                                work = f"{f'{count:,} calls, ' if count else ''}{timed(again)}" + ("" if column else " of its own")
+                            flags.append(f"REPEATED {phase}: {work}")
                 cells.append(" -> ".join(pair))
             if size > 1:
                 for version, table in tables.items():
@@ -1042,11 +1097,16 @@ class Lab:
                 cells.append(" -> ".join(growth))
             if owner in touched:
                 cells.append("EDITED")
+                if inside:
+                    counts = " -> ".join(f"{round(inside[version]):,}" if version in inside else "-" for version in versions)
+                    cells.append(f"calls inside {counts}")
+                    if worse is not None and len(inside) == 2:
+                        before, after = (inside[version] for version in versions)
+                        if 10 * after > 11 * before:
+                            worse.append(f"{label} calls inside {counts}")
             if flags:
                 marks.append((label, f"{label}, {', '.join(flags)}"))
-            shown.append("  ".join((*cells, label, *flags)))
-            if owner in kept and last in versions:
-                sites.append((rel, lines[owner]))
+            shown.append("  ".join((*cells, label, *flags)) + detail)
         growth_header = f", calls {axis}={size // 4}→{size}" if size > 1 else ""
         return ([f"cost by function with everything it calls, {' -> '.join(versions)}, calls × time per call "
                  f"(time alone is total; {', '.join(shared)}{growth_header}):", *shown], sites, marks)
@@ -1066,11 +1126,40 @@ def _profile_folder(state):
     return place
 
 
+def _inside(stats, children, roots, inside):
+    """An unfinished ancestor contributes its edge count but no descendants."""
+    totals = {}
+    for root in roots:
+        if root not in totals:
+            totals[root] = 0
+            stack = [(root, iter(children.get(root, ())), 0, 0)]
+            while stack:
+                owner, edges, incoming, subtotal = stack.pop()
+                for callee, count in edges:
+                    subtotal += count
+                    if callee not in children:
+                        continue
+                    if callee not in totals:
+                        totals[callee] = 0
+                        stack.append((owner, edges, incoming, subtotal))
+                        stack.append((callee, iter(children[callee]), count, 0))
+                        break
+                    subtotal += count * totals[callee] / (stats[callee][1] or 1)
+                else:
+                    totals[owner] = subtotal
+                    if stack:
+                        parent, edges, incoming_parent, value = stack.pop()
+                        stack.append((parent, edges, incoming_parent,
+                                      value + incoming * subtotal / (stats[owner][1] or 1)))
+        inside[root] += totals[root]
+
+
 def _profiled(folder: Path, sources: Callable[[set[str]], set[str]]) -> _Costs:
     """Cost by function of the project's source: its own, with anything it calls elsewhere, and the total with everything it
     calls. Without such a function, the last is the cost that traces to none. A truncated profile is skipped."""
-    own, total, calls, duration, elsewhere = Counter(), Counter(), Counter(), 0.0, 0.0
-    runtime = ""
+    costs = _Costs(Counter(), Counter(), 0.0)
+    own, total, calls = costs.own, costs.total, costs.calls
+    duration, elsewhere = 0.0, 0.0
     for path in folder.iterdir():
         if path.suffix == ".pstats":
             try:
@@ -1084,41 +1173,57 @@ def _profiled(folder: Path, sources: Callable[[set[str]], set[str]]) -> _Costs:
                 elsewhere += stats.total_tt
                 continue
             duration += stats.total_tt
-            runtime = runtime or "python"
+            costs.runtime = costs.runtime or "python"
+            children, roots = defaultdict(list), []
             for owner, (_, count, spent, everything, callers) in stats.stats.items():
-                if owner[0] in named:
+                project = owner[0] in named
+                if project:
+                    roots.append(owner)
                     calls[owner] += count
                     own[owner] += spent
                     total[owner] += everything
-                else:
-                    for caller, (_, _, _, spent) in callers.items():
-                        if caller[0] in named:
-                            own[caller] += spent
+                for caller, edge in callers.items():
+                    count = edge if isinstance(edge, int) else edge[0]
+                    children[caller].append((owner, count))
+                    if not project and caller[0] in named and not isinstance(edge, int):
+                        callee = owner[0], owner[2]
+                        own[caller] += edge[-1]
+                        costs.outside[caller][callee] += edge[-1]
+                        costs.direct[caller, callee] += count
+            _inside(stats.stats, children, roots, costs.inside)
         elif path.suffix == ".cpuprofile":
             profile = json.loads(path.read_text())
             nodes = {node["id"]: node["callFrame"] for node in profile["nodes"]}
             parents = {child: node["id"] for node in profile["nodes"] for child in node.get("children", ())}
             named = sources({frame["url"].removeprefix("file://") for frame in nodes.values()})
             if named:
-                runtime = "node"
+                costs.runtime = "node"
             # V8 intervals are microseconds; pstats reports seconds. Hits alone have no shared unit.
             elapsed = Counter()
             for sample, delta in zip(profile["samples"], profile["timeDeltas"]):
                 elapsed[sample] += delta / 1_000_000
             for at, seconds in elapsed.items():
-                stack = {}
+                stack, callee = {}, None
                 while at is not None:
-                    if (file := nodes[at]["url"].removeprefix("file://")) in named:
-                        stack[file, nodes[at]["lineNumber"] + 1, nodes[at]["functionName"]] = None
+                    frame = nodes[at]
+                    file = frame["url"].removeprefix("file://")
+                    if file in named:
+                        stack[file, frame["lineNumber"] + 1, frame["functionName"]] = None
+                    elif not stack:
+                        callee = file, frame["functionName"]
                     at = parents.get(at)
                 for owner in stack:
                     total[owner] += seconds
                 if stack:
                     duration += seconds
-                    own[next(iter(stack))] += seconds
+                    owner = next(iter(stack))
+                    own[owner] += seconds
+                    if callee is not None:
+                        costs.outside[owner][callee] += seconds
                 else:
                     elsewhere += seconds
-    return _Costs(own, total, duration if own else elsewhere, calls, runtime)
+    costs.duration = duration if own else elsewhere
+    return costs
 
 
 def _sampled(run: Callable[[str], Run], perf: str, places: tuple[str, ...],
@@ -1159,9 +1264,8 @@ def _sampled(run: Callable[[str], Run], perf: str, places: tuple[str, ...],
 
     owners = [[owner(*frame) for frame in stack] for stack in stacks]
     named = sources({path for stack in owners for path, _, _ in stack})
-    owners = [[found for found in stack if found[0] in named] for stack in owners]
     lines = {}
-    for path, line, name in (found for stack in owners for found in stack):
+    for path, line, name in (found for stack in owners for found in stack if found[0] in named):
         lines[path, name] = min(filter(None, (line, lines.get((path, name)))), default=0)  # a compiler gives its own code line 0
     # Keep overloads distinct when locating them. Shorten only symbols that would lose their name in the table.
     sites = {}
@@ -1172,12 +1276,23 @@ def _sampled(run: Callable[[str], Run], perf: str, places: tuple[str, ...],
                 name = plain
             name = name.rpartition(" ")[2].rpartition("/")[2] or key[1]
         sites[key] = path, line, name
-    own, total = Counter(), Counter()
-    for stack in filter(None, owners):
-        named = dict.fromkeys(sites[path, name] for path, _, name in stack)
-        total.update(dict.fromkeys(named, _SAMPLE_SECONDS))
-        own[next(iter(named))] += _SAMPLE_SECONDS
-    return _Costs(own, total, own.total() or len(stacks) * _SAMPLE_SECONDS, runtime="native")
+    costs = _Costs(Counter(), Counter(), 0, runtime="native")
+    for stack, frames in zip(owners, stacks):
+        seen, callee = {}, None
+        for (path, _, name), frame in zip(stack, frames):
+            if path in named:
+                seen[sites[path, name]] = None
+            elif not seen:
+                callee = path or frame[3], name
+        if seen:
+            owner = next(iter(seen))
+            costs.own[owner] += _SAMPLE_SECONDS
+            if callee is not None:
+                costs.outside[owner][callee] += _SAMPLE_SECONDS
+            for owner in seen:
+                costs.total[owner] += _SAMPLE_SECONDS
+    costs.duration = costs.own.total() or len(stacks) * _SAMPLE_SECONDS
+    return costs
 
 
 def _difference(versions: Sequence[_Version], pair: Sequence[Run]) -> tuple[bytes, bytes] | None:
@@ -1220,14 +1335,18 @@ def _settle(versions, phase, lanes) -> _Phase:
             if (cut := cuts.get(len(pairs))) is not None:
                 ranked = sorted(math.log(after.cpu / before.cpu) for before, after in pairs)
                 low, high = ranked[cut], ranked[-1 - cut]
-                verdict = ("slower" if low > MARGIN else "faster" if high < -MARGIN
-                           else "same" if low > -MARGIN and high < MARGIN else verdict)
+                verdict = ("more CPU" if low > MARGIN else "less CPU" if high < -MARGIN
+                           else "same CPU" if low > -MARGIN and high < MARGIN else verdict)
+    elapsed_worse = (len(versions) == 2 and len(pairs) in cuts
+                     and sum(not (after.seconds > before.seconds and
+                                  (not before.seconds or math.log(after.seconds / before.seconds) > MARGIN))
+                             for before, after in pairs) <= cuts[len(pairs)])
     cost, elapsed, wrote = ([median(getattr(row, name) for row in side) for side in zip(*pairs)] for name in ("cpu", "seconds", "wrote"))
     ratio = median(rows[-1].cpu / rows[0].cpu for rows in pairs)
     return _Phase(f"{phase}: {_shown(cost, 1000, 1)} ms CPU" + (f", {ratio:.2f}x, {verdict} ({len(pairs)} pairs)" if len(versions) > 1 else "")
                   + f", {_shown(elapsed, 1000)} ms elapsed" + (f", writes {_shown(wrote, 1e-3)} KB" if max(wrote) >= 1000 else "")
                   + (f", prints a different result in {changed}" if changed else ""),
-                  ratio, math.exp(low), cost[-1] * 1000, tuple(wrote))
+                  ratio, math.exp(low), cost[-1] * 1000, tuple(wrote), elapsed_worse)
 
 
 def _shown(values: Sequence[float], scale: float, digits: int = 0) -> str:

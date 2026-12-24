@@ -101,7 +101,9 @@ _WORK_INSTRUCTIONS = (
     "Several blocks for one file may follow a single `<<<FILE` line, each with its own `<<<END`. Use `<<<CREATE` and the content "
     "for a new file, and `<<<DELETE` for a deleted one.\n"
     "Fix dominant measured costs at source, including owners the request does not name. A smaller win never excuses leaving the "
-    "dominant cost. A repeated run, or a run after a one-line edit, that costs or writes nearly as much as a fresh one is redoing "
+    "dominant cost. Judge each EDITED function's work independently of whole-command CPU, however small its share: select, index "
+    "or reuse before computing when calls inside grow with stored or unrelated data instead of the result. "
+    "A repeated run, or a run after a one-line edit, that costs or writes nearly as much as a fresh one is redoing "
     "work it already had. Replace and consolidate in place. Delete duplication, obsolete code and needless branches. No parallel "
     "paths, flags, wrappers or speculative state. Edit only existing tests the change directly breaks, and add none.\n"
 )
@@ -112,9 +114,9 @@ _WRITER_DIRECTIVE = (
 )
 
 _DRIVER_DIRECTIVE = (
-    "If no existing command does this, add a driver in the repository's language, built the way the check builds code, "
-    "optimised but never minified, with names kept, a source map or debug information naming the project's own files, "
-    "and the variables the check sets:\n"
+    "If no existing command does this, add a driver in the repository's language. Keep the check's build settings and "
+    "variables even if you cannot use its build script as is. Optimise but never minify; keep names and provide a source "
+    "map or debug information naming the project's own files:\n"
     "<<<DRIVER new/relative/path\nsource\n<<<END\nBUILD: command\nRUN: command\n"
     "It reads two sizes from 1 to millions, environment variables N, how many separate cases of the changed behavior its input has, "
     "and M, how large each case is. The engine grows each alone, with the other at 1. It makes realistic input of those sizes (for an "
@@ -135,6 +137,9 @@ _REVIEWER_DIRECTIVE = (
     "changes at boundaries, delimiters, characters, whitespace, empty input, errors, state transitions and teardown, and for "
     "requirements the change misses. The results below are facts: decide for each output difference whether the task asked for "
     "it, and remove regressions and dominant costs at source. Delete new tests, duplication and obsolete code.\n"
+    "The EDITED rows are the requested operation. Judge the work inside each for itself, however small its share of the "
+    "command, because less CPU for the whole command does not show that the operation got cheaper. Calls inside that grow "
+    "with stored or unrelated data instead of the result are avoidable: select, index or reuse before computing.\n"
     "Reply CLEAN only if nothing is worth changing and no measured phase still redoes avoidable work. Otherwise reply with "
     "edits against the CURRENT candidate, after one `DEFECT: input, wrong result, cause` line for each real defect they fix. "
     "They are applied if the check passes, so give up measured speed only to fix a defect. Write `OPEN: requirement, reason` only "
@@ -1264,14 +1269,9 @@ def run_fast_path(
             baseline = baseline or measure(operation, head)
             if driver and (not baseline.measured or Report.NO_SOURCE in baseline.text):
                 cause = baseline.text if not baseline.measured else Report.NO_SOURCE
-                correction = (
-                    "Keep the check's build settings but write a source map or debug information naming the project's "
-                    "own files and keep names, even if you must bypass the check's build script.\n"
-                    if baseline.measured else ""
-                )
                 try:
                     fixed = ask(selector, "selector", "call1b",
-                                f"{cause}\n{correction}Return only the whole corrected driver, BUILD if needed and RUN.\n",
+                                f"{cause}\nReturn only the whole corrected driver, BUILD if needed and RUN.\n",
                                 cause).operation
                 except FastPathError:
                     fixed = None
