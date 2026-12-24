@@ -158,7 +158,7 @@ class Run:
     wrote: int = 0  # bytes written beside its output, on any file system
     commands: tuple[str, ...] = ()
     read: tuple[str, ...] = ()
-    sources: tuple[str, ...] = ()  # the smallest tracked files it read
+    sources: tuple[str, ...] = ()  # tracked files in first-read order
     environment: Mapping[str, str] = field(default_factory=dict)  # what it changed for the commands it started
 
     @property
@@ -537,8 +537,8 @@ class Lab:
         return [name for name in names if known.get(name)]
 
     def _tracked(self, read: Sequence[str]) -> list[tuple[int, str]]:
-        """The tracked files among those a run read, smallest first."""
-        return sorted((path.stat().st_size, name) for name in self._files("HEAD", read) if (path := self.project / name).is_file())
+        """The tracked files among those a run read, in first-read order."""
+        return [(path.stat().st_size, name) for name in self._files("HEAD", read) if (path := self.project / name).is_file()]
 
     def _sources(self, version: _Version, paths: set[str]) -> set[str]:
         """The paths that are the version's own source, and not its driver, a build product or a dependency."""
@@ -552,7 +552,8 @@ class Lab:
             run = self._run(command, self._version(tree), state, trace=trace)
             budget, shown = 4000, []
             for size, name in self._tracked(run.read):
-                if (budget := budget - size) >= 0 and size:
+                if 0 < size <= budget:
+                    budget -= size
                     shown.append(f"--- {name} ---\n{(self.project / name).read_text(encoding='utf-8', errors='replace').rstrip()}")
             return replace(run, sources=tuple(shown))
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -656,7 +657,7 @@ class Lab:
                 runs, seeds = grow(at, trace=True)
                 if any(not row.usable for row in runs):
                     return seeds, None
-                read = [name for _, name in self._tracked(sorted(set.intersection(*(set(row.read) for row in runs))))]
+                read = [name for _, name in sorted(self._tracked(list(set.intersection(*(set(row.read) for row in runs)))))]
                 return seeds, read[::max(1, len(read) // 8)]
 
             def saved(phase, seeds, folders, edits=()):
