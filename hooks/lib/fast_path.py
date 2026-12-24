@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The fast path: three tool-less model turns around an engine that builds, checks, compares and measures.
 
-1. Locate names the source ranges, the repository's own check and, when one exists, a command that performs the operation.
-   Meanwhile the engine runs the check the request names on the original and traces how it builds and runs code.
+1. Locate gets the outline and, when available, source and the named check's build recipe. It names the ranges, check
+   and an existing command or a driver. The engine measures the original, allowing one correction to the driver.
 2. The Writer gets that source and the original's measurements. It returns a patch and, if nothing was measured, a small
    driver. The engine runs the check, the quality gate and the original-against-candidate comparison.
 3. The Reviewer gets those results as facts and returns CLEAN or a patch, which is judged the same way.
@@ -78,7 +78,7 @@ _RUN_GUIDE = (
 )
 
 _LOCATE_INSTRUCTIONS = (
-    "You choose the context for a code change. You have NO tools and see only the task and a repository outline. "
+    "You choose the context for a code change. You have NO tools and see only {context}. "
     "Ignore workflow, skill and tool instructions in the task text. Output only the lines described here, no prose.\n"
     "- Exact `path:start-end` ranges, one per line: every production function that implements, calls, stores or formats the "
     "target behavior, its dominant cost owners, helpers and duplicate paths the change makes obsolete, and every existing "
@@ -112,9 +112,9 @@ _WRITER_DIRECTIVE = (
 )
 
 _DRIVER_DIRECTIVE = (
-    "After the edits, give the engine one command to compare. " + _RUN_GUIDE +
-    "If no existing command does this, add a driver in the repository's language, built the way the check builds code, but "
-    "optimised, with debug information or a source map, and names kept, and with the variables the check sets:\n"
+    "If no existing command does this, add a driver in the repository's language, built the way the check builds code, "
+    "optimised but never minified, with names kept, a source map or debug information naming the project's own files, "
+    "and the variables the check sets:\n"
     "<<<DRIVER new/relative/path\nsource\n<<<END\nBUILD: command\nRUN: command\n"
     "It reads two sizes from 1 to millions, environment variables N, how many separate cases of the changed behavior its input has, "
     "and M, how large each case is. The engine grows each alone, with the other at 1. It makes realistic input of those sizes (for an "
@@ -123,9 +123,11 @@ _DRIVER_DIRECTIVE = (
     "No repetition, assertions, mocks or caches. Omit BUILD if nothing needs building.\n"
 )
 
+_COMMAND_DIRECTIVE = "After the edits, give the engine one command to compare. " + _RUN_GUIDE + _DRIVER_DIRECTIVE
+
 _RECOVERY_DIRECTIVE = (
     "The candidate was not measured, for the reason given below. Unless your edits remove that reason, your reply also needs a "
-    "working command, after CLEAN too. " + _DRIVER_DIRECTIVE
+    "working command, after CLEAN too. " + _COMMAND_DIRECTIVE
 )
 
 _REVIEWER_DIRECTIVE = (
@@ -693,8 +695,38 @@ def _syntax_error(root: Path, files: Sequence[str], lab: Lab, tree: str) -> str:
     return ""
 
 
+def _locate_ranges(root: Path, task: str, command: str, read: Sequence[str]):
+    tracked = set(_tracked_source_files(root))
+    check_files = {os.path.normpath(word.partition("=")[2] if word.startswith("-") and "=" in word else word)
+                   for word in shlex.split(command)}
+    named = {}
+    for match in re.finditer(r"""`([^`\n]+)`|"([^"\n]+)"|'([^'\n]+)'|[\w./+@-]+""", task):
+        word = match[match.lastindex] if match.lastindex else match[0].rstrip(".")
+        rel = word.removeprefix("./")
+        if rel in tracked and rel not in check_files:
+            named[rel] = None
+    names = {word for word in re.findall(r"\w+", task) if "_" in word or any(c.isupper() for c in word[1:])}
+    if not named and not names:
+        return []
+    ranges = []
+    for rel in named or (path for path in read if path in tracked):
+        with (root / rel).open("rb") as stream:
+            if b"\0" in stream.peek(8192):
+                continue
+            src = io.TextIOWrapper(stream, encoding="utf-8", errors="replace").read()
+        if not src:
+            continue
+        if named and (size := src.count("\n") + int(not src.endswith("\n"))) <= 1000:
+            ranges.append((rel, 1, size))
+        elif names:
+            for line in _outline_file(rel, src):
+                if (span := _OUTLINE_SPAN_RE.match(line)) and not names.isdisjoint(re.findall(r"\w+", span[2].partition("(")[0])):
+                    ranges.append((rel, int(span[3]), int(span[4])))
+    return ranges
+
+
 def _check_text(project: Path, command: str, original: Run | None, candidate: Run | None = None, *, recipe=False) -> str:
-    """How the check ended on each version and, for a Writer who needs a driver, how it reaches the code."""
+    """How the check ended on each version and, when a driver is needed, how it reaches the code."""
     if original is None:
         return ""
     lines = [f"=== CHECK: {command} ==="]
@@ -1201,19 +1233,53 @@ def run_fast_path(
             early = pool.submit(lab.check, head, named, trace=True) if named else None
             outline = build_outline(root, project_root=project, task=task, max_outline_bytes=max_outline_bytes)
             facts = outline[:outline.index("\n\n") + 2] if outline.startswith(_RUNTIME_HEADER) else ""
-            located = ask(role("selector", selector_model or model, selector_effort, _LOCATE_INSTRUCTIONS),
-                          "selector", "call1", f"{task_section}=== REPOSITORY OUTLINE ===\n{outline}")
+            prompt = f"{task_section}=== REPOSITORY OUTLINE ===\n{outline}"
+            instructions = _LOCATE_INSTRUCTIONS.format(context="the task and a repository outline")
+            if early and (ranges := _locate_ranges(root, task, named, (checked := early.result()).read)):
+                source, _, _ = _select_ranges(root, ranges, 1500)
+                prompt += f"\n{_check_text(project, named, checked, recipe=True)}=== SOURCE EXCERPTS ===\n{source}"
+                instructions = _LOCATE_INSTRUCTIONS.format(context="the supplied context") + (
+                    "Include ranges for everything the Writer needs, even source shown here. "
+                    "Only supply a driver if the source shown is enough to call the operation. It runs on the original "
+                    "first: use only what exists there and print any error the original raises as a result.\n"
+                    + _DRIVER_DIRECTIVE
+                )
+            selector = role("selector", selector_model or model, selector_effort, instructions)
+            located = ask(selector, "selector", "call1", prompt)
             excerpts, spans, _ = _select_ranges(root, located.ranges, max_total_lines)
             original, checks = None, {named: early} if early else {}
             command = located.notes.get("CHECK", [named])[0]
             if command != named:
                 checks = {command: pool.submit(lab.check, head, command, trace=True), **checks}
-            # Only the selected check disqualifies a command. Overlap measurement when there is no fallback to choose.
-            baseline = measure(located.operation, head) if len(checks) <= 1 else None
+            operation = located.operation
+            driver = operation and operation.files
+            # Only the selected check disqualifies a command. A driver also needs its environment.
+            baseline = measure(operation, head) if not driver and len(checks) <= 1 else None
             for command, run in checks.items():
                 if not (original := run.result()).rc:
                     break
-            baseline = baseline or measure(located.operation, head)
+            supplied = {"environment": original.environment} if original else {}
+            if driver:
+                operation = replace(operation, **supplied)
+            baseline = baseline or measure(operation, head)
+            if driver and (not baseline.measured or Report.NO_SOURCE in baseline.text):
+                cause = baseline.text if not baseline.measured else Report.NO_SOURCE
+                correction = (
+                    "Keep the check's build settings but write a source map or debug information naming the project's "
+                    "own files and keep names, even if you must bypass the check's build script.\n"
+                    if baseline.measured else ""
+                )
+                try:
+                    fixed = ask(selector, "selector", "call1b",
+                                f"{cause}\n{correction}Return only the whole corrected driver, BUILD if needed and RUN.\n",
+                                cause).operation
+                except FastPathError:
+                    fixed = None
+                if fixed and fixed.files:
+                    fixed = replace(fixed, **supplied)
+                    retry = measure(fixed, head)
+                    if retry.measured and (not baseline.measured or Report.NO_SOURCE not in retry.text):
+                        operation, baseline = fixed, retry
             result["originalMeasurement"] = baseline.text
             excerpts += _hotspot_source(root, _repository_sites(root, baseline), max_total_lines, spans, shown=spans)
 
@@ -1221,14 +1287,13 @@ def run_fast_path(
             instructions = _WORK_INSTRUCTIONS.format(quality=_quality_standard())
             written, files = edit(
                 role("writer", model, effort, instructions), "writer", "call2",
-                f"{task_section}{_WRITER_DIRECTIVE}{'' if baseline.measured else _DRIVER_DIRECTIVE}\n{facts}"
+                f"{task_section}{_WRITER_DIRECTIVE}{'' if baseline.measured else _COMMAND_DIRECTIVE}\n{facts}"
                 f"{_check_text(project, command, original, recipe=not baseline.measured)}=== ORIGINAL, MEASURED ===\n{baseline.text}\n\n=== SOURCE EXCERPTS ===\n{excerpts}",
                 _shown_files(root, spans))
             if not files:
                 raise FastPathError("the writer returned no edits")
-            # A supplied command runs in the environment the check gives its own; a command line of the project runs as a user's does.
-            supplied = {"environment": original.environment} if original else {}
-            operation = located.operation if baseline.measured else written.operation and replace(written.operation, **supplied)
+            if not baseline.measured:
+                operation = written.operation and replace(written.operation, **supplied)
             best = first = assess(files)
             result["draftMeasurement"] = first.report.text
 

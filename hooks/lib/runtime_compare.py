@@ -172,6 +172,8 @@ class Run:
 
 @dataclass(frozen=True, slots=True)
 class Report:
+    NO_SOURCE = "cost by function: not measured, none of it traces to the project's source"
+
     text: str
     sites: tuple[tuple[str, int], ...] = ()
     measured: bool = True
@@ -962,7 +964,7 @@ class Lab:
     def _owners(self, versions, edits, axis, size, last, reasons):
         profiles = [cost for phases in versions.values() for phase, cost in phases.items() if phase and cost]
         if any(cost.duration >= .01 for cost in profiles) and not any(cost.own for cost in profiles):
-            return ["cost by function: not measured, none of it traces to the project's source"], (), ()
+            return [Report.NO_SOURCE], (), ()
         whole = next((cost.duration for cost in profiles if cost.own.total() >= .01), 0)
         if not whole:
             return [], (), ()
