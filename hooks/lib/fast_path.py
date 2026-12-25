@@ -8,9 +8,9 @@
 3. The Reviewer gets those results as facts and returns CLEAN or a patch, which is judged the same way.
 
 A tree is broken when it does not parse or fails a check the original passes. A working review replaces the draft.
-If it changes output the draft preserved without naming a defect, the Reviewer gets one chance to account for the
-change or restore the output. Otherwise the working draft wins, or the working review with an open finding if the
-draft is broken. Findings go to the caller, who falls back only when no tree works.
+If it changes output the draft preserved without naming a defect, the Reviewer gets one chance to explain it or
+replace its edits. Otherwise the working review stands with an open finding. Findings go to the caller, who falls
+back only when no tree works.
 """
 from __future__ import annotations
 
@@ -1199,10 +1199,22 @@ def run_fast_path(
                                  searchBlocks=sum("\n<<<SEARCH" in block for block in reply.blocks))
             return reply
 
-        def edit(speak, name, folder, prompt, shown):
+        def edit(speak, name, folder, prompt, shown, cause=""):
             """Apply a reply's edits, asking once more for only the blocks that do not apply."""
-            reply = again = ask(speak, name, folder, prompt)
+            reply = again = ask(speak, name, folder, prompt, cause)
             blocks = list(reply.blocks)
+            if blocks and cause:
+                git = ["git", "-C", str(root), "--literal-pathspecs"]
+                kept = subprocess.check_output(
+                    [*git, "ls-tree", "-r", "--name-only", "-z", first.tree, "--", *changed])
+                restore = set(os.fsdecode(kept).split("\0"))
+                for path in changed:
+                    if path not in restore:
+                        (root / path).unlink(missing_ok=True)
+                if kept:
+                    subprocess.run([*git, "restore", "--worktree", f"--source={first.tree}",
+                                    "--pathspec-from-file=-", "--pathspec-file-nul"],
+                                   input=kept, check=True, capture_output=True)
             while blocks:
                 entry = calls[-1]
                 try:
@@ -1381,25 +1393,11 @@ def run_fast_path(
                         accepted = False
                         prior_calls = len(calls)
                         try:
-                            answer = ask(reviewer, "reviewer", "call4", question, difference)
+                            answer, revised_files = edit(reviewer, "reviewer", "call4", question, shown, difference)
                             defects.extend(answer.notes.get("DEFECT", ()))
-                            if answer.blocks:
-                                git = ["git", "-C", str(root), "--literal-pathspecs"]
-                                kept = subprocess.check_output(
-                                    [*git, "ls-tree", "-r", "--name-only", "-z", first.tree, "--", *changed])
-                                restore = set(os.fsdecode(kept).split("\0"))
-                                for path in changed:
-                                    if path not in restore:
-                                        (root / path).unlink(missing_ok=True)
-                                if kept:
-                                    subprocess.run([*git, "restore", "--worktree", f"--source={first.tree}",
-                                                    "--pathspec-from-file=-", "--pathspec-file-nul"],
-                                                   input=kept, check=True, capture_output=True)
-                                applied = apply_blocks(root, answer.blocks, shown)
-                                calls[-1]["snappedBlocks"] = applied.snapped
-                                revised = assess((*files, *applied.files))
-                                if not revised.broken and (defects or (
-                                        revised.report.outputs and not first.report.review_difference(revised.report))):
+                            if revised_files:
+                                revised = assess((*files, *revised_files))
+                                if not revised.broken:
                                     best, accepted = revised, True
                             elif defects:
                                 accepted = True
@@ -1409,11 +1407,7 @@ def run_fast_path(
                                               "wallS": 0, **dict.fromkeys(_USAGE_KEYS, 0)})
                             calls[-1]["editError"] = str(exc)[:300]
                         if not accepted:
-                            if first.broken:
-                                unmet = [*unmet, f"review changed output without accounting for it:\n{difference}"]
-                            else:
-                                best = first
-                                result["reviewStatus"] = "dropped: unexplained output change"
+                            unmet = [*unmet, f"the review changed this output and did not say why:\n{difference}"]
                 if recovered and best is first:
                     best = replace(first, report=measure(operation, head, first.tree))
             except (FastPathError, PatchError) as exc:
