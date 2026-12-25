@@ -10,7 +10,7 @@
 A tree is broken when it does not parse or fails a check the original passes. A working review replaces the draft.
 If it changes output the draft preserved without naming a defect, the Reviewer gets one chance to account for the
 change or restore the output. Otherwise the working draft wins, or the working review with an open finding if the
-draft is broken. Findings and slowdowns go to the caller, who falls back only when no tree works.
+draft is broken. Findings go to the caller, who falls back only when no tree works.
 """
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ from hooks.lib.runtime_compare import Lab, Operation, Report, Run, Unmeasured, e
 from hooks.lib.structured_patch import PatchError, apply_blocks, compute_worktree_sha
 
 CALL_SECONDS = 1800
-_NOTE_RE = re.compile(r"(CHECK|BUILD|RUN|DEFECT|OPEN|REMAINING):\s*`?(\S.*)")
+_NOTE_RE = re.compile(r"(CHECK|BUILD|RUN|DEFECT|OPEN):\s*`?(\S.*)")
 _RANGE_RE = re.compile(
     r"^(?:[-*+][ \t]+)?`?((?!\s)[^`:\x00-\x1f]+(?<!\s)):L?(\d+)(?:-L?(\d+))?`?(?:[ \t]*(?:#.*|\(.*\)))?$"
 )
@@ -148,9 +148,7 @@ _REVIEWER_DIRECTIVE = (
     "Reply CLEAN only if nothing is worth changing and no measured phase still redoes avoidable work. Otherwise reply with "
     "edits against the CURRENT candidate, after one `DEFECT: input, wrong result, cause` line for each real defect they fix. "
     "They are applied if the check passes, so give up measured speed only to fix a defect. Write `OPEN: requirement, reason` only "
-    "for a task requirement the change misses and you cannot fix from what is shown. Answer every REPEATED or GROWS row, "
-    "even with CLEAN: remove the work or write one `REMAINING: function, count, reason it cannot be avoided` line per row, "
-    "copying the function's path:line and name and giving the marked counts.\n"
+    "for a task requirement the change misses and you cannot fix from what is shown.\n"
 )
 
 
@@ -1179,8 +1177,7 @@ def run_fast_path(
     root, project = Path(repo_root).resolve(strict=True), Path(project_root).resolve(strict=True)
     task_section, head = f"=== TASK ===\n{task.strip()}\n\n", _head_tree(root)
     calls: list[dict[str, object]] = []
-    remaining = []
-    result: dict[str, object] = {"calls": calls, "reviewStatus": "not reached", "remaining": remaining}
+    result: dict[str, object] = {"calls": calls, "reviewStatus": "not reached"}
     stage = "selector"
 
     with ExitStack() as cleanup:
@@ -1198,8 +1195,6 @@ def run_fast_path(
             if call.rc:
                 raise FastPathError(f"{name} failed with rc={call.rc}: {call.stderr}")
             reply = parse_reply(call.reply)
-            if name in ("reviewer", "reviewer_blocks"):
-                remaining.extend(reply.notes.get("REMAINING", ()))
             if name != "selector" and (reply.blocks or cause):
                 calls[-1].update(rangeBlocks=sum("\n<<<RANGE " in block for block in reply.blocks),
                                  searchBlocks=sum("\n<<<SEARCH" in block for block in reply.blocks))
@@ -1422,20 +1417,10 @@ def run_fast_path(
                                 result["reviewStatus"] = "dropped: unexplained output change"
                 if recovered and best is first:
                     best = replace(first, report=measure(operation, head, first.tree))
-                # The review has judged what it was shown.
-                judged = first.report.phases
             except (FastPathError, PatchError) as exc:
-                result["reviewStatus"], unmet, judged = f"failed: {exc}"[:300], ["the change was not reviewed"], ()
-            # The review's own edits can move a function it answered for to another line.
-            answers = [re.sub(r":\d+ ", " ", answer, count=1) for answer in remaining]
-            for label, mark in best.report.marks:
-                named = re.sub(r":\d+ ", " ", label, count=1) + ","
-                if answer := next((answer for answer in answers if answer.startswith(named)), None):
-                    answers.remove(answer)
-                else:
-                    remaining.append(mark)
-            if slower := [phase.text for phase in best.report.phases if phase.worse(judged)]:
-                unmet = [*unmet, "worse than the original, which the request must need or the code must fix: " + "; ".join(slower)]
+                result["reviewStatus"], unmet = f"failed: {exc}"[:300], ["the change was not reviewed"]
+            if failures := [phase.text for phase in best.report.phases if phase.failed]:
+                unmet = [*unmet, "the measured command fails on the result: " + "; ".join(failures)]
             if best.check and best.check.rc and not best.broken:
                 unmet = [*unmet, f"{command} exits {original.rc} on the original and {best.check.rc} on the result, "
                                 f"so it did not verify the change:\n{best.check.tail[-1500:]}"]

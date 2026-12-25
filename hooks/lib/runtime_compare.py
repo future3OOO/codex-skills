@@ -178,7 +178,6 @@ class Report:
     sites: tuple[tuple[str, int], ...] = ()
     measured: bool = True
     phases: tuple[_Phase, ...] = ()
-    marks: tuple[tuple[str, str], ...] = ()
     outputs: tuple[bytes, bytes] | None = None
 
     def review_difference(self, review: Report) -> str:
@@ -263,16 +262,10 @@ class _Costs:
 @dataclass(frozen=True, slots=True)
 class _Phase:
     text: str  # its name, a colon and what it cost
-    ratio: float = 1.0  # the last version's cost over the first's
-    least: float = 1.0  # that the pairs allow, at 99%
     cost: float = 0.0  # of the last version, in ms of CPU
     wrote: tuple[float, ...] = (0.0,)  # by each version, in bytes
     elapsed_worse: bool = False
-
-    def worse(self, judged: Sequence[_Phase]) -> bool:
-        """Failing, or settled slower than the first version, unless a review has judged about as much."""
-        seen = next((phase.ratio for phase in judged if phase.name == self.name), 1)
-        return self.least > 1.05 and self.ratio > (1.25 * seen if 1.05 < seen < math.inf else 1)
+    failed: bool = False
 
     @property
     def name(self) -> str:
@@ -588,7 +581,7 @@ class Lab:
 
             def broken(rows, at=""):
                 """The versions without a result. Where the original has one, the lead must hear of it."""
-                return [_Phase(f"{name}{at}: exit {row.rc}: {row.tail[-1200:] or 'no output'}", *(math.inf if name == "after" else 1.0,) * 2)
+                return [_Phase(f"{name}{at}: exit {row.rc}: {row.tail[-1200:] or 'no output'}", failed=name == "after")
                         for name, row in zip(names, rows) if not row.usable]
 
             def climb(name, states):
@@ -730,7 +723,7 @@ class Lab:
             for job in jobs:
                 job.result()
             edits = self._edited(trees, visible) if len(trees) == 2 and visible else {}
-            sites, marks, reasons = {}, {}, {}
+            sites, reasons = {}, {}
             lines.extend(phase.text for phase in results if phase.text)
             after_phases = len(lines)
             if len(trees) == 2:
@@ -744,15 +737,14 @@ class Lab:
                     more_bytes(f"{phase.name} writes", phase.wrote)
                 more_bytes("left behind", retained)
             for table, (_, axis, size, _) in zip(profiles, views):
-                shown, places, marked = self._owners(table, edits, axis, size, names[-1], reasons, worse)
+                shown, places = self._owners(table, edits, axis, size, names[-1], reasons, worse)
                 lines.extend(shown)
                 sites.update(dict.fromkeys(places))
-                marks.update(dict.fromkeys(marked))
             if worse:
                 lines.insert(after_phases, "worse than the original: " + "; ".join(worse))
             if reasons:
                 lines.append("calls not counted: " + "; ".join(reasons))
-        return Report("\n".join(lines), tuple(sites), not failed, (*results, *failures), tuple(marks), outputs)
+        return Report("\n".join(lines), tuple(sites), not failed, (*results, *failures), outputs)
 
     def _append(self, version: _Version, state: Path, name: str, seed: Path | None = None) -> None:
         """Add a line to one file in this state, keeping its mode."""
@@ -1047,10 +1039,10 @@ class Lab:
     def _owners(self, versions, edits, axis, size, last, reasons, worse=None):
         profiles = [cost for phases in versions.values() for phase, cost in phases.items() if phase and cost]
         if any(cost.duration >= .01 for cost in profiles) and not any(cost.own for cost in profiles):
-            return [Report.NO_SOURCE], (), ()
+            return [Report.NO_SOURCE], ()
         whole = next((cost.duration for cost in profiles if cost.own.total() >= .01), 0)
         if not whole:
-            return [], (), ()
+            return [], ()
         shared = [phase for phase in next(iter(versions.values()), ()) if phase and any(p[phase] for p in versions.values())]
         tables, lines, most, touched = {}, {}, Counter(), {}
         keys, longest, steady = {}, Counter(), Counter()
@@ -1093,8 +1085,8 @@ class Lab:
         top = sorted(touched, key=longest.get, reverse=True)
         top.extend(owner for owner, share in most.most_common(16) if share > .02 and owner not in touched)
         if not top:
-            return [], (), ()
-        shown, marks = [], []
+            return [], ()
+        shown = []
 
         def timed(seconds):
             return f"{seconds * 1e3:,.3g} ms" if seconds >= 1e-3 else f"{seconds * 1e6:.3g} µs"
@@ -1103,7 +1095,7 @@ class Lab:
             path, name, _ = owner
             rel = path.removeprefix(f"{self.project}/")
             label = f"{rel}:{lines[owner]} {name[:60]}"
-            cells, growth, flags = [], [], []
+            cells, growth = [], []
             first, inside, detail = {}, {}, ""
             for phase in shared:
                 pair = []
@@ -1134,15 +1126,6 @@ class Lab:
                             prefix = f"{number:,} x " if number is not None else ""
                             location = ", " + "/".join(file.rsplit("/", 3)[-3:]) if file and file != "~" else ""
                             detail = f"  [{spent / cost.own[key]:.0%} of its own time is inside {prefix}{function[:60]}{location}]"
-                    if phase in ("repeated", "repeated after it") and re.match(r"\w", name):
-                        column = int(owner in touched)
-                        again, fresh = (table[at][column].get(owner, 0) if at in table else 0 for at in (phase, shared[0]))
-                        if again > .01 * cost.duration and 10 * again >= fresh:
-                            if key in cost.inside and count:
-                                work = f"{count:,} calls with {round(cost.inside[key]):,} calls inside"
-                            else:
-                                work = f"{f'{count:,} calls, ' if count else ''}{timed(again)}" + ("" if column else " of its own")
-                            flags.append(f"REPEATED {phase}: {work}")
                 cells.append(" -> ".join(pair))
             if size > 1:
                 for version, table in tables.items():
@@ -1156,8 +1139,6 @@ class Lab:
                     else:
                         ratio = f"{large / small:.3g}x" if small else "new" if large else "0x"
                         growth.append(f"{small}→{large} ({ratio})")
-                        if version == last and large > 5 * small:
-                            flags.append(f"GROWS {axis}: {small}→{large}")
                 cells.append(" -> ".join(growth))
             if owner in touched:
                 cells.append("EDITED")
@@ -1168,12 +1149,10 @@ class Lab:
                         before, after = (inside[version] for version in versions)
                         if 10 * after > 11 * before:
                             worse.append(f"{label} calls inside {counts}")
-            if flags:
-                marks.append((label, f"{label}, {', '.join(flags)}"))
-            shown.append("  ".join((*cells, label, *flags)) + detail)
+            shown.append("  ".join((*cells, label)) + detail)
         growth_header = f", calls {axis}={size // 4}→{size}" if size > 1 else ""
         return ([f"cost by function with everything it calls, {' -> '.join(versions)}, calls × time per call "
-                 f"(time alone is total; {', '.join(shared)}{growth_header}):", *shown], sites, marks)
+                 f"(time alone is total; {', '.join(shared)}{growth_header}):", *shown], sites)
 
 
 def _unescaped(text: str) -> str:
@@ -1383,7 +1362,7 @@ def _settle(versions, phase, lanes) -> _Phase:
     # Exact two-sided sign intervals, allowing for repeated looks. For independent pairs
     # sum(2 * sum(comb(n,i) for i in range(cut+1)) / 2**n) over these looks is 0.0098.
     cuts = {8: 0, 16: 1, 20: 2, 24: 3, 28: 4, 32: 6, 36: 6, 40: 7}
-    pairs, changed, end, verdict, low = [], 0, time.monotonic() + SETTLE_SECONDS, "not settled", 0.0
+    pairs, changed, end, verdict = [], 0, time.monotonic() + SETTLE_SECONDS, "not settled"
     with ThreadPoolExecutor(sum(map(len, lanes))) as pool:
         # Pairs count only once a look is reached, so the time limit may stop at a look but not just short of one.
         while verdict == "not settled" and len(pairs) < 40 and time.monotonic() < end + (len(pairs) not in cuts) * SETTLE_SECONDS:
@@ -1410,7 +1389,7 @@ def _settle(versions, phase, lanes) -> _Phase:
     return _Phase(f"{phase}: {_shown(cost, 1000, 1)} ms CPU" + (f", {ratio:.2f}x, {verdict} ({len(pairs)} pairs)" if len(versions) > 1 else "")
                   + f", {_shown(elapsed, 1000)} ms elapsed" + (f", writes {_shown(wrote, 1e-3)} KB" if max(wrote) >= 1000 else "")
                   + (f", prints a different result in {changed}" if changed else ""),
-                  ratio, math.exp(low), cost[-1] * 1000, tuple(wrote), elapsed_worse)
+                  cost[-1] * 1000, tuple(wrote), elapsed_worse)
 
 
 def _shown(values: Sequence[float], scale: float, digits: int = 0) -> str:
