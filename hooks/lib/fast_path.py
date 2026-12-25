@@ -705,6 +705,10 @@ def _syntax_error(root: Path, files: Sequence[str], lab: Lab, tree: str) -> str:
     return ""
 
 
+def _task_names(task: str) -> set[str]:
+    return {word for word in re.findall(r"\w+", task) if "_" in word or any(c.isupper() for c in word[1:])}
+
+
 def _locate_ranges(root: Path, task: str, command: str, read: Sequence[str]):
     tracked = set(_tracked_source_files(root))
     check_files = {os.path.normpath(word.partition("=")[2] if word.startswith("-") and "=" in word else word)
@@ -715,7 +719,7 @@ def _locate_ranges(root: Path, task: str, command: str, read: Sequence[str]):
         rel = word.removeprefix("./")
         if rel in tracked and rel not in check_files:
             named[rel] = None
-    names = {word for word in re.findall(r"\w+", task) if "_" in word or any(c.isupper() for c in word[1:])}
+    names = _task_names(task)
     if not named and not names:
         return []
     ranges = []
@@ -1270,9 +1274,24 @@ def run_fast_path(
                 source, selected, _ = _select_ranges(root, ranges, 1500)
                 whole = {(rel, end) for rel, start, end in selected if start == 1}
                 detail, index, rest = outline[len(facts):].partition("# [package-index]\n")
+                names, read = _task_names(task), set(checked.read)
+                match_name = re.compile(r"\b(?:" + "|".join(names) + r")\b").search if names else None
+
+                def trim(m):
+                    if (m[2], int(m[3])) in whole:
+                        return m[1]
+                    if not match_name or m[2] in read or m[0] == m[1]:
+                        return m[0]
+                    lines = (root / m[2]).read_text(encoding="utf-8", errors="replace").splitlines()
+                    return m[1] + "".join(
+                        line for line in m[0][len(m[1]):].splitlines(keepends=True)
+                        if not (span := _OUTLINE_SPAN_RE.match(line))
+                        or any(map(match_name, lines[int(span[3]) - 1:int(span[4])]))
+                    )
+
+                boundary = r"^# (?![^\n]* \d+-\d+$)" if names else r"^# "
                 outline = facts + re.sub(
-                    r"(?m)^(# (.+) (\d+)\n)(?s:.*?)(?=^# |\Z)",
-                    lambda m: m[1] if (m[2], int(m[3])) in whole else m[0], detail,
+                    rf"(?m)^(# (.+) (\d+)\n)(?s:.*?)(?={boundary}|\Z)", trim, detail,
                 ) + index + rest
                 source = f"\n{_check_text(project, named, checked, recipe=True)}=== SOURCE EXCERPTS ===\n{source}"
                 instructions = _LOCATE_INSTRUCTIONS.format(context="the supplied context") + (
