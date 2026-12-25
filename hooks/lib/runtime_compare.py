@@ -621,8 +621,11 @@ class Lab:
             if len(failures) == len(trees):
                 raise Unmeasured("\n".join(phase.text for phase in failures))
             if max(row.seconds for row in initial) > SLOW_SECONDS:
-                raise Unmeasured("too slow to compare by repeated runs, one run each: " + " -> ".join(
+                reason = Unmeasured("too slow to compare by repeated runs, one run each: " + " -> ".join(
                     f"{row.cpu:.1f}" for row in initial) + " s CPU", failures)
+                outputs = (initial[0].out, initial[-1].out) if len(trees) == 2 and not failed else None
+                return Report(f"RUN: {operation.run}\nnot measured: {reason}", measured=False,
+                              phases=reason.failures, outputs=outputs)
             # Many small cases and one large one spend their time in different code, so each size is grown and compared alone.
             views = [("fresh process", "N", 1, {1: initial})]
             if not failed and operation.files:
