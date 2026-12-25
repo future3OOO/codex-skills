@@ -980,10 +980,11 @@ def make_codex_runner(*, model: str = "gpt-6.3-astra", effort: str = "low", inst
     if auth_src is None:
         raise FastPathError(f"codex auth.json not found at {default_auth}")
     # The model's own entry asks for tools that no feature turns off.
+    # With use_responses_lite, Codex sends the instructions twice.
     try:
         listed = json.loads((auth_src.parent / "models_cache.json").read_bytes())["models"]
         entry = next(entry for entry in listed if entry["slug"] == model)
-        catalog = json.dumps({"models": [{**{key: entry[key] for key in entry.keys() - {"tool_mode", "apply_patch_tool_type"}},
+        catalog = json.dumps({"models": [{**{key: entry[key] for key in entry.keys() - {"tool_mode", "apply_patch_tool_type", "use_responses_lite"}},
                                           "experimental_supported_tools": [], "supports_search_tool": False, "shell_type": "disabled"}]})
     except (OSError, ValueError, LookupError, TypeError, StopIteration):
         catalog = ""
