@@ -1247,7 +1247,7 @@ def run_fast_path(
                 words[0] = str(project / words[0])
             return words
 
-        def measure(operation, *trees, timed=True):
+        def measure(operation, *trees, timed=True, profile=True):
             if operation is None:
                 return Report("not measured: no command performs the operation", measured=False)
             try:
@@ -1255,15 +1255,18 @@ def run_fast_path(
                     raise Unmeasured("this is the repository's check, whose cost says nothing about the change")
                 if operation.files and original:
                     operation = replace(operation, environment=original.environment)
-                return lab.measure(operation, trees, timed=timed)
+                return lab.measure(operation, trees, timed=timed, profile=profile)
             except (Unmeasured, OSError, ValueError, subprocess.SubprocessError) as exc:
                 return Report(f"RUN: {operation.run}\nnot measured: {exc}", measured=False, phases=getattr(exc, "failures", ()))
 
-        def assess(files):
+        def assess(files, *known):
             """Check, gate and measure the scratch checkout against the original."""
             tree = compute_worktree_sha(root)
             if not tree:
                 raise FastPathError("the candidate tree could not be written")
+            for candidate in known:
+                if tree == candidate.tree:
+                    return candidate
             checked = pool.submit(lab.check, tree, command) if command else None
             compared = pool.submit(measure, operation, head, tree, timed=stage != "review")
             try:
@@ -1384,7 +1387,7 @@ def run_fast_path(
                     result.update(reviewStatus="dropped: it breaks the check" if second.broken else "repaired",
                                   defects=defects)
                     best = first if second.broken else second
-                    cost = measure(operation, first.tree, second.tree) if not second.broken and not unmeasured else None
+                    cost = measure(operation, first.tree, second.tree, profile=False) if not second.broken and not unmeasured else None
                     difference = first.report.review_difference(second.report) if not second.broken and not defects else ""
                     if difference or cost and cost.worse:
                         question = (
@@ -1403,7 +1406,9 @@ def run_fast_path(
                                 f"Your edits cost more than the CURRENT candidate: {worse}\n"
                                 f"CURRENT candidate (before) and your edits (after):\n{phases}\n"
                                 "Send your complete edits again against the same CURRENT candidate without these "
-                                "increases, keeping every repair of a wrong result. They replace your earlier reply.\n"
+                                "increases, keeping every repair of a wrong result. Write one "
+                                "`DEFECT: input, wrong result, cause` line for each repair you keep. "
+                                "Your edits replace your earlier reply.\n"
                             )
                         accepted = False
                         prior_calls = len(calls)
@@ -1411,11 +1416,13 @@ def run_fast_path(
                             answer, revised_files = edit(reviewer, "reviewer", "call4", question, shown, cause)
                             defects.extend(answer.notes.get("DEFECT", ()))
                             if revised_files:
-                                revised = assess((*files, *revised_files))
+                                revised = assess((*files, *revised_files), first, second)
                                 if not revised.broken:
                                     best, accepted = revised, True
-                                    if not unmeasured and revised.tree != second.tree:
-                                        cost = measure(operation, first.tree, revised.tree)
+                                    if revised is first:
+                                        cost = None
+                                    elif not unmeasured and revised is not second:
+                                        cost = measure(operation, first.tree, revised.tree, profile=False)
                             elif defects:
                                 accepted = True
                         except (FastPathError, PatchError, OSError, subprocess.SubprocessError) as exc:
@@ -1427,8 +1434,8 @@ def run_fast_path(
                             findings.append(f"the review changed this output and did not say why:\n{difference}")
                         if (cost and cost.worse and not defects and not first.broken
                                 and not (first.gate and not best.gate)
-                                and cost.outputs and cost.outputs[0] == cost.outputs[1]
-                                and not any(phase.changed or phase.verdict == "less CPU" for phase in cost.phases)):
+                                and not any(phase.verdict == "less CPU" for phase in cost.phases)
+                                and cost.same_output()):
                             best = first
                             result["reviewStatus"] = "dropped: slower than the draft"
                 if recovered and best is first:

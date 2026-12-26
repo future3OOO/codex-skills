@@ -27,7 +27,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from functools import partial
+from functools import cache, partial
 from itertools import cycle, islice
 from pathlib import Path
 from statistics import median
@@ -40,6 +40,8 @@ from .repo_identity import CanonicalRoot, RepoIdentity
 RUN_SECONDS, SETTLE_SECONDS, SLOW_SECONDS = 30, 8, 2
 MARGIN = math.log(1.05)  # a smaller difference is not reported as better or worse
 _SHELLS = frozenset({"env", "sh", "bash", "dash"})
+# Test the opening word boundary after the first hex digit so the scanner can skip non-starters.
+_MASK = partial(re.compile(r"[0-9a-fA-F](?<!\w.)[0-9a-fA-F]{11,}\b|\d+").sub, "#")
 _WORD = r'"(?:[^"\\]|\\.)*"(?:\.\.\.)?'
 _STARTED = re.compile(rf"execve\({_WORD}, \[((?:{_WORD}(?:, )?)*)\], \[((?:{_WORD}(?:, )?)*)\]")
 # A shell's own, and those the engine sets. Without the bytecode cache, a measured command would compile everything in every run.
@@ -181,6 +183,13 @@ class Report:
     outputs: tuple[bytes, bytes] | None = None
     worse: tuple[str, ...] = ()
 
+    def same_output(self) -> bool:
+        if not self.outputs:
+            return False
+        before, after = self.outputs
+        return before == after or _MASK(before.decode("utf-8", "backslashreplace")) == _MASK(
+            after.decode("utf-8", "backslashreplace"))
+
     def review_difference(self, review: Report) -> str:
         """Output the draft preserved and the review changed, excluding variation in the original."""
         if not self.outputs or not review.outputs:
@@ -190,17 +199,10 @@ class Report:
         if after == before or after == draft or after == repeated:
             return ""
 
-        normalized = {}
-        mask = re.compile(r"\b[0-9a-fA-F]{12,}\b|\d+").sub
+        normalize = cache(_MASK)
 
         def lines(data):
-            result = data.decode("utf-8", "backslashreplace").splitlines()
-            for index, line in enumerate(result):
-                value = normalized.get(line)
-                if value is None:
-                    normalized[line] = value = mask("#", line)
-                result[index] = value
-            return result
+            return list(map(normalize, data.decode("utf-8", "backslashreplace").splitlines()))
 
         original = lines(before)
         reviewed = lines(after)
@@ -268,7 +270,6 @@ class _Phase:
     elapsed_worse: bool = False
     failed: bool = False
     verdict: str = ""
-    changed: int = 0
 
     @property
     def name(self) -> str:
@@ -558,7 +559,7 @@ class Lab:
         finally:
             remove_execution_tree(state)
 
-    def measure(self, operation: Operation, trees: Sequence[str], *, timed=True) -> Report:
+    def measure(self, operation: Operation, trees: Sequence[str], *, timed=True, profile=True) -> Report:
         """Describe the operation on one tree, or compare it on two.
 
         Saved-state repeats require a regular file left by the run, not just a write or a build product.
@@ -696,10 +697,11 @@ class Lab:
                 sample = fresh if len(versions) > 1 or compiled and size == 1 else lambda *_, row=rows[size][0]: row
                 if not failed:
                     settled.append(pool.submit(_settle, versions, phase, [[partial(sample, version, sizes) for version in versions]] * lanes))
-                tables.append({name: pool.submit(
-                    self._profiles, version, (operation.run, *sizes.items()), folder, partial(launch, version, sizes=sizes), phase,
-                    lambda state=stateful and not failed and axis == "N": (reads.result()[1] or [""])[0] if state else None)
-                    for name, version, row in zip(names, versions, rows[size]) if row.usable})
+                if profile:
+                    tables.append({name: pool.submit(
+                        self._profiles, version, (operation.run, *sizes.items()), folder, partial(launch, version, sizes=sizes), phase,
+                        lambda state=stateful and not failed and axis == "N": (reads.result()[1] or [""])[0] if state else None)
+                        for name, version, row in zip(names, versions, rows[size]) if row.usable})
             saves = [pool.submit(phase) for phase in ((repeated, edited) if stateful and not failed else ())]
             for phase, axis, size, rows in views:
                 if size > 1:
@@ -1427,7 +1429,7 @@ def _settle(versions, phase, lanes) -> _Phase:
     return _Phase(f"{phase}: {_shown(cost, 1000, 1)} ms CPU" + (f", {ratio:.2f}x, {verdict} ({len(pairs)} pairs)" if len(versions) > 1 else "")
                   + f", {_shown(elapsed, 1000)} ms elapsed" + (f", writes {_shown(wrote, 1e-3)} KB" if max(wrote) >= 1000 else "")
                   + (f", prints a different result in {changed}" if changed else ""),
-                  cost[-1] * 1000, tuple(wrote), elapsed_worse, verdict=verdict, changed=changed)
+                  cost[-1] * 1000, tuple(wrote), elapsed_worse, verdict=verdict)
 
 
 def _shown(values: Sequence[float], scale: float, digits: int = 0) -> str:
