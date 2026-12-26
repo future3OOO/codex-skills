@@ -114,8 +114,7 @@ _WORK_INSTRUCTIONS = (
 )
 
 _WRITER_DIRECTIVE = (
-    "Implement the requested change and the test updates it requires. Preserve every other outcome of each guard, condition "
-    "and variable you change, including boundary, delimiter, character, whitespace, empty and error cases.\n"
+    "Implement the requested change and the test updates it requires.\n"
 )
 
 _DRIVER_DIRECTIVE = (
