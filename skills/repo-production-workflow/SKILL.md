@@ -27,6 +27,8 @@ to wait on or poll.
   On success, `nextAction` is `complete`. Stop there. No workflow pass is created.
   `resolve` means the edits are applied but `open` lists what they leave unfinished:
   fix that in the checkout, run the repository's check and stop.
+  For both `complete` and `resolve`, state any `unmet` notes in your final reply
+  as requirements the change may not meet; edit nothing for them.
   A failed attempt, a missing request or a same-task resume uses the normal workflow.
   Use plain `begin` unless the user asks to opt out with `--no-fast` or
   `WORKFLOW_NO_FAST=1`. In a fresh session the opening message supplies the
@@ -130,9 +132,7 @@ a repair that could not be applied, a look's open question, which an edit or a
 ### 7. Completion
 
 A fast completion reports the applied tree, measurements and model usage directly. It creates
-no ledger or probe folder and needs no follow-up call. In your final reply, give the before
-and after numbers for every `EDITED` function in `measurement` and every entry of `remaining`.
-These are for reporting, not a reason to edit anything. For the normal pass,
+no ledger or probe folder and needs no follow-up call. For the normal pass,
 completion is a state, with no call left: every probe passes, the
 gate passes, no finding is open, and the code and folder are exactly those the final
 advisor's second look judged clean, those its applied repair left, or those on which the lead's

@@ -416,11 +416,14 @@ def _try_begin_fast(identity: RepoIdentity, args: argparse.Namespace, intent: st
     if result and result["fast"] == "applied":
         result.pop("originalMeasurement", None)
         result.pop("draftMeasurement", None)
-        if unmet := result.get("open"):
-            return {**result, "nextAction": "resolve", "next": "Fast path applied the edits. Resolve these in the checkout, run "
-                    "the repository's check, then stop: " + "; ".join(unmet)}
-        return {**result, "nextAction": "complete",
-                "next": "Fast path applied the verified edits and passed the quality gate. No further workflow call is needed."}
+        if findings := result.get("open"):
+            result.update(nextAction="resolve", next="Fast path applied the edits. Resolve these in the checkout, run "
+                          "the repository's check, then stop: " + "; ".join(findings))
+        else:
+            result.update(nextAction="complete", next="Fast path applied the verified edits and passed the quality gate. "
+                          "No further workflow call is needed.")
+        if result.get("unmet"):
+            result["next"] += "\nIn your final reply, state the notes in `unmet` as requirements the change may not meet; edit nothing for them."
     return result
 
 

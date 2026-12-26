@@ -1177,7 +1177,8 @@ def run_fast_path(
     root, project = Path(repo_root).resolve(strict=True), Path(project_root).resolve(strict=True)
     task_section, head = f"=== TASK ===\n{task.strip()}\n\n", _head_tree(root)
     calls: list[dict[str, object]] = []
-    result: dict[str, object] = {"calls": calls, "reviewStatus": "not reached"}
+    unmet: list[str] = []
+    result: dict[str, object] = {"calls": calls, "reviewStatus": "not reached", "unmet": unmet}
     stage = "selector"
 
     with ExitStack() as cleanup:
@@ -1195,6 +1196,8 @@ def run_fast_path(
             if call.rc:
                 raise FastPathError(f"{name} failed with rc={call.rc}: {call.stderr}")
             reply = parse_reply(call.reply)
+            if name == "reviewer":
+                unmet.extend(reply.notes.get("OPEN", ()))
             if name != "selector" and (reply.blocks or cause):
                 calls[-1].update(rangeBlocks=sum("\n<<<RANGE " in block for block in reply.blocks),
                                  searchBlocks=sum("\n<<<SEARCH" in block for block in reply.blocks))
@@ -1364,6 +1367,7 @@ def run_fast_path(
                 sites[:0] = _check_sites(project, lab, first.tree, first.check)
             context += _hotspot_source(root, sites, 1500, spans, shown=spans)
             unmeasured = not first.report.measured
+            findings: list[str] = []
             try:
                 reviewer = role("review", review_model or model, review_effort, instructions)
                 shown = _shown_files(root, spans)
@@ -1376,7 +1380,6 @@ def run_fast_path(
                 result["reviewStatus"] = "clean"
                 if recovered := unmeasured and reply.operation:
                     operation = replace(recovered, **supplied)
-                unmet = reply.notes.get("OPEN", [])
                 if changed:
                     defects = list(reply.notes.get("DEFECT", ()))
                     second = assess((*files, *changed))
@@ -1408,18 +1411,20 @@ def run_fast_path(
                                               "wallS": 0, **dict.fromkeys(_USAGE_KEYS, 0)})
                             calls[-1]["editError"] = str(exc)[:300]
                         if not accepted:
-                            unmet = [*unmet, f"the review changed this output and did not say why:\n{difference}"]
+                            findings.append(f"the review changed this output and did not say why:\n{difference}")
                 if recovered and best is first:
                     best = replace(first, report=measure(operation, head, first.tree))
             except (FastPathError, PatchError) as exc:
-                result["reviewStatus"], unmet = f"failed: {exc}"[:300], ["the change was not reviewed"]
+                result["reviewStatus"] = f"failed: {exc}"[:300]
+                findings.append("the change was not reviewed")
             if failures := [phase.text for phase in best.report.phases if phase.failed]:
-                unmet = [*unmet, "the measured command fails on the result: " + "; ".join(failures)]
+                findings.append("the measured command fails on the result: " + "; ".join(failures))
             if best.check and best.check.rc and not best.broken:
-                unmet = [*unmet, f"{command} exits {original.rc} on the original and {best.check.rc} on the result, "
-                                f"so it did not verify the change:\n{best.check.tail[-1500:]}"]
-            result.update(tree=best.tree, check=command or "",
-                          open=[*unmet, *([f"quality gate:\n{best.gate[:3000]}"] if best.gate else [])])
+                findings.append(f"{command} exits {original.rc} on the original and {best.check.rc} on the result, "
+                                f"so it did not verify the change:\n{best.check.tail[-1500:]}")
+            if best.gate:
+                findings.append(f"quality gate:\n{best.gate[:3000]}")
+            result.update(tree=best.tree, check=command or "", open=findings)
             if best.broken:
                 raise FastPathError(best.broken)
         except (FastPathError, PatchError) as exc:
