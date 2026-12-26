@@ -1426,6 +1426,7 @@ def run_fast_path(
                         if difference and not accepted:
                             findings.append(f"the review changed this output and did not say why:\n{difference}")
                         if (cost and cost.worse and not defects and not first.broken
+                                and not (first.gate and not best.gate)
                                 and cost.outputs and cost.outputs[0] == cost.outputs[1]
                                 and not any(phase.changed or phase.verdict == "less CPU" for phase in cost.phases)):
                             best = first
