@@ -179,6 +179,7 @@ class Report:
     measured: bool = True
     phases: tuple[_Phase, ...] = ()
     outputs: tuple[bytes, bytes] | None = None
+    worse: tuple[str, ...] = ()
 
     def review_difference(self, review: Report) -> str:
         """Output the draft preserved and the review changed, excluding variation in the original."""
@@ -266,6 +267,8 @@ class _Phase:
     wrote: tuple[float, ...] = (0.0,)  # by each version, in bytes
     elapsed_worse: bool = False
     failed: bool = False
+    verdict: str = ""
+    changed: int = 0
 
     @property
     def name(self) -> str:
@@ -735,10 +738,13 @@ class Lab:
                         worse.append(f"{label} {_shown(values, 1)} bytes")
 
                 for phase in results:
+                    if phase.verdict == "more CPU":
+                        worse.append(f"{phase.name} more CPU")
                     if phase.elapsed_worse:
                         worse.append(f"{phase.name} elapsed time")
                     more_bytes(f"{phase.name} writes", phase.wrote)
                 more_bytes("left behind", retained)
+            regressions = tuple(worse)
             for table, (_, axis, size, _) in zip(profiles, views):
                 shown, places = self._owners(table, edits, axis, size, names[-1], reasons, worse)
                 lines.extend(shown)
@@ -747,7 +753,7 @@ class Lab:
                 lines.insert(after_phases, "worse than the original: " + "; ".join(worse))
             if reasons:
                 lines.append("calls not counted: " + "; ".join(reasons))
-        return Report("\n".join(lines), tuple(sites), not failed, (*results, *failures), outputs)
+        return Report("\n".join(lines), tuple(sites), not failed, (*results, *failures), outputs, regressions)
 
     def _append(self, version: _Version, state: Path, name: str, seed: Path | None = None) -> None:
         """Add a line to one file in this state, keeping its mode."""
@@ -1421,7 +1427,7 @@ def _settle(versions, phase, lanes) -> _Phase:
     return _Phase(f"{phase}: {_shown(cost, 1000, 1)} ms CPU" + (f", {ratio:.2f}x, {verdict} ({len(pairs)} pairs)" if len(versions) > 1 else "")
                   + f", {_shown(elapsed, 1000)} ms elapsed" + (f", writes {_shown(wrote, 1e-3)} KB" if max(wrote) >= 1000 else "")
                   + (f", prints a different result in {changed}" if changed else ""),
-                  cost[-1] * 1000, tuple(wrote), elapsed_worse)
+                  cost[-1] * 1000, tuple(wrote), elapsed_worse, verdict=verdict, changed=changed)
 
 
 def _shown(values: Sequence[float], scale: float, digits: int = 0) -> str:
