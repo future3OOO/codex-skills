@@ -1250,7 +1250,7 @@ def run_fast_path(
             try:
                 if command and (words := invocation(command)) and words == invocation(operation.run):
                     raise Unmeasured("this is the repository's check, whose cost says nothing about the change")
-                return lab.measure(operation, trees)
+                return lab.measure(operation, trees, timed=stage != "review")
             except (Unmeasured, OSError, ValueError, subprocess.SubprocessError) as exc:
                 return Report(f"RUN: {operation.run}\nnot measured: {exc}", measured=False, phases=getattr(exc, "failures", ()))
 
@@ -1418,7 +1418,7 @@ def run_fast_path(
             if best.check and best.check.rc and not best.broken:
                 unmet = [*unmet, f"{command} exits {original.rc} on the original and {best.check.rc} on the result, "
                                 f"so it did not verify the change:\n{best.check.tail[-1500:]}"]
-            result.update(tree=best.tree, measurement=best.report.text, check=command or "",
+            result.update(tree=best.tree, check=command or "",
                           open=[*unmet, *([f"quality gate:\n{best.gate[:3000]}"] if best.gate else [])])
             if best.broken:
                 raise FastPathError(best.broken)

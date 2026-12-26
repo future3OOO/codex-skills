@@ -554,7 +554,7 @@ class Lab:
         finally:
             remove_execution_tree(state)
 
-    def measure(self, operation: Operation, trees: Sequence[str]) -> Report:
+    def measure(self, operation: Operation, trees: Sequence[str], *, timed=True) -> Report:
         """Describe the operation on one tree, or compare it on two.
 
         Saved-state repeats require a regular file left by the run, not just a write or a build product.
@@ -613,16 +613,16 @@ class Lab:
                     rows[size] = grown
                 return size, rows, states, work > .01 and work > .3 * max(idle)
 
-            empty = not any(versions[-1].bytecode.iterdir())
+            empty = timed and not any(versions[-1].bytecode.iterdir())
             initial, states = grow({})
             compiled = empty and any(versions[-1].bytecode.iterdir())  # a first run that also filled its cache is no fresh run
             failures = broken(initial)
             failed = bool(failures)
             if len(failures) == len(trees):
                 raise Unmeasured("\n".join(phase.text for phase in failures))
-            if max(row.seconds for row in initial) > SLOW_SECONDS:
+            if not timed or max(row.seconds for row in initial) > SLOW_SECONDS:
                 reason = Unmeasured("too slow to compare by repeated runs, one run each: " + " -> ".join(
-                    f"{row.cpu:.1f}" for row in initial) + " s CPU", failures)
+                    f"{row.cpu:.1f}" for row in initial) + " s CPU" if timed else "one run each", failures)
                 outputs = (initial[0].out, initial[-1].out) if len(trees) == 2 and not failed else None
                 return Report(f"RUN: {operation.run}\nnot measured: {reason}", measured=False,
                               phases=reason.failures, outputs=outputs)

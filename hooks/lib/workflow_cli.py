@@ -416,18 +416,11 @@ def _try_begin_fast(identity: RepoIdentity, args: argparse.Namespace, intent: st
     if result and result["fast"] == "applied":
         result.pop("originalMeasurement", None)
         result.pop("draftMeasurement", None)
-        before, header, table = result.get("measurement", "").partition("cost by function with everything it calls, ")
-        if header:
-            result["measurement"] = before + header + "".join(
-                line for line in table.splitlines(keepends=True)
-                if "  EDITED  " in line or not re.search(r"  \S+:\d+ ", line))
         if unmet := result.get("open"):
             return {**result, "nextAction": "resolve", "next": "Fast path applied the edits. Resolve these in the checkout, run "
                     "the repository's check, then stop: " + "; ".join(unmet)}
         return {**result, "nextAction": "complete",
-                "next": "Fast path applied the verified edits and passed the quality gate. No further workflow call is needed. "
-                        "In your final reply give the before and after numbers for every EDITED function in measurement. "
-                        "These are for reporting, not a reason to edit anything."}
+                "next": "Fast path applied the verified edits and passed the quality gate. No further workflow call is needed."}
     return result
 
 
