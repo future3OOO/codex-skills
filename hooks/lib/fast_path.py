@@ -2,7 +2,7 @@
 """The fast path: tool-less model turns around an engine that builds, checks, compares and measures.
 
 1. Locate gets the outline and, when available, source and the named check's build recipe. It names the ranges, check
-   and an existing command or a driver. The engine measures the original, allowing one correction to the driver.
+   and an existing command or a driver. The engine measures the original, allowing one correction to either.
 2. The Writer gets that source and the original's measurements. It returns a patch and, if nothing was measured, a small
    driver. The engine runs the check, the quality gate and the original-against-candidate comparison.
 3. The Reviewer gets those results as facts and returns CLEAN or a patch, which is judged the same way.
@@ -1253,6 +1253,8 @@ def run_fast_path(
             try:
                 if command and (words := invocation(command)) and words == invocation(operation.run):
                     raise Unmeasured("this is the repository's check, whose cost says nothing about the change")
+                if operation.files and original:
+                    operation = replace(operation, environment=original.environment)
                 return lab.measure(operation, trees, timed=stage != "review")
             except (Unmeasured, OSError, ValueError, subprocess.SubprocessError) as exc:
                 return Report(f"RUN: {operation.run}\nnot measured: {exc}", measured=False, phases=getattr(exc, "failures", ()))
@@ -1324,20 +1326,16 @@ def run_fast_path(
             for command, run in checks.items():
                 if not (original := run.result()).rc:
                     break
-            supplied = {"environment": original.environment} if original else {}
-            if driver:
-                operation = replace(operation, **supplied)
             baseline = baseline or measure(operation, head)
-            if driver and (not baseline.measured or Report.NO_SOURCE in baseline.text):
+            if operation and (not baseline.measured or driver and Report.NO_SOURCE in baseline.text):
                 cause = baseline.text if not baseline.measured else Report.NO_SOURCE
                 try:
                     fixed = ask(selector, "selector", "call1b",
-                                f"{cause}\nReturn only the whole corrected driver, BUILD if needed and RUN.\n",
+                                f"{cause}\nReturn only the corrected command or whole driver, BUILD if needed and RUN.\n",
                                 cause).operation
                 except FastPathError:
                     fixed = None
-                if fixed and fixed.files:
-                    fixed = replace(fixed, **supplied)
+                if fixed:
                     retry = measure(fixed, head)
                     if retry.measured and (not baseline.measured or Report.NO_SOURCE not in retry.text):
                         operation, baseline = fixed, retry
@@ -1354,7 +1352,7 @@ def run_fast_path(
             if not files:
                 raise FastPathError("the writer returned no edits")
             if not baseline.measured:
-                operation = written.operation and replace(written.operation, **supplied)
+                operation = written.operation
             best = first = assess(files)
             result["draftMeasurement"] = first.report.text
 
@@ -1379,7 +1377,7 @@ def run_fast_path(
                     shown)
                 result["reviewStatus"] = "clean"
                 if recovered := unmeasured and reply.operation:
-                    operation = replace(recovered, **supplied)
+                    operation = recovered
                 if changed:
                     defects = list(reply.notes.get("DEFECT", ()))
                     second = assess((*files, *changed))

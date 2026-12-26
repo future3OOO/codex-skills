@@ -488,6 +488,9 @@ class Lab:
                 self.identity, timeout, env=environment, split=True, pass_fds=(control.fileno(),))
             control.seek(0)
             usage = usage_fields(control.read().splitlines())
+        def private_tmp(value):
+            return value.startswith("/") and os.path.normpath("/" + value.lstrip("/")).startswith("/tmp/")
+
         commands, read, changed = {}, {}, {}
         if trace and (log := state / "tmp/.trace").is_file():
             with log.open(errors="replace") as lines:
@@ -499,16 +502,14 @@ class Lab:
                         if arguments and len(commands) < 10 and os.path.basename(arguments[0]) not in _SHELLS:
                             commands[shlex.join(arguments)] = None
                         for name, _, value in (variable.partition("=") for variable in variables):
-                            # What the check itself made in its /tmp ends with it.
-                            if (name.isidentifier() and environment.get(name) != value
-                                    and not (value.startswith("/tmp/") and os.path.lexists(state / value[1:]))):
+                            if name.isidentifier() and environment.get(name) != value and not private_tmp(value):
                                 changed.setdefault(name, value)
                     elif opened := re.search(rf"O_RDONLY.* = \d+<{re.escape(root)}/([^>]+)>$", line):
                         read[opened[1]] = None
             log.unlink()
             if not env:
                 changed = {name: value for name, value in {**direct, **cache_args, **changed}.items()
-                           if name not in _NOT_PASSED_ON}
+                           if name not in _NOT_PASSED_ON and not private_tmp(value)}
                 for path, (_, name, _) in zip(caches, mounts):
                     if any((state / name).iterdir()):
                         kept = self._folder() / "warm"
@@ -620,10 +621,13 @@ class Lab:
             failed = bool(failures)
             if len(failures) == len(trees):
                 raise Unmeasured("\n".join(phase.text for phase in failures))
+            outputs = None
+            if len(trees) == 2 and not failed:
+                difference = _difference(versions, initial)
+                outputs = difference or (initial[0].out, initial[0].out)
             if not timed or max(row.seconds for row in initial) > SLOW_SECONDS:
                 reason = Unmeasured("too slow to compare by repeated runs, one run each: " + " -> ".join(
                     f"{row.cpu:.1f}" for row in initial) + " s CPU" if timed else "one run each", failures)
-                outputs = (initial[0].out, initial[-1].out) if len(trees) == 2 and not failed else None
                 return Report(f"RUN: {operation.run}\nnot measured: {reason}", measured=False,
                               phases=reason.failures, outputs=outputs)
             # Many small cases and one large one spend their time in different code, so each size is grown and compared alone.
@@ -694,10 +698,6 @@ class Lab:
                     lambda state=stateful and not failed and axis == "N": (reads.result()[1] or [""])[0] if state else None)
                     for name, version, row in zip(names, versions, rows[size]) if row.usable})
             saves = [pool.submit(phase) for phase in ((repeated, edited) if stateful and not failed else ())]
-            outputs = None
-            if len(trees) == 2 and not failed:
-                difference = _difference(versions, initial)
-                outputs = difference or (initial[0].out, initial[0].out)
             for phase, axis, size, rows in views:
                 if size > 1:
                     lines.append(f"{phase}, {axis}={size}: " + ", ".join(f"{name} {last.cpu / row.cpu:.1f}x the CPU for 4x {axis}" for name, row, last
