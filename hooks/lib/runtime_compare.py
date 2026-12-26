@@ -776,18 +776,26 @@ class Lab:
     def _output(self, versions, name, rows, names, fresh, initial_difference) -> str:
         """The first size at which the two versions print different results, or the sizes at which they agree."""
         sizes = f" at {name}={', '.join(map(str, rows))}" if len(rows) > 1 else ""
+        apart = ""
         for size, pair in rows.items():
             if difference := initial_difference if size == 1 else _difference(versions, pair):
                 before, after = difference
                 repeat = fresh(versions[0], {name: str(size)})
-                if not repeat.usable or repeat.out != before:
+                if not repeat.usable:
                     return "output: varies between runs of the same version" + sizes
+                if repeat.out != before:
+                    after = _align_varying(before, repeat.out, after)
+                    if after is None:
+                        return "output: varies between runs of the same version" + sizes
+                    if after == before:
+                        apart = ", apart from parts that vary between runs of the same version"
+                        continue
                 diff = difflib.unified_diff(
                     *(data.decode("utf-8", "backslashreplace").splitlines(keepends=True) for data in (before, after)),
                     *names, n=0)
                 shown = "\n".join(line[:300].rstrip("\n") + ("" if line.endswith("\n") else " [no final newline]") for line in diff)
                 return (f"compared{sizes}\n" if sizes else "") + f"output differs at {name}={size}:\n{shown[:1500]}"
-        return "output: identical" + sizes
+        return "output: identical" + sizes + apart
 
     def _system_profiler(self, version) -> tuple[str, ...]:
         """A sampler for programs whose runtime has no profiler to start, if one works inside these runs. A distribution's
@@ -1339,6 +1347,27 @@ def _sampled(run: Callable[[str], Run], perf: str, places: tuple[str, ...],
                 costs.total[owner] += _SAMPLE_SECONDS
     costs.duration = costs.own.total() or len(stacks) * _SAMPLE_SECONDS
     return costs
+
+
+def _align_varying(before: bytes, repeated: bytes, after: bytes) -> bytes | None:
+    original, again = before.splitlines(keepends=True), repeated.splitlines(keepends=True)
+    if len(original) != len(again):
+        return None
+    changed = after.splitlines(keepends=True)
+    start = 0
+    for line, other in zip(original, again):
+        if line == other:
+            continue
+        left, right = re.split(rb"(\w+)", line), re.split(rb"(\w+)", other)
+        if left[::2] != right[::2]:
+            return None
+        pattern = re.compile(b"".join(re.escape(a) if a == b else rb"\w+" for a, b in zip(left, right)))
+        for index in range(start, len(changed)):
+            if pattern.fullmatch(changed[index]):
+                changed[index] = line
+                start = index + 1
+                break
+    return b"".join(changed)
 
 
 def _difference(versions: Sequence[_Version], pair: Sequence[Run]) -> tuple[bytes, bytes] | None:
