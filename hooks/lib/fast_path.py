@@ -711,6 +711,18 @@ def _task_names(task: str) -> set[str]:
     return {word for word in re.findall(r"\w+", task) if "_" in word or any(c.isupper() for c in word[1:])}
 
 
+def _asks_for_new(root: Path, head: str, task: str) -> bool:
+    names = {word for word in _task_names(task) if "_" in word or not word.isupper()}
+    if not names:
+        return False
+    grep = subprocess.run(["git", "grep", "-ahF", "--no-color", "--no-line-number", "-f", "-", head, "--"],
+                          cwd=root, input="\n".join(names).encode(), stdout=subprocess.PIPE)
+    if grep.returncode != 1:
+        grep.check_returncode()
+    names.difference_update(re.findall(r"\w+", grep.stdout.decode("utf-8", "replace")))
+    return bool(names)
+
+
 def _locate_ranges(root: Path, task: str, command: str, read: Sequence[str]):
     tracked = set(_tracked_source_files(root))
     check_files = {os.path.normpath(word.partition("=")[2] if word.startswith("-") and "=" in word else word)
@@ -1354,7 +1366,7 @@ def run_fast_path(
             command = located.notes.get("CHECK", [named])[0]
             if command != named:
                 checks = {command: pool.submit(lab.check, head, command, trace=True), **checks}
-            operation = located.operation
+            operation = None if located.operation and _asks_for_new(root, head, task) else located.operation
             driver = operation and operation.files
             # Only the selected check disqualifies a command. A driver also needs its environment.
             baseline = measure(operation, head) if not driver and len(checks) <= 1 else None
