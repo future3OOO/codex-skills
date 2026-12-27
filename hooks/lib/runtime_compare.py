@@ -632,8 +632,10 @@ class Lab:
             if not timed or max(row.seconds for row in initial) > SLOW_SECONDS:
                 reason = Unmeasured("too slow to compare by repeated runs, one run each: " + " -> ".join(
                     f"{row.cpu:.1f}" for row in initial) + " s CPU" if timed else "one run each", failures)
-                return Report(f"RUN: {operation.run}\nnot measured: {reason}", measured=False,
-                              phases=reason.failures, outputs=outputs)
+                text = f"RUN: {operation.run}\nnot measured: {reason}"
+                if timed and outputs:
+                    text += "\n" + self._output(versions, "N", {1: initial}, names, fresh, difference)
+                return Report(text, measured=False, phases=reason.failures, outputs=outputs)
             # Many small cases and one large one spend their time in different code, so each size is grown and compared alone.
             views = [("fresh process", "N", 1, {1: initial})]
             if not failed and operation.files:
@@ -801,8 +803,17 @@ class Lab:
                 diff = difflib.unified_diff(
                     *(data.decode("utf-8", "backslashreplace").splitlines(keepends=True) for data in (before, after)),
                     *names, n=0)
-                shown = "\n".join(line[:300].rstrip("\n") + ("" if line.endswith("\n") else " [no final newline]") for line in diff)
-                return (f"compared{sizes}\n" if sizes else "") + f"output differs at {name}={size}:\n{shown[:1500]}"
+                remaining, shown = [1500, 1500], []
+                for line in diff:
+                    side = line.startswith("+")
+                    if remaining[side] <= 0:
+                        continue
+                    text = line[:300].rstrip("\n") + ("" if line.endswith("\n") else " [no final newline]")
+                    shown.append(text[:remaining[side]])
+                    remaining[side] -= len(text) + 1
+                    if max(remaining) <= 0:
+                        break
+                return (f"compared{sizes}\n" if sizes else "") + f"output differs at {name}={size}:\n" + "\n".join(shown)
         return "output: identical" + sizes + apart
 
     def _system_profiler(self, version) -> tuple[str, ...]:

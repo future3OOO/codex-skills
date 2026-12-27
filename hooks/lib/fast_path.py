@@ -126,12 +126,15 @@ _DRIVER_DIRECTIVE = (
     "It reads two sizes from 1 to millions, environment variables N, how many separate cases of the changed behavior its input has, "
     "and M, how large each case is. The engine grows each alone, with the other at 1. It makes realistic input of those sizes (for an "
     "operation on project files, a request of those sizes), performs the operation once and prints the whole result when "
-    "N and M are both 1; at larger sizes a digest of it is enough. Then always print in full the results of small boundary "
+    "N and M are both 1; at larger sizes a digest of it is enough. Then always print in full{} the results of small boundary "
     "inputs whose behavior must not change. The driver exits 0 even when the original raises an error, which it prints. "
     "No repetition, assertions, mocks or caches. Omit BUILD if nothing needs building.\n"
 )
 
-_COMMAND_DIRECTIVE = "After the edits, give the engine one command to compare. " + _RUN_GUIDE + _DRIVER_DIRECTIVE
+_COMMAND_DIRECTIVE = "After the edits, give the engine one command to compare. " + _RUN_GUIDE + _DRIVER_DIRECTIVE.format(
+    ", one short line each, what every new entry point and every outcome the request adds does on a small input, "
+    "failures included, each from a fresh state and with the state it leaves, then"
+)
 
 _RECOVERY_DIRECTIVE = (
     "The candidate was not measured, for the reason given below. Unless your edits remove that reason, your reply also needs a "
@@ -1342,7 +1345,7 @@ def run_fast_path(
                     "Include ranges for everything the Writer needs, even source shown here. "
                     "Only supply a driver if the source shown is enough to call the operation. It runs on the original "
                     "first: use only what exists there.\n"
-                    + _DRIVER_DIRECTIVE
+                    + _DRIVER_DIRECTIVE.format("")
                 )
             selector = role("selector", selector_model or model, selector_effort, instructions)
             located = ask(selector, "selector", "call1", f"{task_section}=== REPOSITORY OUTLINE ===\n{outline}{source}")
