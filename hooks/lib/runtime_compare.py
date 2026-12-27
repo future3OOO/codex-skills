@@ -804,16 +804,26 @@ class Lab:
                 diff = difflib.unified_diff(
                     *(data.decode("utf-8", "backslashreplace").splitlines(keepends=True) for data in (before, after)),
                     *names, n=0)
-                remaining, shown = [1500, 1500], []
-                for line in diff:
-                    side = line.startswith("+")
-                    if remaining[side] <= 0:
-                        continue
-                    text = line[:300].rstrip("\n") + ("" if line.endswith("\n") else " [no final newline]")
-                    shown.append(text[:remaining[side]])
-                    remaining[side] -= len(text) + 1
-                    if max(remaining) <= 0:
-                        break
+                budgets, remaining, omitted = (1500, 6000), [1500, 6000], [0, 0]
+                lines, widths = [], [60, 60]
+                for index, line in enumerate(diff):
+                    side = index >= 2 and line[0] == "+"
+                    if not omitted[side]:
+                        text = line[:300].rstrip("\n")
+                        suffix = "" if line.endswith("\n") else " [no final newline]"
+                        remaining[side] -= min(len(text), 60) + len(suffix) + 1
+                        if remaining[side] >= 0:
+                            lines.append((side, text, suffix))
+                            continue
+                    omitted[side] += 1
+                for side, budget in enumerate(budgets):
+                    if not omitted[side]:
+                        lengths = [len(text) for s, text, _ in lines if s == side and len(text) > 60]
+                        widths[side] = next(w for w in range(300, 59, -10)
+                                            if sum(min(n, w) - 60 for n in lengths) <= remaining[side])
+                shown = [text[:widths[side]] + suffix for side, text, suffix in lines]
+                if any(omitted):
+                    shown.append("; ".join(f"{n} {label} lines omitted" for n, label in zip(omitted, names) if n))
                 return (f"compared{sizes}\n" if sizes else "") + f"output differs at {name}={size}:\n" + "\n".join(shown)
         return "output: identical" + sizes + apart
 
