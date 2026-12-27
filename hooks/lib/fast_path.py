@@ -1406,15 +1406,19 @@ def run_fast_path(
                     best = first if second.broken else second
                     cost = measure(operation, first.tree, second.tree, profile=False) if not second.broken and not unmeasured else None
                     difference = first.report.review_difference(second.report) if not second.broken and not defects else ""
-                    if difference or cost and cost.worse:
+                    cause = second.broken or difference
+                    if cause or cost and cost.worse:
                         question = (
+                            f"Your edits were not applied because of this:\n{second.broken}\n"
+                            "Send your complete edits again against the same CURRENT candidate with this repaired, "
+                            "keeping every other repair. They replace your earlier reply.\n"
+                        ) if second.broken else (
                             f"Your edits pass the check, and they change this:\n{difference}\n"
                             "Did the task ask for this difference, or does it correct a wrong result? If so, write one "
                             "`DEFECT: input, wrong result, cause` line for it and nothing else: your edits then stand as "
                             "they are. If not, send your complete edits again against the same CURRENT candidate, changed "
                             "only as far as needed to restore that output. They replace your earlier reply.\n"
                         ) if difference else ""
-                        cause = difference
                         if cost and cost.worse:
                             worse = "; ".join(cost.worse)
                             cause = cause or worse
@@ -1436,11 +1440,12 @@ def run_fast_path(
                                 revised = assess((*files, *revised_files), first, second)
                                 if not revised.broken:
                                     best, accepted = revised, True
+                                    result["reviewStatus"] = "repaired"
                                     if revised is first:
                                         cost = None
                                     elif not unmeasured and revised is not second:
                                         cost = measure(operation, first.tree, revised.tree, profile=False)
-                            elif defects:
+                            elif defects and not second.broken:
                                 accepted = True
                         except (FastPathError, PatchError, OSError, subprocess.SubprocessError) as exc:
                             if len(calls) == prior_calls:
