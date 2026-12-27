@@ -778,7 +778,7 @@ def _hotspot_source(root, sites, limit, covered, shown=None):
 
 
 def _source_spans(root: Path, rel: str, intervals, limit: int, chunks: list[str] | None,
-                  covered=None, *, src: str | None = None, mode="enclosing", exclude=(), state_fields=()):
+                  covered=None, *, src: str | list[str] | None = None, mode="enclosing", exclude=(), state_fields=()):
     """Read one safe source, merge and subtract spans, then emit within the line budget."""
     if _safe_rel_path(rel) != rel:
         return limit, 0
@@ -799,7 +799,7 @@ def _source_spans(root: Path, rel: str, intervals, limit: int, chunks: list[str]
             return limit, 0
     if not src or (mode == "hotspot" and "\0" in src):
         return limit, 0
-    lines = src.splitlines()
+    lines = src.splitlines() if isinstance(src, str) else src
     size = len(lines)
     if mode == "hotspot":
         intervals = [(s, e) for s, e in intervals if s <= size]
@@ -848,7 +848,7 @@ def _source_spans(root: Path, rel: str, intervals, limit: int, chunks: list[str]
         if first > end:
             continue
         if covered is not None:
-            covered.append((rel, first, last if mode == "new" else end))
+            covered.append((rel, first, end))
         if chunks is not None:
             header = f"NEW FILE: {rel} ({size}L)" if mode == "new" else f"{rel}:{first}-{end}"
             body = "\n".join(f"{n}|{lines[n - 1]}" for n in range(first, end + 1))
@@ -1102,6 +1102,12 @@ def build_review_context(
     """Build mechanical review context, optionally recording emitted candidate spans."""
     root = Path(repo_root).resolve(strict=True)
     diff_parts, cand_parts = [], []
+    covered = [] if covered is None else covered
+    diffs, counts = {}, {}
+    names = re.compile(r"\b[^\W\d]\w*").findall
+    chain = re.compile(r"\b(?:[^\W\d]\w*\.)+(?=[^\W\d])")
+    def construct(line):
+        return chain.sub(".", line.strip()) if "." in line else line.strip()
 
     def git(*args):
         return subprocess.run(["git", "--literal-pathspecs", *args], cwd=root, capture_output=True, text=True)
@@ -1115,6 +1121,7 @@ def build_review_context(
         if not (diff := git("diff", "--", rel).stdout).strip():
             continue
         diff_parts.append(diff.rstrip("\n"))
+        diffs[rel] = diff
         if max_side_lines > 0:
             new_ivs = [(max(1, start := int(m[3])), max(1, start + max(int(m[4] or 1), 1) - 1))
                        for line in git("diff", "-U0", "--", rel).stdout.splitlines() if (m := _DIFF_HUNK_RE.match(line))]
@@ -1126,6 +1133,28 @@ def build_review_context(
 
     if cand_parts:
         cand_parts[0] = "=== CANDIDATE ENCLOSING FUNCTIONS (CURRENT) ===\n" + cand_parts[0]
+    for diff in diffs.values():
+        for sign, line in re.findall(r"^([-+])(.*)", diff.partition("\n@@ ")[2], re.M):
+            if len(set(names(line))) >= 3:
+                key = construct(line)
+                counts[key] = counts.get(key, 0) + (1 if sign == "-" else -1)
+    standing = {key: {} for key, count in counts.items() if count >= 2}
+    for rel in dict.fromkeys(touched_files) if standing else ():
+        try:
+            if _safe_rel_path(rel) == rel and (path := root / rel).resolve(strict=True) == path and path.is_file():
+                lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+                for n, line in enumerate(lines, 1):
+                    if (key := construct(line)) in standing and len(set(names(line))) >= 3:
+                        standing[key].setdefault(rel, (lines, []))[1].append(n)
+        except (OSError, RuntimeError, ValueError):
+            continue
+    for key, files in standing.items():
+        if 1 <= (places := sum(len(nums) for _, nums in files.values())) <= 20:
+            cand_parts.append(f"=== REPLACED IN {counts[key]} PLACES, STILL STANDING IN {places} ===")
+            cand_parts.append("\n".join(f"{rel}:{n}" for rel, (_, nums) in files.items() for n in nums))
+            for rel, (lines, nums) in files.items():
+                _source_spans(root, rel, [(n - 3, n + 3) for n in nums], 7 * len(nums), cand_parts, covered,
+                              src=lines, mode="ranges", exclude=[(a, b) for p, a, b in covered if p == rel])
     return "=== CANDIDATE DIFF ===\n" + "\n\n".join(diff_parts + cand_parts) + "\n" if diff_parts else ""
 
 
