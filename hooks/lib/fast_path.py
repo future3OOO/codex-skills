@@ -712,7 +712,8 @@ def _task_names(task: str) -> set[str]:
 
 
 def _asks_for_new(root: Path, head: str, task: str) -> bool:
-    names = {word for word in _task_names(task) if "_" in word or not word.isupper()}
+    names = {word for word in _task_names(" ".join(re.findall(r"`[^`\n]*`|\b\w+(?=\()", task)))
+             if "_" in word or not word.isupper()}
     if not names:
         return False
     grep = subprocess.run(["git", "grep", "-ahF", "--no-color", "--no-line-number", "-f", "-", head, "--"],
