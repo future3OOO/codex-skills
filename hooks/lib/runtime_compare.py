@@ -649,7 +649,7 @@ class Lab:
             at = {"N": str(views[0][2])}
 
             lines, stateful = [f"RUN: {operation.run}", *(phase.text for phase in failures)], False
-            retained, worse = [], []
+            retained, worse, storage = [], [], []
             for name, row, state in zip(names, views[0][3][views[0][2]], states):
                 if row.usable:
                     left = [info.st_size for part in state.iterdir() if not part.name.endswith("-work")
@@ -737,18 +737,19 @@ class Lab:
             lines.extend(phase.text for phase in results if phase.text)
             after_phases = len(lines)
             if len(trees) == 2:
-                def more_bytes(label, values):
+                def more_bytes(label, values, entries):
                     if len(values) == 2 and values[1] - values[0] > 8000 and 10 * values[1] > 11 * values[0]:
-                        worse.append(f"{label} {_shown(values, 1)} bytes")
+                        entries.append(f"{label} {_shown(values, 1)} bytes")
 
                 for phase in results:
                     if phase.verdict == "more CPU":
                         worse.append(f"{phase.name} more CPU")
                     if phase.elapsed_worse:
                         worse.append(f"{phase.name} elapsed time")
-                    more_bytes(f"{phase.name} writes", phase.wrote)
-                more_bytes("left behind", retained)
+                    more_bytes(f"{phase.name} writes", phase.wrote, worse if phase.name.startswith("repeated") else storage)
+                more_bytes("left behind", retained, storage)
             regressions = tuple(worse)
+            worse.extend(storage)
             for table, (_, axis, size, _) in zip(profiles, views):
                 shown, places = self._owners(table, edits, axis, size, names[-1], reasons, worse)
                 lines.extend(shown)
