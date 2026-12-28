@@ -204,10 +204,8 @@ def _sync_lead_turns(identity: RepoIdentity, state: JsonObject) -> JsonObject:
                     words = arguments.get("args") or []
                     if words[:1] != ["begin"] or {"--help", "-h"} & set(words):
                         continue
-                    started_ms = payload.get("started_at_ms")
                     completed_ms = payload.get("completed_at_ms")
-                    if not bound and (not isinstance(started_ms, int) or not isinstance(completed_ms, int)
-                                      or not (started_ms // 1000 <= created <= completed_ms // 1000)):
+                    if not bound and (not isinstance(completed_ms, int) or completed_ms // 1000 < created):
                         continue
                     try:
                         task = parser("begin").parse_args(words)
@@ -223,14 +221,13 @@ def _sync_lead_turns(identity: RepoIdentity, state: JsonObject) -> JsonObject:
                         bound = True
     except (OSError, UnicodeError, ValueError, AttributeError, TypeError):
         return state
+    if lines_out:
+        ws.add_user_lines(identity, lines_out, ids=ids_out)
     if bound:
         cursor = {"thread": thread, "offset": offset, "bound": True, "cwd": cwd}
         if cursor != mark:
             atomic_write_json(cache, cursor)
-    if lines_out:
-        ws.add_user_lines(identity, lines_out, ids=ids_out)
-        return ws.bound_state(identity)
-    return state
+    return ws.bound_state(identity) if lines_out else state
 
 
 def _intent(args: argparse.Namespace) -> str:
