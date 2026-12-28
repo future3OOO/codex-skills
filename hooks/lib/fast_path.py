@@ -1454,7 +1454,7 @@ def run_fast_path(
                                 if not revised.broken:
                                     revised_difference = difference if revised is second else (
                                         first.report.review_difference(revised.report) if not defects else "")
-                                    if not difference or defects or not revised_difference:
+                                    if second.broken or defects or not revised_difference:
                                         best, accepted = revised, True
                                         difference = revised_difference
                                         result["reviewStatus"] = "repaired"
