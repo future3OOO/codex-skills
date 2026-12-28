@@ -1408,7 +1408,8 @@ def run_fast_path(
                     cost = measure(operation, first.tree, second.tree, profile=False) if not second.broken and not unmeasured else None
                     difference = first.report.review_difference(second.report) if not second.broken and not defects else ""
                     cause = second.broken or difference
-                    if cause or unmet or cost and cost.worse:
+                    higher_cost = cost and cost.worse and cost.same_output()
+                    if cause or unmet or higher_cost:
                         question = (
                             f"Your edits were not applied because of this:\n{second.broken}\n"
                             "Send your complete edits again against the same CURRENT candidate with this repaired, "
@@ -1433,7 +1434,7 @@ def run_fast_path(
                                 "earlier reply. If the original does not meet it either, reply with the same `OPEN` "
                                 "line and nothing else: your edits then stand as they are.\n"
                             )
-                        if cost and cost.worse:
+                        if higher_cost:
                             worse = "; ".join(cost.worse)
                             cause = cause or worse
                             phases = "\n".join(phase.text for phase in cost.phases if phase.cost)
