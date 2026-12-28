@@ -65,8 +65,9 @@ for the repair diff. This is trusted access.
 
 The final advisor writes its probes into the folder and ends its reply with `WORKFLOW_VERDICT=<JSON>`
 carrying its verdict, findings and optional repair path: the launcher judges the folder, applies an
-accepted repair to the lead's checkout and returns the result. A failing probe comes with its repair,
-or with a decision question when a blocker needs the user or cannot be repaired safely. An unusable
+accepted repair to the lead's checkout and returns the result. Every failing recorded probe comes
+with its repair; a decision question is only for a blocker that no recorded probe shows and that
+needs the user or cannot be repaired safely. An unusable
 reply is returned once in the same session, and a second rejection fails closed with the error carried
 to the resumed visit. `context-mismatch` is reserved for candidate/projection identity mismatch and
 advances nothing.
