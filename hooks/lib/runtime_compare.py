@@ -215,6 +215,7 @@ class Report:
                     yield start, end, left, right
 
         excluded = set()
+        insertions = set()
         for data in (draft, repeated) if draft != repeated else (draft,):
             if data == before:
                 continue
@@ -223,15 +224,20 @@ class Report:
                 return ""
             if other != original:
                 for start, end, _, _ in changes(other):
-                    excluded.update(range(start, max(start + 1, end)))
+                    if start == end:
+                        insertions.add(start)
+                    else:
+                        excluded.update(range(start, end))
 
         count, examples = 0, []
         for start, end, left, right in changes(reviewed):
             previous = count
-            for index in range(start, max(start + 1, end)):
+            if start == end and start not in insertions and start not in excluded:
+                count += 1
+            for index in range(start, end):
                 if index not in excluded:
                     count += 1
-                    if index < end and len(examples) < 8:
+                    if len(examples) < 8:
                         examples.append("    original and candidate: " + original[index][:212])
             if count != previous:
                 for index in range(left, min(right, left + 8 - len(examples))):
