@@ -353,8 +353,12 @@ class Lab:
             self._git(f"--work-tree={layer}", "restore", f"--source={tree}", "--worktree", "--pathspec-from-file=-", "--pathspec-file-nul",
                       input=b"\0".join(kept), env={**os.environ, "GIT_LITERAL_PATHSPECS": "1", "GIT_ATTR_SOURCE": tree,
                                                     "GIT_INDEX_FILE": str(folder / "index")})
-        for name in changed.keys() - set(kept):
-            target = layer / os.fsdecode(name)
+        files = {Path(os.fsdecode(name)) for name in kept}
+        parents = {parent for path in files for parent in path.parents}
+        for path in (Path(os.fsdecode(name)) for name, status in changed.items() if status == b"D"):
+            if path in parents or any(parent in files for parent in path.parents):
+                continue
+            target = layer / path
             target.parent.mkdir(parents=True, exist_ok=True)
             os.mknod(target, stat.S_IFCHR, 0)
         return _Version((layer,), empty, bytecode, tree=tree)
