@@ -1386,6 +1386,7 @@ def run_fast_path(
             context += _hotspot_source(root, sites, 1500, spans, shown=spans)
             unmeasured = not first.report.measured
             findings: list[str] = []
+            cost = None
             try:
                 reviewer = role("review", review_model or model, review_effort, instructions)
                 shown = _shown_files(root, spans)
@@ -1482,7 +1483,8 @@ def run_fast_path(
             except (FastPathError, PatchError) as exc:
                 result["reviewStatus"] = f"failed: {exc}"[:300]
                 findings.append("the change was not reviewed")
-            if failures := [phase.text for phase in best.report.phases if phase.failed]:
+            reports = (best.report, cost) if best is not first and cost is not None else (best.report,)
+            if failures := dict.fromkeys(phase.text for report in reports for phase in report.phases if phase.failed):
                 findings.append("the measured command fails on the result: " + "; ".join(failures))
             if best.check and best.check.rc and not best.broken:
                 findings.append(f"{command} exits {original.rc} on the original and {best.check.rc} on the result, "
