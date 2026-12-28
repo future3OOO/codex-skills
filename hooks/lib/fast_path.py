@@ -1452,29 +1452,31 @@ def run_fast_path(
                             if revised_files:
                                 revised = assess((*files, *revised_files), first, second)
                                 if not revised.broken:
-                                    best, accepted = revised, True
-                                    result["reviewStatus"] = "repaired"
-                                    if revised is first:
-                                        cost = None
-                                    elif not unmeasured and revised is not second:
-                                        cost = measure(operation, first.tree, revised.tree, profile=False)
-                            elif defects and not second.broken:
-                                accepted = True
+                                    revised_difference = difference if revised is second else (
+                                        first.report.review_difference(revised.report) if not defects else "")
+                                    if not difference or defects or not revised_difference:
+                                        best, accepted = revised, True
+                                        difference = revised_difference
+                                        result["reviewStatus"] = "repaired"
+                                        if revised is first:
+                                            cost = None
+                                        elif not unmeasured and revised is not second:
+                                            cost = measure(operation, first.tree, revised.tree, profile=False)
                         except (FastPathError, PatchError, OSError, subprocess.SubprocessError) as exc:
                             if len(calls) == prior_calls:
                                 calls.append({"name": "reviewer", "call": "call4", "cause": cause[:300],
                                               "wallS": 0, **dict.fromkeys(_USAGE_KEYS, 0)})
                             calls[-1]["editError"] = str(exc)[:300]
-                        if difference and not accepted:
-                            findings.append(f"the review changed this output and did not say why:\n{difference}")
                         if (cost and cost.worse and not defects and not first.broken
                                 and not (first.gate and not best.gate)
                                 and not any(phase.verdict == "less CPU" for phase in cost.phases)
                                 and cost.same_output()):
                             best = first
                             result["reviewStatus"] = "dropped: slower than the draft"
-                        elif accepted and revised_files:
+                        elif accepted:
                             unmet[:] = dict.fromkeys(answer.notes.get("OPEN", ()))
+                        if best is not first and difference and not defects:
+                            findings.append(f"the review changed this output and did not say why:\n{difference}")
                 if recovered and best is first:
                     best = replace(first, report=measure(operation, head, first.tree, timed=False))
             except (FastPathError, PatchError) as exc:
