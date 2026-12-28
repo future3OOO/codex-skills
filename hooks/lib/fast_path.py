@@ -1213,8 +1213,8 @@ def run_fast_path(
             if call.rc:
                 raise FastPathError(f"{name} failed with rc={call.rc}: {call.stderr}")
             reply = parse_reply(call.reply)
-            if name == "reviewer":
-                unmet.extend(reply.notes.get("OPEN", ()))
+            if name == "reviewer" and not cause and (notes := reply.notes.get("OPEN")):
+                unmet.extend(dict.fromkeys(notes))
             if name != "selector" and (reply.blocks or cause):
                 calls[-1].update(rangeBlocks=sum("\n<<<RANGE " in block for block in reply.blocks),
                                  searchBlocks=sum("\n<<<SEARCH" in block for block in reply.blocks))
@@ -1407,7 +1407,7 @@ def run_fast_path(
                     cost = measure(operation, first.tree, second.tree, profile=False) if not second.broken and not unmeasured else None
                     difference = first.report.review_difference(second.report) if not second.broken and not defects else ""
                     cause = second.broken or difference
-                    if cause or cost and cost.worse:
+                    if cause or unmet or cost and cost.worse:
                         question = (
                             f"Your edits were not applied because of this:\n{second.broken}\n"
                             "Send your complete edits again against the same CURRENT candidate with this repaired, "
@@ -1419,6 +1419,19 @@ def run_fast_path(
                             "they are. If not, send your complete edits again against the same CURRENT candidate, changed "
                             "only as far as needed to restore that output. They replace your earlier reply.\n"
                         ) if difference else ""
+                        if unmet:
+                            missed = "\n".join(f"OPEN: {note}" for note in unmet)
+                            cause = cause or missed
+                            question += (
+                                f"You name these requirements as missed by your change:\n{missed}\n"
+                                "If the original meets one, your change must meet it too: what worked before may not "
+                                "break. Send your complete edits again against the same CURRENT candidate with it "
+                                "working, even if a new requirement is then met only in part. Write one "
+                                "`DEFECT: input, wrong result, cause` line for the repair and one "
+                                "`OPEN: requirement, reason` line for what is still missed. Your edits replace your "
+                                "earlier reply. If the original does not meet it either, reply with the same `OPEN` "
+                                "line and nothing else: your edits then stand as they are.\n"
+                            )
                         if cost and cost.worse:
                             worse = "; ".join(cost.worse)
                             cause = cause or worse
@@ -1460,6 +1473,8 @@ def run_fast_path(
                                 and cost.same_output()):
                             best = first
                             result["reviewStatus"] = "dropped: slower than the draft"
+                        elif accepted and revised_files:
+                            unmet[:] = dict.fromkeys(answer.notes.get("OPEN", ()))
                 if recovered and best is first:
                     best = replace(first, report=measure(operation, head, first.tree, timed=False))
             except (FastPathError, PatchError) as exc:
