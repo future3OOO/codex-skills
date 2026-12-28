@@ -1438,7 +1438,7 @@ def _settle(versions, phase, lanes) -> _Phase:
                 rows = [job.result() for job in jobs]
                 for name, row in zip(("before", "after"), rows):
                     if not row.usable:
-                        return _Phase(f"{phase}: {name} exit {row.rc}: {row.tail[-500:]}")
+                        return _Phase(f"{phase}: {name} exit {row.rc}: {row.tail[-500:]}", failed=name == "after")
                 changed += len(rows) > 1 and _difference(versions, rows) is not None
                 pairs.append([replace(row, out=b"", err=b"") for row in rows])
             if len(versions) == 1:
