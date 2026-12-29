@@ -21,7 +21,6 @@ import stat
 import subprocess
 import tempfile
 import time
-from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -59,64 +58,31 @@ _ARGUMENTS = re.compile(r"(?<=[\w~>=+*-])<[^<>]*>|(?<!\.)\([^()]*\)(?: const)?")
 # V8 names places in the code it ran. The source map that generated code names in its last comment says where each came from.
 _TRACE = r"""
 const fs = require('fs'), {SourceMap} = require('module'), {fileURLToPath: path} = require('url'), maps = {}
-function open(url, source) {
+function open(url) {
   try {
+    const source = fs.readFileSync(new URL(url), 'utf8')
     const link = source.match(/^[ \t]*\/[/*][#@][ \t]*sourceMappingURL=(?!.*^[ \t]*\/[/*][#@][ \t]*sourceMappingURL=)(\S+)/ms)[1]
     const at = new URL(link, url), inline = at.protocol === 'data:'
     const map = JSON.parse(inline ? Buffer.from(link.slice(link.indexOf(',') + 1), 'base64') : fs.readFileSync(at))
     return [new SourceMap(map), new URL((map.sourceRoot || '.').replace(/\/?$/, '/'), inline ? url : at)]
   } catch { return [] }
 }
-function place(url, line, column, offset) {
-  if (!maps[url]) {
-    try {
-      const source = fs.readFileSync(new URL(url), 'utf8')
-      const starts = [0]
-      if (offset !== undefined) {
-        for (const match of source.matchAll(/\r\n|[\r\n\u2028\u2029]/g)) starts.push(match.index + match[0].length)
-      }
-      maps[url] = [starts, ...open(url, source)]
-    } catch {
-      maps[url] = [null]
-    }
-  }
-  const [starts, map, base] = maps[url]
-  if (offset !== undefined) {
-    if (!starts) return null
-    let lo = 0, hi = starts.length
-    while (lo + 1 < hi) {
-      const mid = (lo + hi) >>> 1
-      if (starts[mid] <= offset) lo = mid
-      else hi = mid
-    }
-    line = lo
-    column = offset - starts[lo]
-  }
+function place(url, line, column) {
+  if (!maps[url]) maps[url] = open(url)
+  const [map, base] = maps[url]
   // Code that no source gave, such as a bundler's own, gets the entry of an earlier line.
   const {generatedLine, originalSource, originalLine} = map?.findEntry(line, column) ?? {}
   const source = generatedLine === line && originalSource ? new URL(originalSource, base) : {}
   return source.protocol === 'file:' ? [path(source), originalLine] : [path(url), line]
 }
 for (const name of fs.readdirSync(__dirname)) {
-  const coverage = name.startsWith('coverage-') && name.endsWith('.json')
-  if (!coverage && !name.endsWith('.cpuprofile')) continue
+  if (!name.endsWith('.cpuprofile')) continue
   const file = __dirname + '/' + name, profile = JSON.parse(fs.readFileSync(file))
-  if (coverage) {
-    for (const {url, functions} of profile.result) {
-      if (!url.startsWith('file:')) continue
-      for (const {functionName, ranges} of functions) {
-        const {startOffset, count} = ranges[0]
-        const location = place(url, 0, 0, startOffset)
-        if (location) process.stdout.write(JSON.stringify([location[0], location[1] + 1, functionName, count]) + '\n')
-      }
-    }
-  } else {
-    for (const {callFrame: frame} of profile.nodes) {
-      if (frame.url.startsWith('file:'))
-        [frame.url, frame.lineNumber] = place(frame.url, frame.lineNumber, frame.columnNumber)
-    }
-    fs.writeFileSync(file, JSON.stringify(profile))
+  for (const {callFrame: frame} of profile.nodes) {
+    if (frame.url.startsWith('file:'))
+      [frame.url, frame.lineNumber] = place(frame.url, frame.lineNumber, frame.columnNumber)
   }
+  fs.writeFileSync(file, JSON.stringify(profile))
 }
 """
 
@@ -244,21 +210,12 @@ class Report:
                 "(digits shown as #):\n" + "\n".join(examples))
 
 
-class _Profiles(dict):
-    def __init__(self, edit):
-        super().__init__()
-        self.edit = edit
-        self.counted = False
-
-
 @dataclass(slots=True)
 class _Costs:
     own: Counter
     total: Counter
     duration: float
     calls: Counter = field(default_factory=Counter)
-    runtime: str = ""
-    reason: str = ""
     inside: Counter = field(default_factory=Counter)
     outside: dict = field(default_factory=lambda: defaultdict(Counter))
     direct: Counter = field(default_factory=Counter)
@@ -370,16 +327,9 @@ class Lab:
         version = replace(version, layers=(*version.layers, driver), bytecode=self._folder())
         return self._commit(version)
 
-    def _build(self, version, operation, *, deadline=None, wrappers=False):
+    def _build(self, version, operation):
         state = self._folder()
-        if wrappers:
-            tools = state / "tmp/.compilers"
-            tools.mkdir(parents=True)
-            for compiler in ("gcc", "g++", "cc", "c++", "clang", "clang++"):
-                script = tools / compiler
-                script.write_text(f'#!/bin/sh\nPATH=${{PATH#*:}}\nexec {compiler} "$@" --coverage -fno-inline\n')
-                script.chmod(0o755)
-        built = self._run(operation.build, version, state, given=operation.environment, deadline=deadline)
+        built = self._run(operation.build, version, state, given=operation.environment)
         if built.rc:
             raise Unmeasured(f"build exited {built.rc}: {built.tail[-1500:]}")
         version = replace(version, layers=(*version.layers, state / "root"), tmp=state / "tmp",
@@ -388,12 +338,12 @@ class Lab:
         # Empty cache directories have no Git entry.
         if (any(not stat.S_ISDIR(path.lstat().st_mode) for path in (state / "root").rglob("*"))
                 or self.git_dir and any((state / "git").iterdir())):
-            version = self._commit(version, amend=True, deadline=deadline)
+            version = self._commit(version, amend=True)
         return version
 
-    def _commit(self, version: _Version, *, amend=False, deadline=None) -> _Version:
+    def _commit(self, version: _Version, *, amend=False) -> _Version:
         state = self._folder()
-        committed = self._run(_COMMIT.format("--amend" if amend else ""), version, state, warm=False, deadline=deadline)
+        committed = self._run(_COMMIT.format("--amend" if amend else ""), version, state, warm=False)
         if committed.rc:
             raise Unmeasured(f"the version could not be committed: {committed.tail[-1500:]}")
         return replace(version, layers=(*version.layers, state / "root"), commit=committed.out.split()[-1],
@@ -401,7 +351,7 @@ class Lab:
 
     def _run(self, command: str, version: _Version, state: Path, *, trace=False,
              env: Mapping[str, str] | None = None, profile: Sequence[str] | None = None, saved: Path | None = None,
-             given: Mapping[str, str] = {}, warm=True, deadline=None) -> Run:
+             given: Mapping[str, str] = {}, warm=True) -> Run:
         """Run a command: a check or a build over the user's caches and what the first check added to them, or with `env` an
         operation, whose general cache starts empty. `given` are variables that the command's own assignments override."""
         args = shlex.split(command)
@@ -487,15 +437,12 @@ class Lab:
                 binds += ["--bind", str(version.bytecode), "/tmp/.bytecode"]
         for target in directories:
             binds += ["--dir", target]
-        timeout = RUN_SECONDS if deadline is None else min(RUN_SECONDS, deadline - time.monotonic())
-        if timeout <= 0:
-            raise TimeoutError("coverage time limit")
         with tempfile.TemporaryFile() as control:
             out, err, rc, timed_out = run(
                 ["bwrap", "--die-with-parent", "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "--bind", "/proc", "/proc", *binds,
                  "--chdir", root, "--",
                  "python3", "-I", "-S", "-c", _CPU_SUPERVISOR, str(control.fileno()), str(_memory_available() // 4), "", *words],
-                self.identity, timeout, env=environment, split=True, pass_fds=(control.fileno(),))
+                self.identity, RUN_SECONDS, env=environment, split=True, pass_fds=(control.fileno(),))
             control.seek(0)
             usage = usage_fields(control.read().splitlines())
         def private_tmp(value):
@@ -726,20 +673,10 @@ class Lab:
                 results.append(phase)
             results += others
             profiles = [{name: job.result() for name, job in table.items()} for table in tables]
-            deadline = time.monotonic() + RUN_SECONDS
-            jobs = []
-            visible = []
-            for table, (_, axis, size, _) in zip(profiles, views):
-                if not any(cost and cost.own.total() >= .01 for phases in table.values() for cost in phases.values()):
-                    continue
-                visible.append(table)
-                for name, version in zip(names, versions):
-                    if name in table:
-                        jobs.append(pool.submit(self._counts, version, operation, table[name], axis, size, folder, deadline))
-            for job in jobs:
-                job.result()
+            visible = [table for table in profiles
+                       if any(cost and cost.own.total() >= .01 for phases in table.values() for cost in phases.values())]
             edits = self._edited(trees, visible) if len(trees) == 2 and visible else {}
-            sites, reasons = {}, {}
+            sites = {}
             lines.extend(phase.text for phase in results if phase.text)
             after_phases = len(lines)
             if len(trees) == 2:
@@ -756,14 +693,12 @@ class Lab:
                 more_bytes("left behind", retained, storage)
             regressions = tuple(worse)
             worse.extend(storage)
-            for table, (_, axis, size, _) in zip(profiles, views):
-                shown, places = self._owners(table, edits, axis, size, names[-1], reasons, worse)
+            for table in profiles:
+                shown, places = self._owners(table, edits, names[-1], worse)
                 lines.extend(shown)
                 sites.update(dict.fromkeys(places))
             if worse:
                 lines.insert(after_phases, "worse than the original: " + "; ".join(worse))
-            if reasons:
-                lines.append("calls not counted: " + "; ".join(reasons))
         return Report("\n".join(lines), tuple(sites), not failed, (*results, *failures), outputs, regressions)
 
     def _append(self, version: _Version, state: Path, name: str, seed: Path | None = None) -> None:
@@ -867,7 +802,7 @@ class Lab:
         key = version, key, name
         with self.preparing.setdefault(key, Lock()):
             if key not in self.costs:
-                state, phases = folder(), _Profiles(name)
+                state, phases = folder(), {}
                 profile(phase, state)
                 if name is not None:
                     # As in the timed runs, repeat and edit each start from the fresh state.
@@ -878,188 +813,6 @@ class Lab:
                     profile("repeated after it", state)
                 self.costs[key] = phases
             return self.costs[key]
-
-    def _instrument(self, version, operation, runtime, deadline):
-        key = "coverage", version, runtime
-        with self.preparing.setdefault(key, Lock()):
-            if key not in self.versions:
-                if not operation.build:
-                    raise ValueError("no build command for coverage")
-                env = dict(operation.environment)
-                if runtime == "go":
-                    flag, extra = "GOFLAGS", "-cover -covermode=count"
-                elif runtime == "rust":
-                    flag, extra = "RUSTFLAGS", "-C instrument-coverage"
-                else:
-                    flag, extra = "PATH", ""
-                prior = env.get(flag, os.environ.get(flag, ""))
-                env[flag] = "/tmp/.compilers:" + prior if runtime == "c" else f"{prior} {extra}".strip()
-                base = self._version(version.tree, replace(operation, build=""))
-                self.versions[key] = self._build(replace(base, bytecode=self._folder()), replace(operation, environment=env),
-                                                 deadline=deadline, wrappers=runtime == "c")
-            return self.versions[key]
-
-    def _counts(self, version, operation, phases, axis, size, folder, deadline):
-        """Replay only where the original profile lacks counters. Never feed a coverage run into settlement."""
-        key = "calls", version, operation.run, axis, size, phases.edit
-        with self.preparing.setdefault(key, Lock()):
-            if phases.counted:
-                return
-            costs = [cost for phase, cost in phases.items() if phase and cost]
-            runtime = next((cost.runtime for cost in costs if cost.total and cost.runtime), "")
-            if not runtime or runtime == "python" and size == 1:
-                return
-            owners = {owner for cost in costs for owner in cost.total}
-            targets = [cost for cost in costs if cost.runtime != "python"]
-            if size > 1:
-                small = phases[None] = _Costs(Counter(), Counter(), 0)
-                targets.append(small)
-            errors = (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError,
-                      RuntimeError, subprocess.SubprocessError, EOFError)
-
-            def failed(exc):
-                return " ".join(str(exc).split())[:200] or type(exc).__name__
-
-            try:
-                if runtime == "native":
-                    extensions = {Path(path).suffix for path, _, _ in owners}
-                    runtime = "go" if ".go" in extensions else "rust" if ".rs" in extensions else "c"
-                counted = (replace(version, bytecode=self._folder()) if runtime in ("python", "node")
-                           else self._instrument(version, operation, runtime, deadline))
-                sizes = {"N": "1", **({"M": "1"} if operation.files else {}), axis: str(size)}
-
-                def collect(cost, state, saved=None):
-                    env = dict(sizes)
-                    if runtime == "python":
-                        place = _profile_folder(state)
-                    else:
-                        place = state / "tmp/.counts"
-                        place.mkdir(parents=True)
-                        variable, suffix = {"node": ("NODE_V8_COVERAGE", ""), "go": ("GOCOVERDIR", ""),
-                                            "rust": ("LLVM_PROFILE_FILE", "/%p.profraw"), "c": ("", "")}[runtime]
-                        if variable:
-                            env[variable] = "/tmp/.counts" + suffix
-
-                    def execute(command, environment):
-                        result = self._run(command, counted, state, env=environment, given=operation.environment,
-                                           saved=saved, deadline=deadline,
-                                           profile=() if runtime == "python" else None)
-                        if result.rc:
-                            raise ValueError(f"{shlex.split(command)[0]} exited {result.rc}: {result.tail[-160:]}")
-                        return result.out
-
-                    def tool(*args):
-                        return execute(shlex.join(args), None)
-
-                    try:
-                        execute(operation.run, env)
-                        if runtime == "python":
-                            for path in place.glob("*.pstats"):
-                                for owner, entry in pstats.Stats(str(path)).stats.items():
-                                    if owner in owners:
-                                        cost.calls[owner] += entry[1]
-                        elif runtime == "node":
-                            (place / "trace.js").write_text(_TRACE)
-                            calls = Counter()
-                            for row in tool("node", "/tmp/.counts/trace.js").splitlines():
-                                path, line, name, count = json.loads(row)
-                                if (path, line, name) in owners:
-                                    calls[path, line, name] += count
-                            cost.calls.update(calls)
-                        else:
-                            cost.calls = self._native_counts(runtime, operation, tool, state, owners)
-                        if not cost.calls:
-                            cost.reason = f"no matching {runtime} coverage"
-                    except errors as exc:
-                        cost.reason = failed(exc)
-                    finally:
-                        shutil.rmtree(place)
-
-                if runtime != "python":
-                    state = folder()
-                    for phase, cost in phases.items():
-                        if phase is None:
-                            continue
-                        if phase == "after an edit":
-                            self._append(counted, state, phases.edit)
-                        repeat = phase == "repeated"
-                        collect(cost or _Costs(Counter(), Counter(), 0), folder() if repeat else state, state if repeat else None)
-                if size > 1:
-                    sizes[axis] = str(size // 4)
-                    collect(small, folder())
-            except errors as exc:
-                reason = failed(exc)
-                for cost in targets:
-                    if not cost.calls and not cost.reason:
-                        cost.reason = reason
-            phases.counted = True
-
-    def _native_counts(self, runtime, operation, tool, state, owners):
-        regions = {}
-        def add(path, start, end, count):
-            path = os.path.normpath(self.project / path)
-            regions.setdefault(path, Counter())[start, end] += count
-
-        if runtime == "go":
-            module = re.search(rb"(?m)^\s*module\s+(\S+)", tool("cat", "go.mod"))[1].decode().strip('"') + "/"
-            tool("go", "tool", "covdata", "textfmt", "-i=/tmp/.counts", "-o", "/tmp/.counts/blocks")
-            for row in (state / "tmp/.counts/blocks").read_text().splitlines():
-                if row.startswith(module):
-                    path, block = row[len(module):].rsplit(":", 1)
-                    start, _, count = block.split()
-                    line, column = start.split(",", 1)[0].split(".")
-                    add(path, int(line), int(column), int(count))
-        elif runtime == "rust":
-            root = Path(os.fsdecode(tool("rustc", "--print", "sysroot")).strip())
-            tools = next((p.parent for p in (root / "lib/rustlib").glob("*/bin/llvm-profdata")
-                          if (p.parent / "llvm-cov").is_file()), None)
-            if tools is None:
-                raise ValueError("Rust LLVM coverage tools unavailable")
-            merged = "/tmp/.counts/merged"
-            raw = [f"/tmp/.counts/{p.name}" for p in (state / "tmp/.counts").glob("*.profraw")]
-            if not raw:
-                raise ValueError("no Rust profiles")
-            tool(str(tools / "llvm-profdata"), "merge", "-sparse", *raw, "-o", merged)
-            program = env_command(split_assignments(shlex.split(operation.run))[0])[0][0]
-            data = json.loads(tool(str(tools / "llvm-cov"), "export", f"-instr-profile={merged}", program))
-            for function in data["data"][0]["functions"]:
-                region = function["regions"][0]
-                add(function["filenames"][0], region[0], region[2], function["count"])
-        else:
-            files = {p: str(base / p.relative_to(state / part))
-                     for part, base in (("root", self.project), ("tmp", Path("/tmp")))
-                     for p in (state / part).rglob("*.gcda")}
-            if not files:
-                raise ValueError("no gcov data")
-            try:
-                output = tool("gcov", "--json-format", "--stdout", *files.values())
-            finally:
-                for path in files:
-                    path.unlink(missing_ok=True)
-            for row in output.splitlines():
-                data = json.loads(row)
-                for source in data["files"]:
-                    path = Path(data.get("current_working_directory", "")) / source["file"]
-                    for function in source["functions"]:
-                        add(path, function["start_line"], function["end_line"], function["execution_count"])
-        ordered = {path: sorted(blocks) for path, blocks in regions.items()}
-        calls = Counter()
-        for owner in owners:
-            path, line, _ = owner
-            blocks = ordered.get(path, ())
-            if runtime == "go":
-                index = bisect_left(blocks, (line,))
-                if index < len(blocks):
-                    calls[owner] = regions[path][blocks[index]]
-            else:
-                index = bisect_right(blocks, (line, math.inf)) - 1
-                while index >= 0:
-                    start, end = blocks[index]
-                    if line <= end:
-                        calls[owner] = regions[path][start, end]
-                        break
-                    index -= 1
-        return calls
 
     def _edited(self, trees, profiles):
         from .fast_path import _DIFF_HUNK_RE, _parse_enclosing_spans
@@ -1083,19 +836,19 @@ class Lab:
                     edits[name, path] = _parse_enclosing_spans(rel, source, spans, len(source.splitlines()))
         return edits
 
-    def _owners(self, versions, edits, axis, size, last, reasons, worse=None):
-        profiles = [cost for phases in versions.values() for phase, cost in phases.items() if phase and cost]
+    def _owners(self, versions, edits, last, worse=None):
+        profiles = [cost for phases in versions.values() for cost in phases.values() if cost]
         if any(cost.duration >= .01 for cost in profiles) and not any(cost.own for cost in profiles):
             return [Report.NO_SOURCE], ()
         whole = next((cost.duration for cost in profiles if cost.own.total() >= .01), 0)
         if not whole:
             return [], ()
-        shared = [phase for phase in next(iter(versions.values()), ()) if phase and any(p[phase] for p in versions.values())]
+        shared = [phase for phase in next(iter(versions.values()), ()) if any(p[phase] for p in versions.values())]
         tables, lines, most, touched = {}, {}, Counter(), {}
         keys, longest, steady = {}, Counter(), Counter()
         for version, phases in versions.items():
             found, same = Counter(), {}
-            for path, line, name in sorted({owner for phase, cost in phases.items() if phase and cost for owner in cost.total}):
+            for path, line, name in sorted({owner for cost in phases.values() if cost for owner in cost.total}):
                 same[path, line, name] = owner = path, name, found[path, name]
                 found[path, name] += 1
                 lines[owner] = line
@@ -1104,8 +857,6 @@ class Lab:
             keys[version] = {owner: key for key, owner in same.items()}
             tables[version] = table = {}
             for phase, cost in phases.items():
-                if cost and cost.reason:
-                    reasons[cost.reason] = None
                 if cost:
                     table[phase] = ({same[key]: value for key, value in cost.own.items() if key in same},
                                     {same[key]: value for key, value in cost.total.items() if key in same},
@@ -1142,7 +893,7 @@ class Lab:
             path, name, _ = owner
             rel = path.removeprefix(f"{self.project}/")
             label = f"{rel}:{lines[owner]} {name[:60]}"
-            cells, growth = [], []
+            cells = []
             first, inside, detail = {}, {}, ""
             for phase in shared:
                 pair = []
@@ -1154,8 +905,6 @@ class Lab:
                     seconds, count = total.get(owner, 0), calls.get(owner)
                     pair.append((f"{count:,} × {timed(seconds / count)}" if seconds else f"{count:,} calls") if count
                                 else timed(seconds) if seconds else "-")
-                    if count is None and owner in total and not versions[version][phase].reason:
-                        reasons["no matching function counter"] = None
                     cost = versions[version][phase]
                     key = keys[version].get(owner)
                     if version not in first and (owner in total or count):
@@ -1174,19 +923,6 @@ class Lab:
                             location = ", " + "/".join(file.rsplit("/", 3)[-3:]) if file and file != "~" else ""
                             detail = f"  [{spent / cost.own[key]:.0%} of its own time is inside {prefix}{function[:60]}{location}]"
                 cells.append(" -> ".join(pair))
-            if size > 1:
-                for version, table in tables.items():
-                    small = table.get(None, ({}, {}, {}))[2].get(owner)
-                    fresh = next(iter(versions[version]))
-                    large = table.get(fresh, ({}, {}, {}))[2].get(owner)
-                    if small is None or large is None:
-                        growth.append("-")
-                        if large is not None and None in versions[version] and not versions[version][None].reason:
-                            reasons["no matching growth counter"] = None
-                    else:
-                        ratio = f"{large / small:.3g}x" if small else "new" if large else "0x"
-                        growth.append(f"{small}→{large} ({ratio})")
-                cells.append(" -> ".join(growth))
             if owner in touched:
                 cells.append("EDITED")
                 if inside:
@@ -1197,9 +933,8 @@ class Lab:
                         if 10 * after > 11 * before:
                             worse.append(f"{label} calls inside {counts}")
             shown.append("  ".join((*cells, label)) + detail)
-        growth_header = f", calls {axis}={size // 4}→{size}" if size > 1 else ""
         return ([f"cost by function with everything it calls, {' -> '.join(versions)}, calls × time per call "
-                 f"(time alone is total; {', '.join(shared)}{growth_header}):", *shown], sites)
+                 f"(time alone is total; {', '.join(shared)}):", *shown], sites)
 
 
 def _unescaped(text: str) -> str:
@@ -1263,7 +998,6 @@ def _profiled(folder: Path, sources: Callable[[set[str]], set[str]]) -> _Costs:
                 elsewhere += stats.total_tt
                 continue
             duration += stats.total_tt
-            costs.runtime = costs.runtime or "python"
             children, roots = defaultdict(list), []
             for owner, (_, count, spent, everything, callers) in stats.stats.items():
                 project = owner[0] in named
@@ -1286,8 +1020,6 @@ def _profiled(folder: Path, sources: Callable[[set[str]], set[str]]) -> _Costs:
             nodes = {node["id"]: node["callFrame"] for node in profile["nodes"]}
             parents = {child: node["id"] for node in profile["nodes"] for child in node.get("children", ())}
             named = sources({frame["url"].removeprefix("file://") for frame in nodes.values()})
-            if named:
-                costs.runtime = "node"
             # V8 intervals are microseconds; pstats reports seconds. Hits alone have no shared unit.
             elapsed = Counter()
             for sample, delta in zip(profile["samples"], profile["timeDeltas"]):
@@ -1366,7 +1098,7 @@ def _sampled(run: Callable[[str], Run], perf: str, places: tuple[str, ...],
                 name = plain
             name = name.rpartition(" ")[2].rpartition("/")[2] or key[1]
         sites[key] = path, line, name
-    costs = _Costs(Counter(), Counter(), 0, runtime="native")
+    costs = _Costs(Counter(), Counter(), 0)
     for stack, frames in zip(owners, stacks):
         seen, callee = {}, None
         for (path, _, name), frame in zip(stack, frames):
