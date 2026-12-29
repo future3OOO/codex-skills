@@ -8,8 +8,7 @@
 3. The Reviewer gets those results as facts and returns CLEAN or a patch, which is judged the same way.
 
 A tree is broken when it does not parse or fails a check the original passes. A working review replaces the draft.
-If it changes output the draft preserved without naming a defect, the Reviewer gets one chance to explain it or
-replace its edits. Otherwise the working review stands with an open finding. Findings go to the caller, who falls
+The Reviewer gets one chance to revise its edits after seeing new output. Findings go to the caller, who falls
 back only when no tree works.
 """
 from __future__ import annotations
@@ -187,7 +186,6 @@ class Candidate:
     broken: str
     gate: str
     report: Report  # against the original
-    difference: str = ""
     cost: Report | None = None
 
 
@@ -1235,9 +1233,6 @@ def run_fast_path(
             except (Unmeasured, OSError, ValueError, subprocess.SubprocessError) as exc:
                 return Report(f"RUN: {operation.run}\nnot measured: {exc}", measured=False, phases=getattr(exc, "failures", ()))
 
-        def justified(candidate):
-            return second.broken or defects or not candidate.difference
-
         def assess(files, *known):
             """Check, gate and measure the scratch checkout against the original."""
             tree = compute_worktree_sha(root)
@@ -1256,12 +1251,8 @@ def run_fast_path(
             failed = check and check.rc and not original.rc
             broken = _syntax_error(root, files, lab, tree) or (f"{command}: exit {check.rc}\n{check.tail}" if failed else "")
             report = compared.result()
-            if not known or broken:
-                return Candidate(tree, check, broken, gate, report)
-            candidate = Candidate(tree, check, broken, gate, report, first.report.review_difference(report))
-            if unmeasured or len(known) > 1 and not justified(candidate):
-                return candidate
-            return replace(candidate, cost=measure(operation, first.tree, tree, profile=False))
+            cost = measure(operation, first.tree, tree, profile=False) if known and not broken and not unmeasured else None
+            return Candidate(tree, check, broken, gate, report, cost)
 
         try:
             named = _named_command(task, project)
@@ -1364,15 +1355,15 @@ def run_fast_path(
                     f"{_operation_text(operation) if unmeasured else ''}=== ORIGINAL (before) AND CANDIDATE (after), MEASURED ===\n{first.report.text}\n\n{context}",
                     shown)
                 result["reviewStatus"] = "clean"
-                if recovered := unmeasured and reply.operation:
-                    operation = recovered
+                operation = (recovered := unmeasured and reply.operation) or operation
                 if changed:
-                    defects = list(reply.notes.get("DEFECT", ()))
+                    defects = result["defects"] = list(reply.notes.get("DEFECT", ()))
                     second = assess((*files, *changed), first)
-                    result.update(reviewStatus="dropped: it breaks the check" if second.broken else "repaired",
-                                  defects=defects)
+                    result["reviewStatus"] = "dropped: it breaks the check" if second.broken else "repaired"
                     best = first if second.broken else second
-                    cause = second.broken or ("" if defects else second.difference)
+                    cause = second.broken
+                    if not cause and second is not first and second.report.outputs and not second.report.same_output(None if recovered else first.report):
+                        cause = second.report.text
                     higher_cost = second.cost and second.cost.worse and second.cost.same_output()
                     if cause or unmet or higher_cost:
                         question = (
@@ -1380,11 +1371,9 @@ def run_fast_path(
                             "Send your complete edits again against the same CURRENT candidate with this repaired, "
                             "keeping every other repair. They replace your earlier reply.\n"
                         ) if second.broken else (
-                            f"Your edits pass the check, and they change this:\n{second.difference}\n"
-                            "Did the task ask for this difference, or does it correct a wrong result? If so, write one "
-                            "`DEFECT: input, wrong result, cause` line for it and nothing else: your edits then stand as "
-                            "they are. If not, send your complete edits again against the same CURRENT candidate, changed "
-                            "only as far as needed to restore that output. They replace your earlier reply.\n"
+                            f"Your edits pass the check. This is what the command prints with your edits:\n{cause}\n"
+                            "If any result is wrong, send your complete edits again against the same CURRENT candidate. "
+                            "They replace your earlier reply. If every result is right, reply CLEAN to let your edits stand.\n"
                         ) if cause else ""
                         if unmet:
                             missed = "\n".join(f"OPEN: {note}" for note in unmet)
@@ -1411,26 +1400,20 @@ def run_fast_path(
                                 "`DEFECT: input, wrong result, cause` line for each repair you keep. "
                                 "Your edits replace your earlier reply.\n"
                             )
-                        remaining = None
                         prior_calls = len(calls)
                         try:
                             answer, revised_files = edit(reviewer, "reviewer", "call4", question, shown, cause)
                             defects.extend(answer.notes.get("DEFECT", ()))
                             if revised_files:
-                                revised = assess((*files, *revised_files), first, second)
-                                if not revised.broken and justified(revised):
+                                if not (revised := assess((*files, *revised_files), first, second)).broken:
                                     best = revised
                                     result["reviewStatus"] = "repaired"
-                                    remaining = answer.notes.get("OPEN", ())
+                                    unmet[:] = dict.fromkeys(answer.notes.get("OPEN", ()))
                         except (FastPathError, PatchError, OSError, subprocess.SubprocessError) as exc:
                             if len(calls) == prior_calls:
                                 calls.append({"name": "reviewer", "call": "call4", "cause": cause[:300],
                                               "wallS": 0, **dict.fromkeys(_USAGE_KEYS, 0)})
                             calls[-1]["editError"] = str(exc)[:300]
-                        if remaining is not None:
-                            unmet[:] = dict.fromkeys(remaining)
-                        if best.difference and not defects:
-                            findings.append(f"the review changed this output and did not say why:\n{best.difference}")
                 if recovered and best is first:
                     best = replace(first, report=measure(operation, head, first.tree, timed=False))
             except (FastPathError, PatchError) as exc:

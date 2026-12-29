@@ -26,7 +26,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from functools import cache, partial
+from functools import partial
 from itertools import cycle, islice
 from pathlib import Path
 from statistics import median
@@ -149,65 +149,14 @@ class Report:
     outputs: tuple[bytes, bytes] | None = None
     worse: tuple[str, ...] = ()
 
-    def same_output(self) -> bool:
+    def same_output(self, draft: Report | None = None) -> bool:
         if not self.outputs:
             return False
         before, after = self.outputs
-        return before == after or _MASK(before.decode("utf-8", "backslashreplace")) == _MASK(
-            after.decode("utf-8", "backslashreplace"))
-
-    def review_difference(self, review: Report) -> str:
-        """Output the draft preserved and the review changed, excluding variation in the original."""
-        if not self.outputs or not review.outputs:
-            return ""
-        before, draft = self.outputs
-        repeated, after = review.outputs
-        if after == before or after == draft or after == repeated:
-            return ""
-
-        normalize = cache(_MASK)
-
-        def lines(data):
-            return list(map(normalize, data.decode("utf-8", "backslashreplace").splitlines()))
-
-        original = lines(before)
-        reviewed = lines(after)
-        if reviewed == original:
-            return ""
-
-        def changes(other):
-            for tag, start, end, left, right in difflib.SequenceMatcher(None, original, other, autojunk=False).get_opcodes():
-                if tag != "equal":
-                    yield range(~start, -start) if start == end else range(start, end), left, right
-
-        touched = set()
-        for data in (draft, repeated) if draft != repeated else (draft,):
-            if data == before:
-                continue
-            other = lines(data)
-            if other == reviewed:
-                return ""
-            if other != original:
-                for places, _, _ in changes(other):
-                    touched.update(places)
-                    if places.start >= 0:
-                        touched.update(range(-places.stop, -places.start))
-
-        count, examples = 0, []
-        for places, left, right in changes(reviewed):
-            previous = count
-            for place in places:
-                if place not in touched:
-                    count += 1
-                    if place >= 0 and len(examples) < 8:
-                        examples.append("    original and candidate: " + original[place][:212])
-            if count != previous:
-                for index in range(left, min(right, left + 8 - len(examples))):
-                    examples.append("    yours: " + reviewed[index][:229])
-        if not count:
-            return ""
-        return (f"- {count} lines of output that the original and the candidate both print, and yours does not "
-                "(digits shown as #):\n" + "\n".join(examples))
+        seen = (before, *(draft.outputs if draft and draft.outputs else ()))
+        return after in seen or _MASK(after.decode("utf-8", "backslashreplace")) in (
+            _MASK(data.decode("utf-8", "backslashreplace")) for data in dict.fromkeys(seen)
+        )
 
 
 @dataclass(slots=True)
@@ -586,7 +535,7 @@ class Lab:
                 reason = Unmeasured("too slow to compare by repeated runs, one run each: " + " -> ".join(
                     f"{row.cpu:.1f}" for row in initial) + " s CPU" if timed else "one run each", failures)
                 text = f"RUN: {operation.run}\nnot measured: {reason}"
-                if timed and outputs:
+                if outputs:
                     text += "\n" + self._output(versions, "N", {1: initial}, names, fresh, difference)
                 return Report(text, measured=False, phases=reason.failures, outputs=outputs)
             # Many small cases and one large one spend their time in different code, so each size is grown and compared alone.
