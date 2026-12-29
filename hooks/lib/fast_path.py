@@ -897,6 +897,36 @@ def _check_sites(project: Path, lab: Lab, tree: str, check: Run) -> list[tuple[s
     return [site for site in sites if site[0] in tracked]
 
 
+def _same_statements(root, spans):
+    files, sources, shown, outside = {}, {}, set(), {}
+    statement = re.compile(r"""(?![#/*'"])(?!.*,$).*\w[(.]""")
+    for rel, first, last in spans:
+        if not re.search(r"(?:^|[/_.-])(?:tests?|spec|testdata)(?:[/_.-]|$)|\.(?:md|rst|txt)$", rel):
+            files.setdefault(rel, set()).update(range(first, last + 1))
+    for rel, visible in files.items():
+        sources[rel] = (root / rel).read_text(encoding="utf-8", errors="replace")
+        for n, line in enumerate(sources[rel].splitlines(), 1):
+            if len(text := line.strip()) > 8 and statement.match(text):
+                if n in visible:
+                    shown.add(text)
+                else:
+                    outside.setdefault(text, []).append((rel, n, line))
+    selected, out, previous = [], [], None
+    for group in sorted((rows for text, rows in outside.items() if text in shown), key=len):
+        if len(selected) + len(group) > 150:
+            break
+        selected.extend(group)
+    for rel, n, line in sorted(selected):
+        if previous is None or previous[0] != rel:
+            symbols = [m for row in _outline_file(rel, sources[rel])[1:] if (m := _OUTLINE_SPAN_RE.match(row))]
+        symbol = next((m for m in reversed(symbols) if int(m[3]) <= n <= int(m[4])), None)
+        if previous != (rel, symbol):
+            out.append(f"{rel}, {symbol[2]}:" if symbol else f"{rel}:")
+            previous = (rel, symbol)
+        out.append(f"{n}|{line}")
+    return "\n".join(out)
+
+
 def _shown_files(root: Path, spans: Sequence[tuple[str, int, int]]) -> dict[str, bytes]:
     return {rel: (root / rel).read_bytes() for rel in {rel for rel, _, _ in spans}}
 
@@ -1372,6 +1402,8 @@ def run_fast_path(
                         operation, baseline = fixed, retry
             result["originalMeasurement"] = baseline.text
             excerpts += _hotspot_source(root, _repository_sites(root, baseline), max_total_lines, spans, shown=spans)
+            if same := _same_statements(root, spans):
+                excerpts += f"\n=== THE SAME STATEMENTS IN CODE NOT SHOWN ===\n{same}\n"
 
             stage = "writer"
             instructions = _WORK_INSTRUCTIONS.format(quality=_quality_standard())
