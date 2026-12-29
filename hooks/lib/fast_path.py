@@ -196,16 +196,14 @@ def _is_excluded_path(rel: str) -> bool:
     return any(p.startswith(".") or p in _EXCLUDED_DIRS for p in parts[:-1]) or parts[-1].startswith(".")
 
 
-def _tracked_source_files(root: Path, scope_paths: Sequence[str] | None = None) -> list[str]:
+def _tracked_source_files(root: Path) -> list[str]:
     proc = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True)
     candidates = (map(os.fsdecode, proc.stdout.rstrip(b"\0").split(b"\0")) if not proc.returncode
                   else (p.relative_to(root).as_posix() for p in root.rglob("*")))
-    prefixes = tuple(sp.strip().strip("/") for sp in scope_paths or () if sp.strip())
     files = []
     safe_dirs = {root: True}
     for rel in candidates:
-        if not rel or not rel.isprintable() or (not any(rel == p or rel.startswith(p + "/") for p in prefixes)
-                                                if scope_paths else _is_excluded_path(rel)):
+        if not rel or not rel.isprintable() or _is_excluded_path(rel):
             continue
         path = root / rel
         parent = path.parent
@@ -481,7 +479,6 @@ def build_outline(
     *,
     project_root: Path | None = None,
     task: str = "",
-    scope_paths: Sequence[str] | None = None,
     max_outline_bytes: int = 48_000,
 ) -> str:
     """Build a byte-bounded outline of tracked text, including extensionless sources."""
@@ -495,7 +492,7 @@ def build_outline(
         return facts
     else:
         max_outline_bytes -= size
-    files = _tracked_source_files(root, scope_paths=scope_paths)
+    files = _tracked_source_files(root)
     if not files:
         return facts
 
@@ -756,7 +753,7 @@ def _operation_text(operation: Operation | None) -> str:
     return f"=== THE COMMAND THAT WAS NOT MEASURED ===\n{drivers}BUILD: {operation.build}\nRUN: {operation.run}\n\n"
 
 
-def _hotspot_source(root, sites, limit, covered, shown=None):
+def _hotspot_source(root, sites, limit, covered):
     grouped, excluded, chunks = {}, {}, []
     for rel, first, last in covered:
         excluded.setdefault(rel, []).append((first, last))
@@ -767,40 +764,39 @@ def _hotspot_source(root, sites, limit, covered, shown=None):
         if limit <= 0:
             break
         budget = limit if rel in excluded else min(limit, 250)
-        left, _ = _source_spans(root, rel, grouped[rel], budget, chunks, shown,
-                                mode="hotspot", exclude=excluded.get(rel, ()))
+        left = _source_spans(root, rel, grouped[rel], budget, chunks, covered,
+                             mode="hotspot", exclude=excluded.get(rel, ()))
         limit -= budget - left
     return "\n=== HOTSPOT OWNER SOURCE ===\n" + "\n\n".join(chunks) + "\n" if chunks else ""
 
 
-def _source_spans(root: Path, rel: str, intervals, limit: int, chunks: list[str] | None,
-                  covered=None, *, src: str | None = None, mode="enclosing", exclude=(), state_fields=()):
+def _source_spans(root: Path, rel: str, intervals, limit: int, chunks: list[str],
+                  covered=None, *, mode="enclosing", exclude=(), state_fields=()) -> int:
     """Read one safe source, merge and subtract spans, then emit within the line budget."""
     if _safe_rel_path(rel) != rel:
-        return limit, 0
-    if src is None:
-        path = root / rel
-        try:
-            resolved = path.resolve(strict=True)
-            resolved.relative_to(root)
-            if not resolved.is_file() or (mode != "ranges" and resolved != path):
-                return limit, 0
-        except (OSError, RuntimeError, ValueError):
-            return limit, 0
-        try:
-            src = resolved.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            if mode != "hotspot":
-                raise
-            return limit, 0
+        return limit
+    path = root / rel
+    try:
+        resolved = path.resolve(strict=True)
+        resolved.relative_to(root)
+        if not resolved.is_file() or (mode != "ranges" and resolved != path):
+            return limit
+    except (OSError, RuntimeError, ValueError):
+        return limit
+    try:
+        src = resolved.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        if mode != "hotspot":
+            raise
+        return limit
     if not src or (mode == "hotspot" and "\0" in src):
-        return limit, 0
+        return limit
     lines = src.splitlines()
     size = len(lines)
     if mode == "hotspot":
         intervals = [(s, e) for s, e in intervals if s <= size]
         if not intervals:
-            return limit, 0
+            return limit
     if mode == "new":
         intervals, limit = [(1, size)], max(1, limit)
     elif mode != "ranges":
@@ -837,20 +833,17 @@ def _source_spans(root: Path, rel: str, intervals, limit: int, chunks: list[str]
                 gaps.append((first, last))
         merged = gaps
 
-    omitted = 0
     for first, last in merged:
+        if limit <= 0:
+            break
         end = min(last, first + limit - 1)
-        omitted += last - end
-        if first > end:
-            continue
         if covered is not None:
             covered.append((rel, first, last if mode == "new" else end))
-        if chunks is not None:
-            header = f"NEW FILE: {rel} ({size}L)" if mode == "new" else f"{rel}:{first}-{end}"
-            body = "\n".join(f"{n}|{lines[n - 1]}" for n in range(first, end + 1))
-            chunks.append(f"=== {header} ===\n{body}")
+        header = f"NEW FILE: {rel} ({size}L)" if mode == "new" else f"{rel}:{first}-{end}"
+        body = "\n".join(f"{n}|{lines[n - 1]}" for n in range(first, end + 1))
+        chunks.append(f"=== {header} ===\n{body}")
         limit -= end - first + 1
-    return limit, omitted
+    return limit
 
 
 def _repository_sites(root: Path, report: Report) -> list[tuple[str, int]]:
@@ -896,13 +889,12 @@ def _select_ranges(root: Path, ranges: Sequence[tuple[str, int, int]], limit: in
         if rel := _safe_rel_path(path):
             grouped.setdefault(rel, []).append((first, last))
     chunks, selected = [], []
-    remaining, omitted = max(1, limit), 0
+    remaining = max(1, limit)
     for rel, spans in grouped.items():
-        remaining, skipped = _source_spans(root, rel, spans, remaining, chunks, selected, mode="ranges")
-        omitted += skipped
+        remaining = _source_spans(root, rel, spans, remaining, chunks, selected, mode="ranges")
     if not selected:
         raise FastPathError("no valid repository ranges selected")
-    return "\n\n".join(chunks) + ("\n" if chunks else ""), selected, omitted
+    return "\n\n".join(chunks) + "\n", selected
 
 
 def _session_usage(sessions: Path) -> dict[str, int]:
@@ -1106,7 +1098,7 @@ def build_review_context(
         if _safe_rel_path(rel) != rel:
             continue
         if git("cat-file", "-e", f"HEAD:{rel}").returncode:
-            max_side_lines, _ = _source_spans(root, rel, (), max_side_lines, diff_parts, covered, mode="new")
+            max_side_lines = _source_spans(root, rel, (), max_side_lines, diff_parts, covered, mode="new")
             continue
         if not (diff := git("diff", "--", rel).stdout).strip():
             continue
@@ -1117,8 +1109,8 @@ def build_review_context(
             if new_ivs:
                 state_fields = dict.fromkeys(m[1] for line in re.findall(r"^\+(?!\+\+).+", diff, re.M)
                                              for m in _STATE_MUTATION_RE.finditer(line))
-                max_side_lines, _ = _source_spans(root, rel, new_ivs, max_side_lines, cand_parts, covered,
-                                                  state_fields=state_fields)
+                max_side_lines = _source_spans(root, rel, new_ivs, max_side_lines, cand_parts, covered,
+                                               state_fields=state_fields)
 
     if cand_parts:
         cand_parts[0] = "=== CANDIDATE ENCLOSING FUNCTIONS (CURRENT) ===\n" + cand_parts[0]
@@ -1291,7 +1283,7 @@ def run_fast_path(
             source = ""
             instructions = _LOCATE_INSTRUCTIONS.format(context="the task and a repository outline")
             if early and (ranges := _locate_ranges(root, task, named, (checked := early.result()).read)):
-                source, selected, _ = _select_ranges(root, ranges, 1500)
+                source, selected = _select_ranges(root, ranges, 1500)
                 whole = {(rel, end) for rel, start, end in selected if start == 1}
                 detail, index, rest = outline[len(facts):].partition("# [package-index]\n")
                 names, read = _task_names(task), set(checked.read)
@@ -1322,7 +1314,7 @@ def run_fast_path(
                 )
             selector = role("selector", selector_model or model, selector_effort, instructions)
             located = ask(selector, "selector", "call1", f"{task_section}=== REPOSITORY OUTLINE ===\n{outline}{source}")
-            excerpts, spans, _ = _select_ranges(root, located.ranges, max_total_lines)
+            excerpts, spans = _select_ranges(root, located.ranges, max_total_lines)
             original, checks = None, {named: early} if early else {}
             command = located.notes.get("CHECK", [named])[0]
             if command != named:
@@ -1348,7 +1340,7 @@ def run_fast_path(
                     if retry.measured and (not baseline.measured or Report.NO_SOURCE not in retry.text):
                         operation, baseline = fixed, retry
             result["originalMeasurement"] = baseline.text
-            excerpts += _hotspot_source(root, _repository_sites(root, baseline), max_total_lines, spans, shown=spans)
+            excerpts += _hotspot_source(root, _repository_sites(root, baseline), max_total_lines, spans)
 
             stage = "writer"
             instructions = _WORK_INSTRUCTIONS.format(quality=_quality_standard())
@@ -1371,7 +1363,7 @@ def run_fast_path(
             sites = _repository_sites(root, first.report)
             if first.check and first.check.rc and not original.rc:
                 sites[:0] = _check_sites(project, lab, first.tree, first.check)
-            context += _hotspot_source(root, sites, 1500, spans, shown=spans)
+            context += _hotspot_source(root, sites, 1500, spans)
             unmeasured = not first.report.measured
             findings: list[str] = []
             try:
