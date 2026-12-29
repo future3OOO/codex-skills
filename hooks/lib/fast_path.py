@@ -1401,6 +1401,7 @@ def run_fast_path(
                                 "Your edits replace your earlier reply.\n"
                             )
                         prior_calls = len(calls)
+                        unused = "the review's answer to the engine's question was not used: "
                         try:
                             answer, revised_files = edit(reviewer, "reviewer", "call4", question, shown, cause)
                             defects.extend(answer.notes.get("DEFECT", ()))
@@ -1409,11 +1410,15 @@ def run_fast_path(
                                     best = revised
                                     result["reviewStatus"] = "repaired"
                                     unmet[:] = dict.fromkeys(answer.notes.get("OPEN", ()))
+                                else:
+                                    findings.append(unused + revised.broken[-1500:])
                         except (FastPathError, PatchError, OSError, subprocess.SubprocessError) as exc:
                             if len(calls) == prior_calls:
                                 calls.append({"name": "reviewer", "call": "call4", "cause": cause[:300],
                                               "wallS": 0, **dict.fromkeys(_USAGE_KEYS, 0)})
                             calls[-1]["editError"] = str(exc)[:300]
+                            if "rangeBlocks" in calls[prior_calls]:
+                                findings.append(unused + str(exc))
                 if recovered and best is first:
                     best = replace(first, report=measure(operation, head, first.tree, timed=False))
             except (FastPathError, PatchError) as exc:
