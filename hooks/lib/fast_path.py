@@ -1502,13 +1502,7 @@ def run_fast_path(
                                 calls.append({"name": "reviewer", "call": "call4", "cause": cause[:300],
                                               "wallS": 0, **dict.fromkeys(_USAGE_KEYS, 0)})
                             calls[-1]["editError"] = str(exc)[:300]
-                        if (best.cost and best.cost.worse and not defects and not first.broken
-                                and not (first.gate and not best.gate)
-                                and not any(phase.verdict == "less CPU" for phase in best.cost.phases)
-                                and best.cost.same_output()):
-                            best = first
-                            result["reviewStatus"] = "dropped: slower than the draft"
-                        elif remaining is not None:
+                        if remaining is not None:
                             unmet[:] = dict.fromkeys(remaining)
                         if best.difference and not defects:
                             findings.append(f"the review changed this output and did not say why:\n{best.difference}")
