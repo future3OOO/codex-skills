@@ -222,61 +222,42 @@ def _compact_param_list(raw: str) -> str:
     return ",".join(parts)
 
 
-def _brace_end_line(lines: list[str], start_idx: int, *, raw_backtick: bool = False) -> int:
+_BRACE_TOKEN_RE = re.compile(
+    r"""//.*|/\*|`|"[^"\\]*(?:\\.[^"\\]*)*"?|'[^'\\]*(?:\\.[^'\\]*)*'?|[{}]"""
+)
+
+
+def _brace_end_line(lines: list[str], start_idx: int) -> int:
     """Find 1-based closing brace line for a block starting at 0-based ``start_idx``."""
     depth = 0
     opened = False
-    in_block_comment = False
-    in_raw = False
-    n = len(lines)
-    for idx in range(start_idx, n):
+    terminator = ""
+    for idx in range(start_idx, len(lines)):
         line = lines[idx]
-        i, m = 0, len(line)
-        while i < m:
-            ch = line[i]
-            nxt = line[i + 1] if i + 1 < m else ""
-            if in_block_comment:
-                if ch == "*" and nxt == "/":
-                    in_block_comment = False
-                    i += 2
-                    continue
-                i += 1
-                continue
-            if in_raw:
-                if ch == "`":
-                    in_raw = False
-                i += 1
-                continue
-            if ch == "/" and nxt == "/":
+        pos = 0
+        while True:
+            if terminator:
+                pos = line.find(terminator, pos)
+                if pos < 0:
+                    break
+                pos += len(terminator)
+                terminator = ""
+            token = _BRACE_TOKEN_RE.search(line, pos)
+            if not token:
                 break
-            if ch == "/" and nxt == "*":
-                in_block_comment = True
-                i += 2
-                continue
-            if raw_backtick and ch == "`":
-                in_raw = True
-                i += 1
-                continue
-            if ch in ('"', "'"):
-                quote = ch
-                i += 1
-                while i < m:
-                    if line[i] == "\\":
-                        i += 2
-                        continue
-                    if line[i] == quote:
-                        i += 1
-                        break
-                    i += 1
-                continue
-            if ch == "{":
+            pos = token.end()
+            ch = line[token.start()]
+            if ch == "`":
+                terminator = "`"
+            elif ch == "/" and line[token.start() + 1] == "*":
+                terminator = "*/"
+            elif ch == "{":
                 depth += 1
                 opened = True
             elif ch == "}":
                 depth -= 1
                 if opened and depth <= 0:
                     return idx + 1
-            i += 1
         if not opened and idx > start_idx + 2 and (line.rstrip().endswith(";") or not line.strip()):
             return idx + 1
     return start_idx + 1
@@ -337,43 +318,39 @@ def _outline_go(rel: str, src: str) -> list[str]:
     lines = src.splitlines()
     out = [f"# {rel} {len(lines)}"]
     i, n = 0, len(lines)
+    grouped = False
     while i < n:
         raw = lines[i]
-        if _GO_TYPE_BLOCK_RE.match(raw):
-            j = i + 1
-            while j < n and lines[j].strip() != ")":
-                mg = _GO_GROUP_TYPE_RE.match(lines[j])
-                if mg:
-                    end = _brace_end_line(lines, j, raw_backtick=True) if "{" in lines[j] else j + 1
-                    out.append(f"type {mg.group(1)} {mg.group(2)} {j + 1}-{end}")
-                    j = max(j + 1, end)
-                    continue
-                j += 1
-            i = min(n, j + 1)
+        start = i + 1
+        i = start
+        if grouped:
+            if raw.strip() == ")":
+                grouped = False
+                continue
+            m = _GO_GROUP_TYPE_RE.match(raw)
+        elif raw[:1] in (" ", "\t", "", "/"):
             continue
-        if raw[:1] in (" ", "\t", "", "/"):
-            i += 1
+        elif _GO_TYPE_BLOCK_RE.match(raw):
+            grouped = True
             continue
-        m = _GO_FUNC_RE.match(raw)
-        if m:
+        else:
+            m = _GO_FUNC_RE.match(raw) or _GO_TYPE_RE.match(raw)
+        if not m:
+            continue
+        has_brace = "{" in raw
+        if m.re is _GO_FUNC_RE:
             recv = (m.group(1) or "").strip()
-            name = m.group(2)
             sig = _compact_param_list(m.group(3))
-            end = _brace_end_line(lines, i, raw_backtick=True) if "{" in raw or (i + 1 < n and "{" in lines[i + 1]) else i + 1
             prefix = f"{recv} " if recv else ""
             sig_str = f"({sig})" if sig else ""
-            out.append(f"func {prefix}{name}{sig_str} {i + 1}-{end}")
-            i = max(i + 1, end)
-            continue
-        m = _GO_TYPE_RE.match(raw)
-        if m:
-            name, kind = m.group(1), m.group(2)
-            end = _brace_end_line(lines, i, raw_backtick=True) if "{" in raw else i + 1
-            kstr = f" {kind}" if kind else ""
-            out.append(f"type {name}{kstr} {i + 1}-{end}")
-            i = max(i + 1, end)
-            continue
-        i += 1
+            label = f"func {prefix}{m.group(2)}{sig_str}"
+            has_brace = has_brace or (i < n and "{" in lines[i])
+        else:
+            name, kind = m.groups()
+            label = f"type {name} {kind}" if kind else f"type {name}"
+        if has_brace:
+            i = _brace_end_line(lines, start - 1)
+        out.append(f"{label} {start}-{i}")
     return out
 
 
@@ -381,7 +358,7 @@ def _block_end(lines, i):
     raw = lines[i]
     last = i + 1
     if "{" in raw or last < len(lines) and lines[last].lstrip().startswith("{"):
-        return _brace_end_line(lines, i, raw_backtick=True)
+        return _brace_end_line(lines, i)
     indent = len(raw) - len(raw.lstrip())
     while last < len(lines):
         line = lines[last]
