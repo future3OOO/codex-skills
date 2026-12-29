@@ -40,7 +40,7 @@ RUN_SECONDS, SETTLE_SECONDS, SLOW_SECONDS = 30, 8, 2
 MARGIN = math.log(1.05)  # a smaller difference is not reported as better or worse
 _SHELLS = frozenset({"env", "sh", "bash", "dash"})
 # Test the opening word boundary after the first hex digit so the scanner can skip non-starters.
-_MASK = partial(re.compile(r"[0-9a-fA-F](?<!\w.)[0-9a-fA-F]{11,}\b|\d+").sub, "#")
+_MASK = partial(re.compile(r"[0-9a-fA-F](?<![^\W_].)[0-9a-fA-F]{11,}\b|\d+").sub, "#")
 _WORD = r'"(?:[^"\\]|\\.)*"(?:\.\.\.)?'
 _STARTED = re.compile(rf"execve\({_WORD}, \[((?:{_WORD}(?:, )?)*)\], \[((?:{_WORD}(?:, )?)*)\]")
 # A shell's own, and those the engine sets. Without the bytecode cache, a measured command would compile everything in every run.
