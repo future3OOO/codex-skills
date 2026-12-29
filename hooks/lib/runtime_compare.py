@@ -212,10 +212,9 @@ class Report:
         def changes(other):
             for tag, start, end, left, right in difflib.SequenceMatcher(None, original, other, autojunk=False).get_opcodes():
                 if tag != "equal":
-                    yield start, end, left, right
+                    yield range(~start, -start) if start == end else range(start, end), left, right
 
-        excluded = set()
-        insertions = set()
+        touched = set()
         for data in (draft, repeated) if draft != repeated else (draft,):
             if data == before:
                 continue
@@ -223,22 +222,19 @@ class Report:
             if other == reviewed:
                 return ""
             if other != original:
-                for start, end, _, _ in changes(other):
-                    if start == end:
-                        insertions.add(start)
-                    else:
-                        excluded.update(range(start, end))
+                for places, _, _ in changes(other):
+                    touched.update(places)
+                    if places.start >= 0:
+                        touched.update(range(-places.stop, -places.start))
 
         count, examples = 0, []
-        for start, end, left, right in changes(reviewed):
+        for places, left, right in changes(reviewed):
             previous = count
-            if start == end and start not in insertions and start not in excluded:
-                count += 1
-            for index in range(start, end):
-                if index not in excluded:
+            for place in places:
+                if place not in touched:
                     count += 1
-                    if len(examples) < 8:
-                        examples.append("    original and candidate: " + original[index][:212])
+                    if place >= 0 and len(examples) < 8:
+                        examples.append("    original and candidate: " + original[place][:212])
             if count != previous:
                 for index in range(left, min(right, left + 8 - len(examples))):
                     examples.append("    yours: " + reviewed[index][:229])
