@@ -33,7 +33,7 @@ from pathlib import Path, PurePosixPath
 
 from hooks.lib.command_runner import split_assignments
 from hooks.lib.runtime_compare import Lab, Operation, Report, Run, Unmeasured, env_command
-from hooks.lib.structured_patch import PatchError, apply_blocks, compute_worktree_sha
+from hooks.lib.structured_patch import PatchError, apply_blocks, compute_worktree_sha, safe_rel_path as _safe_rel_path
 
 CALL_SECONDS = 1800
 _NOTE_RE = re.compile(r"(CHECK|BUILD|RUN|DEFECT|OPEN):\s*`?(\S.*)")
@@ -595,18 +595,6 @@ def build_outline(
         if idx_bytes <= rem_budget:
             out.append("\n".join(idx_lines) + "\n")
     return "".join(out)
-
-
-def _safe_rel_path(raw: str) -> str | None:
-    posix = raw.strip().replace("\\", "/")
-    while posix.startswith("./"):
-        posix = posix[2:]
-    if not posix or posix.startswith("/") or "\x00" in posix:
-        return None
-    parts = PurePosixPath(posix).parts
-    if not parts or any(part in ("", ".", "..") for part in parts) or parts[0] == ".git":
-        return None
-    return "/".join(parts)
 
 
 def parse_reply(text: str) -> Reply:

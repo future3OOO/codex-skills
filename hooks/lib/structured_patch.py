@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Atomic edits for tool-less model replies.
+"""Validated edits for tool-less model replies.
 
 A block is ``<<<FILE path``, one directive and ``<<<END``:
     <<<RANGE start[-end]   the exact first [and last] line, ``<<<REPLACE``, replacement lines
@@ -58,70 +58,59 @@ class Applied:
     snapped: int = 0
 
 
-def _normalize_rel_path(raw: str) -> str:
-    path = raw.strip()
-    if not path:
-        raise PatchError("empty file path in <<<FILE directive")
-    if "\x00" in path:
-        raise PatchError(f"NUL byte in path: {path!r}")
-    if path.startswith("/") or path.startswith("\\"):
-        raise PatchError(f"absolute path not allowed: {path!r}")
-    if len(path) >= 2 and path[1] == ":" and path[0].isalpha():
-        raise PatchError(f"drive-prefixed path not allowed: {path!r}")
-    posix = path.replace("\\", "/")
+def safe_rel_path(raw: str) -> str | None:
+    posix = raw.strip().replace("\\", "/")
     while posix.startswith("./"):
         posix = posix[2:]
+    if "\x00" in posix or posix.startswith("/") or (posix[1:2] == ":" and posix[0].isalpha()):
+        return None
     parts = PurePosixPath(posix).parts
-    if not parts or any(part in ("", ".", "..") for part in parts):
-        raise PatchError(f"unsafe relative path: {path!r}")
-    if parts[0] == ".git":
-        raise PatchError(f"modifying .git metadata is forbidden: {path!r}")
+    if not parts or ".." in parts or parts[0] == ".git":
+        return None
     return "/".join(parts)
 
 
 def parse_block(text: str) -> EditBlock:
     lines = text.splitlines(keepends=True)
-    bare = [line.rstrip("\r\n") for line in lines]
-    rel = _normalize_rel_path(bare[0].removeprefix("<<<FILE "))
-    if len(bare) < 3 or bare[-1] != "<<<END":
+    raw = lines[0].rstrip("\r\n").removeprefix("<<<FILE ")
+    if (rel := safe_rel_path(raw)) is None:
+        raise PatchError(f"unsafe relative path: {raw!r}")
+    if len(lines) < 3 or lines.pop().rstrip("\r\n") != "<<<END":
         raise PatchError(f"{rel}: missing <<<END")
-    directive, body, shown = bare[1], lines[2:-1], bare[2:-1]
+    directive = lines[1].rstrip("\r\n")
     if directive == "<<<CREATE":
-        return EditBlock(rel, "create", "", "".join(body))
-    if directive == "<<<DELETE" and not body:
+        return EditBlock(rel, "create", "", "".join(lines[2:]))
+    if directive == "<<<DELETE" and len(lines) == 2:
         return EditBlock(rel, "delete", "", "")
-    middle = next((i for i, line in enumerate(shown) if line in ("<<<REPLACE", "<<<DELETE")), None)
+    middle = next((i for i in range(2, len(lines)) if lines[i].rstrip("\r\n") in ("<<<REPLACE", "<<<DELETE")), None)
     if middle is None:
         raise PatchError(f"{rel}: missing <<<REPLACE after {directive!r}")
-    replacement = "".join(body[middle + 1:])
-    if shown[middle] == "<<<DELETE" and replacement:
+    replacement = "".join(lines[middle + 1:])
+    shown = [line.rstrip("\r\n") for line in lines[2:middle + 1]]
+    if shown[-1] == "<<<DELETE" and replacement:
         raise PatchError(f"{rel}: <<<DELETE must be followed by <<<END")
     if directive == "<<<SEARCH":
-        if any(line in ("<<<END", "<<<FILE") or line.startswith("<<<FILE ") for line in shown[:middle]):
+        if any(line in ("<<<END", "<<<FILE") or line.startswith("<<<FILE ") for line in shown[:-1]):
             raise PatchError(f"{rel}: another block starts before <<<REPLACE")
-        return EditBlock(rel, "delete" if shown[middle] == "<<<DELETE" else "edit", "".join(body[:middle]), replacement)
+        return EditBlock(rel, "delete" if shown[-1] == "<<<DELETE" else "edit", "".join(lines[2:middle]), replacement)
     if not (match := _RANGE.fullmatch(directive)):
         raise PatchError(f"{rel}: expected <<<RANGE, <<<SEARCH, <<<CREATE or <<<DELETE, got {directive!r}")
     try:
         start, end = int(match[1]), int(match[2] or match[1])
     except ValueError as exc:
         raise PatchError(f"{rel}: invalid <<<RANGE line number") from exc
-    if (not 1 <= start <= end or middle != (1 if start == end else 2) or shown[middle] == "<<<DELETE"
-            or any(map(_MARKER.fullmatch, shown[:middle]))):
+    if (not 1 <= start <= end or middle != (3 if start == end else 4) or shown[-1] == "<<<DELETE"
+            or any(map(_MARKER.fullmatch, shown[:-1]))):
         raise PatchError(f"{rel}: {directive} needs its exact first line, and its last line if it spans several, before <<<REPLACE")
-    return EditBlock(rel, "range", "", replacement, start, end, tuple(shown[:middle]))
+    return EditBlock(rel, "range", "", replacement, start, end, tuple(shown[:-1]))
 
 
 def _resolve_target(root: Path, rel_path: str) -> Path:
     target = root / rel_path
-    probe = target
-    while not probe.exists() and not probe.is_symlink() and probe != root:
-        probe = probe.parent
-    for candidate, label in ((probe, "path"), *((target, "symlink") for _ in (0,) if target.is_symlink())):
-        try:
-            candidate.resolve().relative_to(root)
-        except ValueError as exc:
-            raise PatchError(f"{rel_path}: {label} escapes repository root") from exc
+    try:
+        target.resolve().relative_to(root)
+    except ValueError as exc:
+        raise PatchError(f"{rel_path}: path escapes repository root") from exc
     return target
 
 
@@ -150,23 +139,6 @@ def _find_line_aligned_matches(content: str, needle: str) -> tuple[list[tuple[in
             if start == 0 or content[start - 1] == "\n":
                 return [(start, len(content))], True
     return [], False
-
-
-def _write_atomic(target: Path, data: bytes, mode: int | None) -> None:
-    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".fastpatch-", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-        if mode is not None:
-            os.chmod(tmp_path, mode)
-        os.replace(tmp_path, target)
-    except BaseException:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
 
 
 def _replacement(text: str, eof_no_nl: bool, newline: str) -> str:
@@ -252,7 +224,7 @@ def _apply_edit(current: str | None, block: EditBlock) -> str | None:
 
 
 def apply_blocks(repo_root: str | os.PathLike[str], texts: Sequence[str], shown: Mapping[str, bytes]) -> Applied:
-    """Apply every block atomically, or raise naming each one that fails. ``shown`` holds the numbered files as shown."""
+    """Validate every block before writing. ``shown`` holds the numbered files as shown."""
     root = Path(repo_root).resolve(strict=True)
     failed: dict[int, str] = {}
     by_path: dict[str, dict[int, EditBlock]] = {}
@@ -263,7 +235,7 @@ def apply_blocks(repo_root: str | os.PathLike[str], texts: Sequence[str], shown:
         except PatchError as exc:
             failed[index] = str(exc)
 
-    changes: dict[str, tuple[Path, bytes | None, bytes | None]] = {}
+    changes: dict[str, tuple[Path, int | None, bytes | None]] = {}
     snapped = 0
     for rel, blocks in by_path.items():
         try:
@@ -288,35 +260,27 @@ def apply_blocks(repo_root: str | os.PathLike[str], texts: Sequence[str], shown:
                 except PatchError as exc:
                     failed[index] = f"{rel}: {exc}"
         if (after := None if text is None else text.encode("utf-8")) != raw:
-            changes[rel] = target, raw, after
+            try:
+                changes[rel] = target, target.stat().st_mode & 0o7777 if raw is not None and after is not None else None, after
+            except OSError as exc:
+                failed.update(dict.fromkeys(blocks, str(exc)))
     if failed:
         raise PatchError(failed=dict(sorted(failed.items())))
     if not texts:
         raise PatchError("no structured edit blocks supplied")
 
-    created: list[Path] = []
-    committed: list[tuple[Path, bytes | None, int | None]] = []
     try:
-        for target, before, after in changes.values():
-            mode = target.stat().st_mode & 0o7777 if before is not None else None
+        for target, mode, after in changes.values():
+            target.unlink(missing_ok=True)
             if after is None:
-                target.unlink()
-            else:
-                missing = [parent for parent in target.parents if not parent.exists()]
-                for directory in reversed(missing):
-                    directory.mkdir(mode=0o755)
-                    created.append(directory)
-                _write_atomic(target, after, mode)
-            committed.append((target, before, mode))
-    except BaseException as exc:
-        for target, before, mode in reversed(committed):
-            if before is None:
-                target.unlink(missing_ok=True)
-            else:
-                _write_atomic(target, before, mode)
-        for directory in reversed(created):
-            directory.rmdir()
-        raise PatchError(f"the edits were rolled back: {exc}") from exc
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as handle:
+                handle.write(after)
+            if mode is not None:
+                target.chmod(mode)
+    except OSError as exc:
+        raise PatchError(str(exc)) from exc
     return Applied(tuple(changes), snapped)
 
 
