@@ -50,8 +50,10 @@ _NO_SYNC = b"".join(struct.pack("HBBI", *step) for step in (
 _MASK = partial(re.compile(r"[0-9a-fA-F](?<![^\W_].)[0-9a-fA-F]{11,}\b|\d+").sub, "#")
 _WORD = r'"(?:[^"\\]|\\.)*"(?:\.\.\.)?'
 _STARTED = re.compile(rf"execve\({_WORD}, \[((?:{_WORD}(?:, )?)*)\], \[((?:{_WORD}(?:, )?)*)\]")
-# A shell's own, and those the engine sets. Without the bytecode cache, a measured command would compile everything in every run.
-_NOT_PASSED_ON = frozenset({"_", "PWD", "OLDPWD", "SHLVL", "TMPDIR", "PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE"})
+# A shell's own, those the engine sets, and the open pipe of one Node worker, on which any other Node program aborts.
+# Without the bytecode cache, a measured command would compile everything in every run.
+_NOT_PASSED_ON = frozenset({"_", "PWD", "OLDPWD", "SHLVL", "TMPDIR", "PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE",
+                            "NODE_CHANNEL_FD", "NODE_CHANNEL_SERIALIZATION_MODE"})
 _COMMIT = ("sh -c 'git add -A && git -c user.name=x -c user.email=x -c commit.gpgsign=false -c core.hooksPath=/dev/null "
            "-c maintenance.auto=false commit {} --allow-empty -qm version && git rev-parse HEAD'")
 # Every millisecond of CPU time, on a clock that needs no hardware counter and no privilege, with the callers found in two ways.
