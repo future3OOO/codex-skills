@@ -25,7 +25,8 @@ from urllib.parse import urlparse
 from urllib.request import url2pathname
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-TOOL = {"name": "run", "description": "Run the active workflow pass's next step in this session's checkout to its end and return its whole output. "
+TOOL = {"name": "run", "description": "Run the active workflow pass's next step in this session's checkout, or in the one at `cwd` if given, to its end and "
+        "return its whole output. "
         "Start with `begin --slug NAME` as written. Fresh tasks try the fast path first. Stop on nextAction=complete "
         "after verified edits pass the gate. Otherwise follow the returned next step. Only opt out with --no-fast or "
         "WORKFLOW_NO_FAST=1 when the user explicitly asks. Empty args advance a pass, `dispute TEXT` asks the last "
@@ -121,9 +122,11 @@ def serve() -> None:
             sandbox = (params.get("_meta") or {}).get("codex/sandbox-state-meta") or {}
             raw_cwd = str(sandbox.get("sandboxCwd") or "")
             parsed = urlparse(raw_cwd) if raw_cwd else None
-            cwd = (url2pathname(parsed.path) if parsed and parsed.scheme == "file" else raw_cwd) or arguments.get("cwd")
+            cwd = url2pathname(parsed.path) if parsed and parsed.scheme == "file" else raw_cwd
+            if named := arguments.get("cwd"):  # a caller who names a checkout means that one, not its session's
+                cwd = os.path.join(cwd, named) if isinstance(named, str) else None
             args, suffix = arguments.get("args", []), ""
-            if not isinstance(cwd, str) or not cwd or not isinstance(args, list) or not all(isinstance(value, str) for value in args):
+            if not cwd or not isinstance(args, list) or not all(isinstance(value, str) for value in args):
                 raise ValueError("run requires a checkout from codex/sandbox-state-meta or explicit cwd, and args as a list of strings")
             if not args or args[0].startswith("-"):
                 args = ["next", *args]
