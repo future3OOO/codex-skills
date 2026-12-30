@@ -686,12 +686,14 @@ def _compile_errors(root: Path, project: Path, files: Sequence[str], check: Call
         places = [project / parent / "node_modules/.bin/tsc" for parent in (folder, *folder.parents)]
         if compiler := next((place for place in places if os.access(place, os.X_OK)), None):
             command = shlex.join(["env", "-C", str(folder), str(compiler), "--noEmit", "--pretty", "false"])
-            old, new = (re.findall(r"(?m)^(\S.*?)(\(\d+,\d+\)): (error TS.*)", check(version, command).out.decode("utf-8", "replace"))
-                        for version in (head, tree))
+            runs = check(head, command), check(tree, command)
+            old, new = (re.findall(r"(?m)^(?:(\S.*?)(\(\d+,\d+\)): )?(error TS.*)", run.out.decode("utf-8", "replace")) for run in runs)
+            if runs[1].rc and not runs[0].rc and not new:
+                new = [("", "", f"the compiler exits {runs[1].rc}: {runs[1].tail[-500:]}")]
             known = {(path, error) for path, _, error in old}  # a line number alone is no new error
             for path, place, error in new:
                 if (path, error) not in known:
-                    file = os.path.normpath(folder / path)
+                    file = os.path.normpath(folder / (path or "tsconfig.json"))
                     found.setdefault((file, error), f"{file}{place}: {error}")
     return found
 
