@@ -2,7 +2,7 @@
 """Validated edits for tool-less model replies.
 
 A block is ``<<<FILE path``, one directive and ``<<<END``:
-    <<<RANGE start[-end]   the exact first [and last] line, ``<<<REPLACE``, replacement lines
+    <<<RANGE start[-end]   the exact first [and last] line or all of them, ``<<<REPLACE``, replacement lines
     <<<SEARCH              exact existing lines, ``<<<REPLACE``, replacement lines
     <<<CREATE              the new file's content (an empty ``<<<SEARCH`` also creates)
     <<<DELETE              nothing, or ``<<<SEARCH`` content that verifies the file first
@@ -32,12 +32,17 @@ class PatchError(ValueError):
         super().__init__(reason or "; ".join(self.failed.values()))
 
     def resend(self, blocks: Sequence[str], replacements: Sequence[str]) -> list[str]:
-        """Replace exactly the requested slots; chained searches depend on their order."""
-        if len(self.failed) != len(replacements):
-            raise PatchError(f"expected {len(self.failed)} replacement blocks, got {len(replacements)}")
-        fixed = list(blocks)
-        for index, text in zip(self.failed, replacements):
-            fixed[index] = text
+        """Put each replacement in its refused block's place. If the count differs, a file's next refused block is
+        meant, one more is a new edit, and a refused block without a replacement stays refused."""
+        fixed, waiting = list(blocks), list(self.failed)
+        for text in replacements:
+            file = text.partition("\n")[0]
+            index = next((i for i in waiting if len(replacements) == len(self.failed) or blocks[i].startswith(file + "\n")), None)
+            if index is None:
+                fixed.append(text)
+            else:
+                waiting.remove(index)
+                fixed[index] = text
         return fixed
 
 
@@ -99,10 +104,11 @@ def parse_block(text: str) -> EditBlock:
         start, end = int(match[1]), int(match[2] or match[1])
     except ValueError as exc:
         raise PatchError(f"{rel}: invalid <<<RANGE line number") from exc
-    if (not 1 <= start <= end or middle != (3 if start == end else 4) or shown[-1] == "<<<DELETE"
-            or any(map(_MARKER.fullmatch, shown[:-1]))):
+    quoted = shown[:-1] or [""] * (start == end)  # an empty line quotes as nothing
+    if (not 1 <= start <= end or not quoted or start == end and len(set(quoted)) > 1 or shown[-1] == "<<<DELETE"
+            or any(map(_MARKER.fullmatch, quoted))):
         raise PatchError(f"{rel}: {directive} needs its exact first line, and its last line if it spans several, before <<<REPLACE")
-    return EditBlock(rel, "range", "", replacement, start, end, tuple(shown[:-1]))
+    return EditBlock(rel, "range", "", replacement, start, end, (quoted[0], quoted[-1]))
 
 
 def _resolve_target(root: Path, rel_path: str) -> Path:
@@ -115,7 +121,8 @@ def _resolve_target(root: Path, rel_path: str) -> Path:
 
 
 def _find_line_aligned_matches(content: str, needle: str) -> tuple[list[tuple[int, int]], bool]:
-    """Return exact line-aligned ``(start, end)`` spans and whether EOF-no-newline matched."""
+    """Return exact line-aligned ``(start, end)`` spans, else those inside lines, and whether a span ends without
+    its newline."""
     matches: list[tuple[int, int]] = []
     pos = 0
     nlen = len(needle)
@@ -138,7 +145,8 @@ def _find_line_aligned_matches(content: str, needle: str) -> tuple[list[tuple[in
             start = len(content) - len(trimmed)
             if start == 0 or content[start - 1] == "\n":
                 return [(start, len(content))], True
-    return [], False
+    part = needle.removesuffix("\n")
+    return [match.span() for match in re.finditer(re.escape(part), content)] if part.strip() else [], True
 
 
 def _replacement(text: str, eof_no_nl: bool, newline: str) -> str:

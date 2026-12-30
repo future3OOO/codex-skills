@@ -619,7 +619,10 @@ def parse_reply(text: str) -> Reply:
             if line.startswith("<<<FILE ") and (not blocks or raw[0] == "<"):
                 file = f"{line}\n"
                 del body[0]
-            blocks.append(file + "".join(body))
+            if body and (match := re.match(r"(<<<(?:CREATE|DELETE))[ \t]+(\S.*)", body[0])):  # its own file on its line
+                blocks.append(f"<<<FILE {match[2].rstrip()}\n{match[1]}\n" + "".join(body[1:]))
+            else:
+                blocks.append(file + "".join(body))
         elif (match := _RANGE_RE.fullmatch(line)) and (path := _safe_rel_path(match[1])):
             try:
                 first = int(match[2])
@@ -1173,6 +1176,7 @@ def run_fast_path(
     task_section, head = f"=== TASK ===\n{task.strip()}\n\n", _head_tree(root)
     calls: list[dict[str, object]] = []
     unmet: list[str] = []
+    lost: list[str] = []
     result: dict[str, object] = {"calls": calls, "reviewStatus": "not reached", "unmet": unmet}
     stage = "selector"
 
@@ -1199,9 +1203,11 @@ def run_fast_path(
             return reply
 
         def edit(speak, name, folder, prompt, shown, cause=""):
-            """Apply a reply's edits, asking once more for only the blocks that do not apply."""
-            reply = again = ask(speak, name, folder, prompt, cause)
+            """Apply a reply's edits, asking again for only the blocks that do not apply while they get fewer.
+            What the Writer cannot place is left to the review."""
+            reply = ask(speak, name, folder, prompt, cause)
             blocks = list(reply.blocks)
+            refused = len(blocks) + 1
             if blocks and cause:
                 git = ["git", "-C", str(root), "--literal-pathspecs"]
                 kept = subprocess.check_output(
@@ -1222,14 +1228,14 @@ def run_fast_path(
                     return reply, applied.files
                 except PatchError as exc:
                     entry.update(editError=str(exc)[:300], rangeRejected=any("<<<RANGE" in blocks[i] for i in exc.failed))
-                    if again is not reply or not exc.failed:
-                        raise
-                    again = ask(speak, f"{name}_blocks", f"{folder}b", _resend_prompt(root, blocks, exc.failed), str(exc))
-                    try:
-                        blocks = exc.resend(blocks, again.blocks)
-                    except PatchError as mismatch:
-                        calls[-1]["editError"] = str(mismatch)
-                        raise
+                    if not 0 < len(exc.failed) < refused:
+                        if name != "writer" or len(exc.failed) in (0, len(blocks)):
+                            raise
+                        lost.extend(f"{reason}\n{blocks[index]}" for index, reason in exc.failed.items())
+                        blocks = [block for index, block in enumerate(blocks) if index not in exc.failed]
+                        continue
+                    refused, folder = len(exc.failed), f"{folder}b"
+                    blocks = exc.resend(blocks, ask(speak, f"{name}_blocks", folder, _resend_prompt(root, blocks, exc.failed), str(exc)).blocks)
             return reply, ()
 
         def invocation(text):
@@ -1361,6 +1367,8 @@ def run_fast_path(
             stage = "review"
             spans = []
             gate = f"=== QUALITY GATE FINDINGS ===\n{first.gate}\n\n" if first.gate else ""
+            if lost:
+                gate += "=== EDITS OF THE CANDIDATE THAT DID NOT APPLY AND ARE MISSING ===\n" + "\n".join(lost) + "\n"
             context = build_review_context(root, files, covered=spans)
             sites = _repository_sites(root, first.report)
             if first.check and first.check.rc and not original.rc:
@@ -1377,6 +1385,8 @@ def run_fast_path(
                     f"{_operation_text(operation) if unmeasured else ''}=== ORIGINAL (before) AND CANDIDATE (after), MEASURED ===\n{first.report.text}\n\n{context}",
                     shown)
                 result["reviewStatus"] = "clean"
+                if lost and not changed:
+                    findings.append("these edits did not apply and are missing:\n" + "\n".join(lost)[:3000])
                 operation = (recovered := unmeasured and reply.operation) or operation
                 if changed:
                     defects = result["defects"] = list(reply.notes.get("DEFECT", ()))
