@@ -35,6 +35,7 @@ from threading import Lock
 
 from .case_runner import _CPU_SUPERVISOR, _memory_available, remove_execution_tree, usage_fields
 from .command_runner import probe_command, run, split_assignments
+from . import page_view
 from .repo_identity import CanonicalRoot, RepoIdentity
 
 RUN_SECONDS, SETTLE_SECONDS, SLOW_SECONDS = 30, 8, 2
@@ -123,6 +124,14 @@ class Operation:
     build: str = ""
     files: Mapping[str, str] = field(default_factory=dict)
     environment: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class View:
+    """Pages in a browser: a picture for each page and width, and what the browser says to each page."""
+    pictures: Mapping[str, bytes] = field(default_factory=dict)
+    said: Mapping[str, Sequence[str]] = field(default_factory=dict)
+    failed: str = ""  # why there are none
 
 
 @dataclass(frozen=True, slots=True)
@@ -470,6 +479,21 @@ class Lab:
             return replace(run, sources=tuple(shown))
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             return Run(127, b"", str(exc).encode(), 0.0, 0.0)
+        finally:
+            remove_execution_tree(state)
+
+    def look(self, operation: Operation, tree: str, browser: str) -> View:
+        """The pages that a command leaves in /tmp/pages."""
+        state = self._folder()
+        try:
+            command = shlex.join(["python3", "-I", "-S", page_view.__file__, browser, *shlex.split(operation.run)])
+            run = self._run(command, self._version(tree, operation), state, env={"N": "1"}, given=operation.environment)
+            if run.rc:
+                return View(failed=f"RUN: {operation.run}\nexit {run.rc}: {run.tail}")
+            return View({path.stem: path.read_bytes() for path in sorted(
+                (state / "tmp/.pictures").iterdir(), key=lambda path: (path.stem.rpartition(" ")[0], len(path.stem), path.stem))}, json.loads(run.out))
+        except (Unmeasured, OSError, ValueError, subprocess.SubprocessError) as exc:
+            return View(failed=str(exc))
         finally:
             remove_execution_tree(state)
 

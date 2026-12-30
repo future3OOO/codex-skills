@@ -144,6 +144,10 @@ them, `CODEX_FAST_SELECTOR_EFFORT` (`high`), `CODEX_FAST_WRITER_EFFORT` (`high`)
 `PROFILE:MODEL`, for example `codexc:claude-opus-5-6`, runs a role on the provider of
 `$CODEX_HOME/PROFILE.config.toml`. Nothing else is taken from the profile.
 
+When a task touches a page (`.html`, `.css`, `.scss`, `.less`, `.tsx`, `.jsx`, `.vue`, `.svelte`), the Writer's model also
+writes, at low effort, a program that opens it, and the Reviewer sees what looks different at three widths. This needs
+`google-chrome` or `chromium` on the path. Without one, pages are not looked at.
+
 ### External tool updates
 
 `./install.sh` does not upgrade GitNexus, Repo Context Forge or SoulForge, and
