@@ -96,10 +96,7 @@ def prepare_estate(provider: str, work: Path | None = None) -> tuple[Path, Path,
         default_config = ROOT / "docs/agents/advisor-launch.json"
     config_path = Path(os.environ.get("ADVISOR_LAUNCH_CONFIG", default_config)).expanduser()
     home = Path(os.environ.get("ADVISOR_ESTATE_ROOT", native / "advisor")) / provider
-    stamp = home / ".estate.json"
-    cached = _read_json_opt(stamp) or {}
-    cfg_stamp = _fingerprint([config_path])
-    config = cached["config"] if cached.get("source") == cfg_stamp else _require_json(config_path)
+    config = _require_json(config_path)
     if set(config) != {"rules", "skills", "mcp"}:
         raise ValueError("advisor launch JSON requires exactly rules, skills and mcp")
     for key, values in config.items():
@@ -142,11 +139,6 @@ def prepare_estate(provider: str, work: Path | None = None) -> tuple[Path, Path,
             target.symlink_to(source_home / name)
     settings = source_home / settings_name
     local = sorted(((work or Path.cwd()) / ".claude").glob("settings*.json")) if provider == "claude" else []
-    inputs = [config_path, *rule_paths, settings, source_home / "config.toml", *local]
-    outputs = [home / instr_name, home / settings.name, home / "empty"]
-    signature = _fingerprint(inputs)
-    if cached.get("inputs") == signature and cached.get("outputs") == _fingerprint(outputs):
-        return home, native, config, cached["trust"]
     _update(home / instr_name, "\n\n".join(path.read_text() for path in rule_paths))
     document, identities = user_hooks(_require_json(settings) if settings.exists() else {},
                                       [native, source_home, Path.home() / ".codex", Path.home() / ".claude"],
@@ -166,7 +158,6 @@ def prepare_estate(provider: str, work: Path | None = None) -> tuple[Path, Path,
         document["skillOverrides"] = {**document.get("skillOverrides", {}), "plugin-authoring": "off", **dict.fromkeys(config["skills"], "on")}
     _update(home / settings.name, json.dumps(document))
     (home / "empty").mkdir(exist_ok=True)
-    atomic_write_bytes(stamp, json.dumps({"source": cfg_stamp, "config": config, "inputs": signature, "outputs": _fingerprint(outputs), "trust": trust}).encode())
     return home, native, config, trust
 
 
@@ -220,19 +211,14 @@ def launch_spec(provider: str, arguments: list[str], extra_env: dict[str, str] |
     else:
         global_cfg = Path(os.environ["CLAUDE_CONFIG_DIR"]).expanduser() / ".claude.json" if "CLAUDE_CONFIG_DIR" in os.environ else Path.home() / ".claude.json"
         mcp = home / ".claude.json"
-        stamp = home / ".claude-mcp.json"
-        inputs = _fingerprint([global_cfg, work / ".mcp.json", home / ".estate.json"])
-        prior = _read_json_opt(stamp) or {}
-        if prior.get("inputs") != inputs or prior.get("output") != _fingerprint([mcp]):
-            doc = _require_json(global_cfg) if global_cfg.exists() else {}
-            servers = dict(doc.get("mcpServers", {}))
-            if (work / ".mcp.json").exists():
-                servers.update(_require_json(work / ".mcp.json").get("mcpServers", {}))
-            servers.update(doc.get("projects", {}).get(str(work), {}).get("mcpServers", {}))
-            if missing := set(config["mcp"]) - servers.keys():
-                raise ValueError(f"advisor MCPs are not configured: {sorted(missing)}")
-            _update(mcp, json.dumps({"mcpServers": {name: servers[name] for name in config["mcp"]}}))
-            atomic_write_json(stamp, {"inputs": inputs, "output": _fingerprint([mcp])})
+        doc = _require_json(global_cfg) if global_cfg.exists() else {}
+        servers = dict(doc.get("mcpServers", {}))
+        if (work / ".mcp.json").exists():
+            servers.update(_require_json(work / ".mcp.json").get("mcpServers", {}))
+        servers.update(doc.get("projects", {}).get(str(work), {}).get("mcpServers", {}))
+        if missing := set(config["mcp"]) - servers.keys():
+            raise ValueError(f"advisor MCPs are not configured: {sorted(missing)}")
+        _update(mcp, json.dumps({"mcpServers": {name: servers[name] for name in config["mcp"]}}))
         environment.update(CLAUDE_CONFIG_DIR=str(home), CLAUDE_CODE_DISABLE_BUNDLED_SKILLS="1")
         command = ["claude", *arguments, "--settings", str(home / "settings.json"), "--strict-mcp-config", "--mcp-config", str(mcp)]
     binding = ["bwrap", "--die-with-parent", "--dev-bind", "/", "/", "--tmpfs", str(home / "skills")]
