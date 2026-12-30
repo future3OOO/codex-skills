@@ -112,7 +112,7 @@ _WORK_INSTRUCTIONS = (
     "work it already had. Work saved in shared code is saved for every caller, mode and option whose result stays the same. "
     "Never make it depend on what the measured command happens to pass. "
     "Replace and consolidate in place. Delete duplication, obsolete code and needless branches. No parallel "
-    "paths, flags, wrappers or speculative state. Edit only tests the request names or the change directly breaks.\n"
+    "paths, flags, wrappers or speculative state. Edit only existing tests the change directly breaks, and add none{asked}.\n"
 )
 
 _WRITER_DIRECTIVE = (
@@ -193,6 +193,14 @@ class Candidate:
     tests: tuple[str, ...] = ()  # added or edited
     proof: Run | None = None  # the check on the original with these tests, which has to fail
     errors: Mapping[tuple[str, str], str] = field(default_factory=dict)  # of the compiler, that the original has not
+    old: str = ""  # the original's tree with these tests
+
+    @property
+    def unproven(self) -> list[str]:
+        """The changed tests that the check does not run, or that also pass on the original."""
+        if not self.proof or self.check.rc:
+            return []
+        return [path for path in self.tests if not self.proof.rc or self.check.read and path not in self.check.read]
 
 
 def _is_excluded_path(rel: str) -> bool:
@@ -659,6 +667,12 @@ def _named_command(task: str, project: Path) -> str:
     return ""
 
 
+def _asks_for_tests(task: str) -> bool:
+    """Whether a request names a test file or asks to write a test."""
+    return bool(re.search(r"(?i)\b(?:add|write|create|new|extend)\b[^.\n]{0,60}\btests?\b", task)
+                or any(_is_test_file(path) for path in re.findall(r"[\w./@-]+\.\w+", task)))
+
+
 def _head_tree(root: Path) -> str:
     return subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD^{tree}"], text=True).strip()
 
@@ -760,17 +774,20 @@ def _locate_ranges(root: Path, task: str, command: str, read: Sequence[str]):
     return ranges
 
 
-def _with_tests(root: Path, head: str, tree: str) -> tuple[tuple[str, ...], str]:
-    """The test files a candidate adds or edits, and the original's tree with them."""
+def _is_test_file(path: str) -> bool:
     from hooks.lib.workflow_cli import _quality_gate
     _quality_gate()
     from _quality_gate.path_policy import classify_path
+    return classify_path(path).role.startswith("test")
 
+
+def _with_tests(root: Path, head: str, tree: str) -> tuple[tuple[str, ...], str]:
+    """The test files a candidate adds or edits, and the original's tree with them."""
     def git(*args, **kwargs):
         return subprocess.run(["git", "-C", str(root), "--literal-pathspecs", *args], check=True, capture_output=True, **kwargs).stdout
 
     changed = git("diff", "--name-only", "--no-renames", "--diff-filter=d", "-z", head, tree).split(b"\0")[:-1]
-    tests = tuple(path for path in map(os.fsdecode, changed) if classify_path(path).role.startswith("test"))
+    tests = tuple(path for path in map(os.fsdecode, changed) if _is_test_file(path))
     if not tests:
         return (), head
     with tempfile.TemporaryDirectory() as folder:
@@ -1364,7 +1381,7 @@ def run_fast_path(
                       or "\n".join(added))
             report = compared.result()
             cost = measure(operation, first.tree, tree, profile=False) if known and not broken and not unmeasured else None
-            return Candidate(tree, check, broken, gate, report, cost, tests, proof and proof.result(), errors)
+            return Candidate(tree, check, broken, gate, report, cost, tests, proof and proof.result(), errors, old)
 
         try:
             named = _named_command(task, project)
@@ -1404,7 +1421,8 @@ def run_fast_path(
                     + _DRIVER_DIRECTIVE.format("")
                 )
             selector = role("selector", selector_model or model, selector_effort, instructions)
-            instructions = _WORK_INSTRUCTIONS.format(quality=_quality_standard())
+            instructions = _WORK_INSTRUCTIONS.format(
+                quality=_quality_standard(), asked=" but those the request names" if _asks_for_tests(task) else "")
             writer = role("writer", model, effort, instructions)
             reviewer = role("review", review_model or model, review_effort, instructions)
             located = ask(selector, "selector", "call1", f"{task_section}=== REPOSITORY OUTLINE ===\n{outline}{source}")
@@ -1450,6 +1468,9 @@ def run_fast_path(
             gate = f"=== QUALITY GATE FINDINGS ===\n{first.gate}\n\n" if first.gate else ""
             if first.errors:
                 gate += "=== COMPILER ERRORS THAT ONLY THE CANDIDATE HAS ===\n" + "\n".join(first.errors.values()) + "\n\n"
+            if first.unproven:
+                gate += ("=== CHANGED TESTS THAT THE CHECK DOES NOT PROVE ===\n" + "\n".join(first.unproven) + "\nAlso reply, after CLEAN too, "
+                         "`CHECK: command`, one that runs exactly these tests. It must fail on the original code and pass on the candidate.\n\n")
             missing = "\n".join(f"{reason}\n{block}" for reason, block in lost)
             if lost:
                 places: list[str] = []
@@ -1465,6 +1486,7 @@ def run_fast_path(
             context += _hotspot_source(root, sites, 1500, spans)
             unmeasured = not first.report.measured
             findings: list[str] = []
+            test_check: list[str] = []
             try:
                 shown = _shown_files(root, spans)
                 reply, changed = edit(
@@ -1475,6 +1497,7 @@ def run_fast_path(
                     shown)
                 result["reviewStatus"] = "clean"
                 operation = (recovered := unmeasured and reply.operation) or operation
+                test_check = reply.notes.get("CHECK", [])
                 if changed:
                     defects = result["defects"] = list(reply.notes.get("DEFECT", ()))
                     second = assess((*files, *changed), first)
@@ -1528,6 +1551,7 @@ def run_fast_path(
                         try:
                             answer, revised_files = edit(reviewer, "reviewer", "call4", question, shown, cause)
                             defects.extend(answer.notes.get("DEFECT", ()))
+                            test_check = answer.notes.get("CHECK", test_check)
                             if revised_files:
                                 if not (revised := assess((*files, *revised_files), first, second)).broken:
                                     best = revised
@@ -1555,17 +1579,13 @@ def run_fast_path(
             if best.check and best.check.rc and not best.broken:
                 findings.append(f"{command} exits {original.rc} on the original and {best.check.rc} on the result, "
                                 f"so it did not verify the change:\n{best.check.tail[-1500:]}")
-            if best.tests and not best.check.rc:
-                idle = [path for path in best.tests if best.check.read and path not in best.check.read]
-                if idle:
-                    findings.append(f"changed tests that {command} does not run: " + ", ".join(idle))
-                proven = not best.proof or best.proof.rc or len(idle) == len(best.tests)
-                report = best.report
-                if not proven and best is not first and report.same_output():  # a reviewed tree was compared by one run each
-                    report = measure(operation, head, best.tree, profile=False)
-                if not proven and not (report.same_output() and any(phase.verdict == "less CPU" for phase in report.phases)):
-                    findings.append(f"{command} with the changed tests also passes on the original code, so they do not prove the change: "
-                                    + ", ".join(path for path in best.tests if path not in idle))
+            unproven = best.unproven
+            if unproven and test_check:
+                before, after = pool.map(functools.partial(lab.check, command=test_check[0]), (best.old, best.tree))
+                # Failing on both may only mean that it cannot run here, without a network or a header. The reader sees why.
+                unproven = [] if before.rc and not after.rc else [
+                    *unproven, f"{test_check[0]} exits {before.rc} with them on the original and {after.rc} on the result:\n{after.tail[-1500:]}"]
+            result["unproven"] = unproven
             if best.errors:
                 findings.append("compiler errors that the original does not have:\n" + "\n".join(best.errors.values())[:3000])
             if best.gate:

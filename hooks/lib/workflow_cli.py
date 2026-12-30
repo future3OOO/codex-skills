@@ -434,6 +434,9 @@ def _try_begin_fast(identity: RepoIdentity, args: argparse.Namespace, intent: st
         else:
             result.update(nextAction="complete", next="Fast path applied the verified edits and passed the quality gate. "
                           "No further workflow call is needed.")
+        if result.get("unproven"):
+            result["next"] += ("\nIn your final reply, name the tests in `unproven`: no check showed that they fail on the original code "
+                               "and pass on the result. Edit nothing for them unless an output there shows a wrong result.")
         if result.get("unmet"):
             result["next"] += "\nIn your final reply, state the notes in `unmet` as requirements the change may not meet; edit nothing for them."
     return result
