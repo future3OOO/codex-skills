@@ -15,6 +15,7 @@ back only when no tree works.
 from __future__ import annotations
 
 import ast
+import difflib
 import functools
 import io
 import json
@@ -698,8 +699,17 @@ def _compile_errors(root: Path, project: Path, files: Sequence[str], check: Call
     return found
 
 
-def _error_sites(errors: Iterable[str]) -> list[tuple[str, int]]:
-    return [(match[1], int(match[2])) for error in errors if (match := re.match(r"(.+?)\((\d+),\d+\): ", error))]
+def _error_sites(root: Path, errors: Iterable[str]) -> list[tuple[str, int]]:
+    """Where the errors are, and where else in that file the names they quote are used."""
+    sites = []
+    for error in errors:
+        if (match := re.match(r"(.+?)\((\d+),\d+\): ", error)) and (root / match[1]).is_file():
+            sites.append((match[1], int(match[2])))
+            if names := re.findall(r"'(\w+)'", error):
+                used = re.compile(rf"\b(?:{'|'.join(names)})\b").search
+                lines = (root / match[1]).read_text(encoding="utf-8", errors="replace").splitlines()
+                sites += [(match[1], number) for number, line in enumerate(lines, 1) if used(line)][:12]
+    return sites
 
 
 def _task_names(task: str) -> set[str]:
@@ -910,14 +920,29 @@ def _shown_files(root: Path, spans: Sequence[tuple[str, int, int]]) -> dict[str,
     return {rel: (root / rel).read_bytes() for rel in {rel for rel, _, _ in spans}}
 
 
-def _resend_prompt(root: Path, blocks: Sequence[str], failed: Mapping[int, str]) -> str:
+def _aimed_at(root: Path, block: str, chunks: list[str], covered: list[tuple[str, int, int]]) -> None:
+    """The file's own lines, numbered, where a refused block was meant to go."""
+    if match := re.match(r"<<<FILE (.+)\n<<<RANGE (\d{1,9})(?:-(\d{1,9}))?", block):
+        places = [(int(line) - 4, int(line) + 4) for line in match.groups()[1:] if line]
+    elif (match := re.match(r"<<<FILE (.+)\n<<<SEARCH\n\s*(\S.*)", block)) and (root / match[1].strip()).is_file():
+        wanted = match[2].rstrip()
+        lines = [line.strip() for line in (root / match[1].strip()).read_text(encoding="utf-8", errors="replace").splitlines()]
+        meant = {wanted} & set(lines) or {line for line in lines if wanted in line} or difflib.get_close_matches(wanted, set(lines), 1)
+        places = [(number - 2, number + 2) for number, line in enumerate(lines, 1) if line in meant][:4]
+    else:
+        return
+    _source_spans(root, match[1].strip(), places, 40, chunks, covered, mode="ranges")
+
+
+def _resend_prompt(root: Path, blocks: Sequence[str], failed: Mapping[int, str], shown: dict[str, bytes]) -> str:
+    """Ask for the refused blocks again. What is shown here may be edited by number."""
+    covered: list[tuple[str, int, int]] = []
     parts = ["Nothing was written, because these blocks do not apply. Send corrected complete replacements for only these "
              "blocks, in this order. The rest of your reply is kept.\n"]
     for index, reason in failed.items():
         parts.append("\n".join(blocks[index].splitlines()[:2]) + f"\n{reason}")
-        if match := re.match(r"<<<FILE (.+)\n<<<RANGE (\d{1,9})(?:-(\d{1,9}))?", blocks[index]):
-            edges = [(int(line) - 4, int(line) + 4) for line in match.groups()[1:] if line]
-            _source_spans(root, match[1].strip(), edges, 40, parts, mode="ranges")
+        _aimed_at(root, blocks[index], parts, covered)
+    shown.update(_shown_files(root, covered))
     return "\n\n".join(parts) + "\n"
 
 
@@ -1225,7 +1250,7 @@ def run_fast_path(
     task_section, head = f"=== TASK ===\n{task.strip()}\n\n", _head_tree(root)
     calls: list[dict[str, object]] = []
     unmet: list[str] = []
-    lost: list[str] = []
+    lost: list[tuple[str, str]] = []
     result: dict[str, object] = {"calls": calls, "reviewStatus": "not reached", "unmet": unmet}
     stage = "selector"
 
@@ -1251,24 +1276,26 @@ def run_fast_path(
                                  searchBlocks=sum("\n<<<SEARCH" in block for block in reply.blocks))
             return reply
 
+        def draft_again():
+            """Put the draft back in place of the review's edits, which its next ones replace."""
+            git = ["git", "-C", str(root), "--literal-pathspecs"]
+            kept = subprocess.check_output(
+                [*git, "ls-tree", "-r", "--name-only", "-z", first.tree, "--", *changed])
+            restore = set(os.fsdecode(kept).split("\0"))
+            for path in changed:
+                if path not in restore:
+                    (root / path).unlink(missing_ok=True)
+            if kept:
+                subprocess.run([*git, "restore", "--worktree", f"--source={first.tree}",
+                                "--pathspec-from-file=-", "--pathspec-file-nul"],
+                               input=kept, check=True, capture_output=True)
+
         def edit(speak, name, folder, prompt, shown, cause=""):
             """Apply a reply's edits, asking again for only the blocks that do not apply while they get fewer.
             What the Writer cannot place is left to the review."""
             reply = ask(speak, name, folder, prompt, cause)
             blocks = list(reply.blocks)
             refused = len(blocks) + 1
-            if blocks and cause:
-                git = ["git", "-C", str(root), "--literal-pathspecs"]
-                kept = subprocess.check_output(
-                    [*git, "ls-tree", "-r", "--name-only", "-z", first.tree, "--", *changed])
-                restore = set(os.fsdecode(kept).split("\0"))
-                for path in changed:
-                    if path not in restore:
-                        (root / path).unlink(missing_ok=True)
-                if kept:
-                    subprocess.run([*git, "restore", "--worktree", f"--source={first.tree}",
-                                    "--pathspec-from-file=-", "--pathspec-file-nul"],
-                                   input=kept, check=True, capture_output=True)
             while blocks:
                 entry = calls[-1]
                 try:
@@ -1280,11 +1307,11 @@ def run_fast_path(
                     if not 0 < len(exc.failed) < refused:
                         if name != "writer" or len(exc.failed) in (0, len(blocks)):
                             raise
-                        lost.extend(f"{reason}\n{blocks[index]}" for index, reason in exc.failed.items())
+                        lost.extend((reason, blocks[index]) for index, reason in exc.failed.items())
                         blocks = [block for index, block in enumerate(blocks) if index not in exc.failed]
                         continue
                     refused, folder = len(exc.failed), f"{folder}b"
-                    blocks = exc.resend(blocks, ask(speak, f"{name}_blocks", folder, _resend_prompt(root, blocks, exc.failed), str(exc)).blocks)
+                    blocks = exc.resend(blocks, ask(speak, f"{name}_blocks", folder, _resend_prompt(root, blocks, exc.failed, shown), str(exc)).blocks)
             return reply, ()
 
         def invocation(text):
@@ -1423,11 +1450,16 @@ def run_fast_path(
             gate = f"=== QUALITY GATE FINDINGS ===\n{first.gate}\n\n" if first.gate else ""
             if first.errors:
                 gate += "=== COMPILER ERRORS THAT ONLY THE CANDIDATE HAS ===\n" + "\n".join(first.errors.values()) + "\n\n"
+            missing = "\n".join(f"{reason}\n{block}" for reason, block in lost)
             if lost:
-                gate += "=== EDITS OF THE CANDIDATE THAT DID NOT APPLY AND ARE MISSING ===\n" + "\n".join(lost) + "\n"
+                places: list[str] = []
+                for _, block in lost:
+                    _aimed_at(root, block, places, spans)
+                gate += "=== EDITS OF THE CANDIDATE THAT DID NOT APPLY AND ARE MISSING ===\n" + "\n\n".join((missing, *places)) + "\n\n"
             context = build_review_context(root, files, covered=spans)
+            # The place of an error is shown whatever the draft's own size left of the budget.
+            context += _hotspot_source(root, _error_sites(root, first.errors.values()), 300 + sum(last - start + 1 for _, start, last in spans), spans)
             sites = _repository_sites(root, first.report)
-            sites[:0] = _error_sites(first.errors.values())
             if first.check and first.check.rc and not original.rc:
                 sites[:0] = _check_sites(project, lab, first.tree, first.check)
             context += _hotspot_source(root, sites, 1500, spans)
@@ -1487,11 +1519,10 @@ def run_fast_path(
                                 "`DEFECT: input, wrong result, cause` line for each repair you keep. "
                                 "Your edits replace your earlier reply.\n"
                             )
-                        # An error in a file the review did not touch: it needs that source, with line numbers, to repair it.
-                        elsewhere: list[tuple[str, int, int]] = []
-                        added = _error_sites(text for key, text in second.errors.items() if key not in first.errors)
-                        question += _hotspot_source(root, [site for site in added if site[0] not in changed], 300, elsewhere)
-                        shown.update(_shown_files(root, elsewhere))
+                        draft_again()
+                        added = _error_sites(root, (text for key, text in second.errors.items() if key not in first.errors))
+                        question += _hotspot_source(root, added, 300 + sum(last - start + 1 for _, start, last in spans), spans)
+                        shown.update(_shown_files(root, spans))
                         prior_calls = len(calls)
                         unused = "the review's answer to the engine's question was not used: "
                         try:
@@ -1517,7 +1548,7 @@ def run_fast_path(
                 result["reviewStatus"] = f"failed: {exc}"[:300]
                 findings.append("the change was not reviewed")
             if lost and best.tree == first.tree:
-                findings.append("these edits did not apply and are missing:\n" + "\n".join(lost)[:3000])
+                findings.append(f"these edits did not apply and are missing:\n{missing[:3000]}")
             reports = (best.report, best.cost) if best.cost else (best.report,)
             if failures := dict.fromkeys(phase.text for report in reports for phase in report.phases if phase.failed):
                 findings.append("the measured command fails on the result: " + "; ".join(failures))
