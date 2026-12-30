@@ -924,9 +924,9 @@ def _aimed_at(root: Path, block: str, chunks: list[str], covered: list[tuple[str
     """The file's own lines, numbered, where a refused block was meant to go."""
     if match := re.match(r"<<<FILE (.+)\n<<<RANGE (\d{1,9})(?:-(\d{1,9}))?", block):
         places = [(int(line) - 4, int(line) + 4) for line in match.groups()[1:] if line]
-    elif (match := re.match(r"<<<FILE (.+)\n<<<SEARCH\n\s*(\S.*)", block)) and (root / match[1].strip()).is_file():
+    elif (match := re.match(r"<<<FILE (.+)\n<<<SEARCH\n\s*(\S.*)", block)) and (rel := _safe_rel_path(match[1])) and (root / rel).is_file():
         wanted = match[2].rstrip()
-        lines = [line.strip() for line in (root / match[1].strip()).read_text(encoding="utf-8", errors="replace").splitlines()]
+        lines = [line.strip() for line in (root / rel).read_text(encoding="utf-8", errors="replace").splitlines()]
         meant = {wanted} & set(lines) or {line for line in lines if wanted in line} or difflib.get_close_matches(wanted, set(lines), 1)
         places = [(number - 2, number + 2) for number, line in enumerate(lines, 1) if line in meant][:4]
     else:
