@@ -7,7 +7,8 @@
    driver. The engine runs the check, the quality gate and the original-against-candidate comparison.
 3. The Reviewer gets those results as facts and returns CLEAN or a patch, which is judged the same way.
 
-A tree is broken when it does not parse or fails a check the original passes. A working review replaces the draft.
+A tree is broken when it does not parse or fails a check the original or the draft passes. A working review replaces
+the draft. Tests the change adds or edits also run on the original's code, where they have to fail.
 The Reviewer gets one chance to revise its edits after seeing new output. Findings go to the caller, who falls
 back only when no tree works.
 """
@@ -188,6 +189,8 @@ class Candidate:
     gate: str
     report: Report  # against the original
     cost: Report | None = None
+    tests: tuple[str, ...] = ()  # added or edited
+    proof: Run | None = None  # the check on the original with these tests, which has to fail
 
 
 def _is_excluded_path(rel: str) -> bool:
@@ -721,12 +724,32 @@ def _locate_ranges(root: Path, task: str, command: str, read: Sequence[str]):
     return ranges
 
 
-def _check_text(project: Path, command: str, original: Run | None, candidate: Run | None = None, *, recipe=False) -> str:
+def _with_tests(root: Path, head: str, tree: str) -> tuple[tuple[str, ...], str]:
+    """The test files a candidate adds or edits, and the original's tree with them."""
+    from hooks.lib.workflow_cli import _quality_gate
+    _quality_gate()
+    from _quality_gate.path_policy import classify_path
+
+    def git(*args, **kwargs):
+        return subprocess.run(["git", "-C", str(root), "--literal-pathspecs", *args], check=True, capture_output=True, **kwargs).stdout
+
+    changed = git("diff", "--name-only", "--no-renames", "--diff-filter=d", "-z", head, tree).split(b"\0")[:-1]
+    tests = tuple(path for path in map(os.fsdecode, changed) if classify_path(path).role.startswith("test"))
+    if not tests:
+        return (), head
+    with tempfile.TemporaryDirectory() as folder:
+        index = {"env": {**os.environ, "GIT_INDEX_FILE": f"{folder}/index"}}
+        git("read-tree", head, **index)
+        git("update-index", "-z", "--index-info", input=git("ls-tree", "-z", tree, "--", *tests), **index)
+        return tests, git("write-tree", **index).decode().strip()
+
+
+def _check_text(project: Path, command: str, original: Run | None, candidate: Run | None = None, proof: Run | None = None, *, recipe=False) -> str:
     """How the check ended on each version and, when a driver is needed, how it reaches the code."""
     if original is None:
         return ""
     lines = [f"=== CHECK: {command} ==="]
-    for name, run in (("original", original), ("candidate", candidate)):
+    for name, run in (("original", original), ("original with the candidate's tests", proof), ("candidate", candidate)):
         if run:
             lines.append(f"{name}: exit {run.rc}" + (f"\n{run.tail[-3000:]}" if run.rc else ""))
     if recipe and original.commands:
@@ -1268,7 +1291,9 @@ def run_fast_path(
             for candidate in known:
                 if tree == candidate.tree:
                     return candidate
-            checked = pool.submit(lab.check, tree, command) if command else None
+            tests, old = _with_tests(root, head, tree) if command else ((), head)
+            proof = pool.submit(lab.check, old, command) if tests else None
+            checked = pool.submit(lab.check, tree, command, trace=bool(tests)) if command else None
             compared = pool.submit(measure, operation, head, tree, timed=stage != "review")
             try:
                 gate = quality_gate(tree)
@@ -1280,7 +1305,7 @@ def run_fast_path(
             broken = _syntax_error(root, files, lab, tree) or (f"{command}: exit {check.rc}\n{check.tail}" if failed else "")
             report = compared.result()
             cost = measure(operation, first.tree, tree, profile=False) if known and not broken and not unmeasured else None
-            return Candidate(tree, check, broken, gate, report, cost)
+            return Candidate(tree, check, broken, gate, report, cost, tests, proof and proof.result())
 
         try:
             named = _named_command(task, project)
@@ -1378,7 +1403,7 @@ def run_fast_path(
                 reply, changed = edit(
                     reviewer, "reviewer", "call3",
                     f"{task_section}{_REVIEWER_DIRECTIVE}{_RECOVERY_DIRECTIVE if unmeasured else ''}\n{facts if unmeasured else ''}"
-                    f"{_check_text(project, command, original, first.check, recipe=unmeasured)}{gate}"
+                    f"{_check_text(project, command, original, first.check, first.proof, recipe=unmeasured)}{gate}"
                     f"{_operation_text(operation) if unmeasured else ''}=== ORIGINAL (before) AND CANDIDATE (after), MEASURED ===\n{first.report.text}\n\n{context}",
                     shown)
                 result["reviewStatus"] = "clean"
@@ -1459,6 +1484,14 @@ def run_fast_path(
             if best.check and best.check.rc and not best.broken:
                 findings.append(f"{command} exits {original.rc} on the original and {best.check.rc} on the result, "
                                 f"so it did not verify the change:\n{best.check.tail[-1500:]}")
+            if best.tests and not best.check.rc:
+                idle = [path for path in best.tests if best.check.read and path not in best.check.read]
+                if idle:
+                    findings.append(f"changed tests that {command} does not run: " + ", ".join(idle))
+                faster = best.report.same_output() and any(phase.verdict == "less CPU" for phase in best.report.phases)
+                if len(idle) < len(best.tests) and not best.proof.rc and not faster:
+                    findings.append(f"{command} with the changed tests also passes on the original code, so they do not prove the change: "
+                                    + ", ".join(path for path in best.tests if path not in idle))
             if best.gate:
                 findings.append(f"quality gate:\n{best.gate[:3000]}")
             there = "\n".join(subprocess.check_output(["git", "-C", str(root), "ls-tree", "-r", "--name-only", tree], text=True) for tree in (head, best.tree))

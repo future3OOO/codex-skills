@@ -41,7 +41,8 @@ RUN_SECONDS, SETTLE_SECONDS, SLOW_SECONDS = 30, 8, 2
 MARGIN = math.log(1.05)  # a smaller difference is not reported as better or worse
 _SHELLS = frozenset({"env", "sh", "bash", "dash"})
 # On x86-64, fsync, fdatasync, sync and syncfs return success at once. Nothing here has to survive a power cut, and
-# waiting for the disk hides the work: a database program waits 1.9 of its 2.2 seconds.
+# waiting for the disk hides the work: a database program waits 1.9 of its 2.2 seconds, a database's tests 10 of 11,
+# and several such checks at once pass their time limit.
 _NO_SYNC = b"".join(struct.pack("HBBI", *step) for step in (
     (0x20, 0, 0, 4), (0x15, 0, 6, 0xC000003E), (0x20, 0, 0, 0), *((0x15, 3 - i, 0, call) for i, call in enumerate((74, 75, 162))),
     (0x15, 0, 1, 306), (6, 0, 0, 0x50000), (6, 0, 0, 0x7FFF0000)))
@@ -396,7 +397,7 @@ class Lab:
             no_sync.write(_NO_SYNC)
             no_sync.seek(0)
             out, err, rc, timed_out = run(
-                ["bwrap", "--die-with-parent", *(("--seccomp", str(no_sync.fileno())) if env else ()), "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "--bind", "/proc", "/proc", *binds,
+                ["bwrap", "--die-with-parent", "--seccomp", str(no_sync.fileno()), "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "--bind", "/proc", "/proc", *binds,
                  "--chdir", root, "--",
                  "python3", "-I", "-S", "-c", _CPU_SUPERVISOR, str(control.fileno()), str(_memory_available() // 4), "", *words],
                 self.identity, RUN_SECONDS, env=environment, split=True, pass_fds=(control.fileno(), no_sync.fileno()))

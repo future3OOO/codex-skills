@@ -340,7 +340,7 @@ def _fast(identity: RepoIdentity, intent: str) -> JsonObject:
             return None
         return status[0].removeprefix(b"# branch.oid ").decode("ascii")
 
-    from .fast_path import make_codex_runner, run_fast_path
+    from .fast_path import Lab, make_codex_runner, run_fast_path
     try:
         # Check the model launcher before materializing a tree. The engine owns per-call effort.
         make_codex_runner()
@@ -388,6 +388,10 @@ def _fast(identity: RepoIdentity, intent: str) -> JsonObject:
             tree = result["tree"]
             paths = changed_paths(scratch, base, tree)
             patch = _git(scratch, "diff", "--default-prefix", "--binary", "--no-ext-diff", "--no-textconv", base, tree)
+            joined = None
+            if (moved := clean_head() != base) and result["check"]:
+                with Lab(Path(identity.root), root) as lab:  # the result's files over the checkout as it is now
+                    joined = lab.check(tree, result["check"])
         if not patch:
             return {"fast": "fallback", **result, "error": "the result does not differ from the original"}
         # Git can leave earlier files changed if it cannot write a later directory.
@@ -396,9 +400,10 @@ def _fast(identity: RepoIdentity, intent: str) -> JsonObject:
         try:
             if closed or any(_git(identity, "--literal-pathspecs", "diff", *staged, "--name-only", base, "--", *paths) for staged in ((), ("--cached",))):
                 raise ValueError(f"not writable: {closed[0]}" if closed else "files it edits were changed while it ran")
-            moved = clean_head() != base
+            if joined and joined.rc:
+                raise ValueError(f"with what was changed in the checkout while it ran, {result['check']} exits {joined.rc}:\n{joined.tail[-3000:]}")
             _git(identity, "apply", "--whitespace=nowarn", "-", stdin=patch)
-            if moved:
+            if moved and not joined:
                 result["open"].append("the checkout was changed while this ran, so the check has not seen both changes together")
         except (OSError, ValueError, RuntimeError) as exc:  # reviewed work outlives a checkout that somebody changed meanwhile
             saved = Path(os.fsdecode(_git(identity, "rev-parse", "--path-format=absolute", "--git-path", f"fast-path-{tree[:12]}.patch")).rstrip("\n"))
