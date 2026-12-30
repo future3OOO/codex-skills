@@ -692,16 +692,42 @@ def _syntax_error(root: Path, files: Sequence[str], lab: Lab, tree: str) -> str:
     return ""
 
 
+def _dependents(root: Path, files: Iterable[PurePosixPath]) -> set[PurePosixPath]:
+    """The folders of the packages that depend on the packages of these files, directly or through another."""
+    packages = {}
+    for rel in subprocess.check_output(["git", "-C", str(root), "ls-files", "-z", "*package.json"], text=True).split("\0"):
+        try:
+            package = json.loads((root / rel).read_bytes())
+            packages[PurePosixPath(rel).parent] = package.get("name"), {
+                name for kind in ("dependencies", "devDependencies", "peerDependencies") for name in package.get(kind) or ()}
+        except (OSError, ValueError, AttributeError):
+            continue
+    owners = [next((parent for parent in rel.parents if parent in packages), None) for rel in files]
+    found = [packages[owner][0] for owner in owners if owner]
+    dependents = {}
+    for name in found:  # grows with each dependent
+        for folder, (own, needs) in packages.items():
+            if name in needs and folder not in dependents:
+                dependents[folder] = found.append(own)
+    return set(dependents)
+
+
 def _compile_errors(root: Path, project: Path, files: Sequence[str], check: Callable[[str, str], Run], head: str, tree: str) -> dict[tuple[str, str], str]:
-    """The errors of the project's own TypeScript compiler, over all its files, that a tree has and the original has not."""
-    folders = {next((parent for parent in PurePosixPath(rel).parents if (root / parent / "tsconfig.json").is_file()), None)
-               for rel in files if rel.endswith((".ts", ".tsx"))}
-    found = {}
-    for folder in sorted(folders - {None}):
-        places = [project / parent / "node_modules/.bin/tsc" for parent in (folder, *folder.parents)]
-        if compiler := next((place for place in places if os.access(place, os.X_OK)), None):
-            command = shlex.join(["env", "-C", str(folder), str(compiler), "--noEmit", "--pretty", "false"])
-            runs = check(head, command), check(tree, command)
+    """The errors of the project's own TypeScript compiler, over all files of the changed packages and of those that depend on
+    them, that a tree has and the original has not."""
+    if not (changed := [PurePosixPath(rel) for rel in files if rel.endswith((".ts", ".tsx"))]):
+        return {}
+    folders = {next((parent for parent in rel.parents if (root / parent / "tsconfig.json").is_file()), None) for rel in changed}
+    folders.update(folder for folder in _dependents(root, changed) if (root / folder / "tsconfig.json").is_file())
+    found, started = {}, []
+    with ThreadPoolExecutor(4) as pool:
+        for folder in sorted(folders - {None}):
+            places = [project / parent / "node_modules/.bin/tsc" for parent in (folder, *folder.parents)]
+            if compiler := next((place for place in places if os.access(place, os.X_OK)), None):
+                command = shlex.join(["env", "-C", str(folder), str(compiler), "--noEmit", "--pretty", "false"])
+                started.append((folder, [pool.submit(check, version, command) for version in (head, tree)]))
+        for folder, running in started:
+            runs = [run.result() for run in running]
             old, new = (re.findall(r"(?m)^(?:(\S.*?)(\(\d+,\d+\)): )?(error TS.*)", run.out.decode("utf-8", "replace")) for run in runs)
             if runs[1].rc and not runs[0].rc and not new:
                 new = [("", "", f"the compiler exits {runs[1].rc}: {runs[1].tail[-500:]}")]
