@@ -641,18 +641,18 @@ def parse_reply(text: str) -> Reply:
 
 
 def _named_command(task: str, project: Path) -> str:
-    """Prefer a labelled check over examples of the operation in the request."""
+    """A labelled check, else one of the repository's own programs. Other quoted text is no command: `GET /api/x`."""
     labelled = re.findall(r"(?i)\b(?:check|verify|test)(?:[ \t]+with)?[ \t]*(?::?[ \t]*`([^`\n]+)`|:[ \t]*([^`\n]+))", task)
     spans = [quoted or plain.strip() for quoted, plain in labelled]
     for span in [*spans, *re.findall(r"`([^`\n]+)`", task)]:
         try:
-            program, *arguments = split_assignments(shlex.split(span))[0]
+            program = split_assignments(shlex.split(span))[0][0]
         except ValueError:
             continue
         if "/" in program:
             if os.access(project / program, os.X_OK) and (project / program).is_file():
                 return span
-        elif (arguments or span in spans) and shutil.which(program):
+        elif span in spans and shutil.which(program):
             return span
     return ""
 

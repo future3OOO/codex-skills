@@ -583,9 +583,10 @@ def main(argv: list[str] | None = None, *, evidence_file: bool = False, from_too
                     if first == "fast":
                         if ws.safe_slug(args.slug) == "unnamed-workflow" or not intent.strip():
                             raise ValueError("fast requires a non-empty slug and intent")
-                        result = _fast(identity, intent)
-                    else:
-                        result = _try_begin_fast(identity, args, intent)
+                        result = _fast(identity, intent)  # and nothing else: a failure opens no pass
+                        _emit_json(result)
+                        return int(result["fast"] != "applied")
+                    result = _try_begin_fast(identity, args, intent)
                     if result and result["fast"] == "applied":
                         _emit_json(result)
                         return 0
@@ -610,7 +611,7 @@ def main(argv: list[str] | None = None, *, evidence_file: bool = False, from_too
                     state, extra = _begin_with_rubric(identity, args.slug, intent)
                     if result:
                         extra["fastFallback"] = result
-                    if not from_tool or first == "fast":
+                    if not from_tool:
                         _emit_json(ws.reply(identity, state, just_bound=True, **extra))
                         return 0
                     if state["nextAction"] == "edit":
