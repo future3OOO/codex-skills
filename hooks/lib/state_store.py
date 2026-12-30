@@ -3,10 +3,8 @@ from __future__ import annotations
 
 import contextlib
 from contextvars import ContextVar
-import hashlib
 import json
 import os
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -215,67 +213,6 @@ def _directory_feeds_index(identity: RepoIdentity, directory: Path) -> bool:
     return any(path.is_relative_to(directory) or Path(os.path.realpath(path)).is_relative_to(directory) for path in paths)
 
 
-def _conversion_stat_stamp(identity: RepoIdentity) -> tuple[str | None, list[Path]]:
-    """Stat-only fingerprint of Git config/attribute inputs (zero file opens on cache hit)."""
-    if os.environ.get("GIT_ATTR_SOURCE"):
-        return None, []
-    config_paths, attr_paths = _conversion_paths(identity)
-    digest = hashlib.sha256()
-    for key, val in sorted((k, v) for k, v in os.environ.items() if k.startswith(("GIT_CONFIG", "GIT_ATTR"))):
-        digest.update(f"E:{key}={val}\0".encode("utf-8", "surrogateescape"))
-    for prefix, path in (*((b"C", p) for p in config_paths), *((b"A", p) for p in attr_paths)):
-        try:
-            st = path.stat()
-        except OSError:
-            digest.update(prefix + f":{path}:-\0".encode("utf-8", "surrogateescape"))
-        else:
-            digest.update(prefix + f":{path}:{st.st_mtime_ns}:{st.st_size}:{st.st_ctime_ns}:{st.st_ino}\0".encode("utf-8", "surrogateescape"))
-    return digest.hexdigest(), config_paths
-
-
-def _configs_cacheable(config_paths: list[Path]) -> bool:
-    for path in config_paths:
-        try:
-            lower = path.read_bytes().lower()
-        except OSError:
-            continue
-        if b"attributesfile" in lower or b"attr.tree" in lower or b"[attr]" in lower or b"include" in lower:
-            return False
-    return True
-
-
-def _save_scratch_index(source: Path, target: Path, meta_path: Path, stamp: str | None, tree: str) -> None:
-    """Atomically publish the stat-carrying scratch index without fsync overhead; readers see a whole file or nothing."""
-    if stamp is None:
-        return
-    try:
-        secure_dir(target.parent)
-        descriptor, name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
-        temporary = Path(name)
-        try:
-            os.fchmod(descriptor, 0o600)
-            st = source.stat()
-            with os.fdopen(descriptor, "wb") as dst, source.open("rb") as src:
-                shutil.copyfileobj(src, dst, 65536)
-            os.utime(temporary, ns=(st.st_atime_ns, st.st_mtime_ns))
-            pub_st = temporary.stat()
-            os.replace(temporary, target)
-        finally:
-            temporary.unlink(missing_ok=True)
-        meta_bytes = f"{pub_st.st_ino} {pub_st.st_mtime_ns} {pub_st.st_size}\n{stamp}\n{tree}\n".encode("ascii")
-        md, mname = tempfile.mkstemp(prefix=f".{meta_path.name}.", dir=meta_path.parent)
-        mtemp = Path(mname)
-        try:
-            os.fchmod(md, 0o600)
-            with os.fdopen(md, "wb") as handle:
-                handle.write(meta_bytes)
-            os.replace(mtemp, meta_path)
-        finally:
-            mtemp.unlink(missing_ok=True)
-    except OSError:
-        pass
-
-
 def _write_candidate_tree(identity: RepoIdentity) -> str:
     handle = tempfile.NamedTemporaryFile(prefix="workflow-candidate-index-", delete=False)
     handle.close()
@@ -283,60 +220,22 @@ def _write_candidate_tree(identity: RepoIdentity) -> str:
     scope = _EXECUTION.get()
     if scope is not None:
         scope["resources"].callback(index_path.unlink, missing_ok=True)
-    state_dir = repo_state_dir(identity)
-    cached = state_dir / "scratch-index"
-    meta_path = state_dir / "scratch-index.meta"
-    stamp, config_paths = _conversion_stat_stamp(identity)
-    seeded, prev_tree = False, None
-    try:
-        if stamp is not None and cached.is_file():
-            st = cached.stat()
-            lines = meta_path.read_text(encoding="ascii").splitlines() if meta_path.is_file() else []
-            if (st.st_size > 0 and len(lines) == 3
-                    and lines[0] == f"{st.st_ino} {st.st_mtime_ns} {st.st_size}"
-                    and lines[1] == stamp):
-                shutil.copy2(cached, index_path)
-                seeded, prev_tree = True, lines[2]
-    except OSError:
-        index_path.unlink(missing_ok=True)
-    if not seeded and stamp is not None and not _configs_cacheable(config_paths):
-        stamp = None
     env = {"GIT_INDEX_FILE": handle.name}
     step = "read-tree"
     try:
-        while True:
-            step = "read-tree"
-            if seeded:
-                try:
-                    # --reset keeps cached stat entries for files unchanged from HEAD even when tracked or non-HEAD
-                    # entries are dirty in the worktree, while dropping non-HEAD paths so changed .gitignore rules stick.
-                    _git(identity, *_STAT_FLAGS, "read-tree", "--reset", "HEAD", env=env)
-                except RuntimeError:
-                    index_path.unlink(missing_ok=True)
-                    seeded = False
-            if not seeded:
-                try:
-                    _git(identity, "read-tree", "HEAD", env=env)
-                except RuntimeError:
-                    # Normal HEAD needs no existence probe. Preserve the empty seed
-                    # fallback for unresolvable HEAD; a valid HEAD's seed failure refuses.
-                    try:
-                        _git(identity, "rev-parse", "--verify", "HEAD^{commit}")
-                    except RuntimeError:
-                        _git(identity, "read-tree", "--empty", env=env)
-                    else:
-                        raise
-            step = "add"
-            _git(identity, *_STAT_FLAGS, "add", "-A", ".", env=env)
-            step = "write-tree"
-            tree = _git(identity, "write-tree", env=env).decode("utf-8").strip()
-            if (seeded and prev_tree is not None and tree != prev_tree
-                    and any(p == ".gitattributes" or p.endswith("/.gitattributes") for p in changed_paths(identity, prev_tree, tree))):
-                index_path.unlink(missing_ok=True)
-                seeded, prev_tree = False, None
-                continue
-            break
-        _save_scratch_index(index_path, cached, meta_path, stamp, tree)
+        try:
+            _git(identity, "read-tree", "HEAD", env=env)
+        except RuntimeError:
+            try:
+                _git(identity, "rev-parse", "--verify", "HEAD^{commit}")
+            except RuntimeError:
+                _git(identity, "read-tree", "--empty", env=env)
+            else:
+                raise
+        step = "add"
+        _git(identity, *_STAT_FLAGS, "add", "-A", ".", env=env)
+        step = "write-tree"
+        tree = _git(identity, "write-tree", env=env).decode("utf-8").strip()
         if scope is not None:
             scope.setdefault("indices", {})[identity.root] = handle.name
         return tree
