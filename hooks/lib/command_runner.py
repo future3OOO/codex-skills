@@ -42,27 +42,17 @@ def _clean_env(source: dict[str, str]) -> dict[str, str]:
 
 
 def lead_environment_record() -> dict[str, str]:
-    """Keep the usual single record; Linux limits each exec string to 32 pages."""
+    """The caller's environment, unless it is over the 128 KiB that Linux allows one exec string with its name."""
     raw = json.dumps(base_environment())
-    limit = 128 * 1024 - 128  # ASCII JSON, reserving space for name, '=' and NUL
-    if len(raw) <= limit:
-        return {LEAD_ENV_VAR: raw}
-    parts = {f"CODEX_ADVISOR_ENV_PART_{i}": raw[start:start + limit]
-             for i, start in enumerate(range(0, len(raw), limit))}
-    return {LEAD_ENV_VAR: f"parts:{len(parts)}", **parts}
+    return {LEAD_ENV_VAR: raw} if len(LEAD_ENV_VAR) + len(raw) + 2 <= 128 * 1024 else {}
 
 
 def base_environment() -> dict[str, str]:
     """Clean subprocess environment stripped of workflow/harness-owned variables."""
     if raw := os.environ.get(LEAD_ENV_VAR):
         try:
-            if raw.startswith("parts:"):
-                raw = "".join(os.environ[f"CODEX_ADVISOR_ENV_PART_{i}"] for i in range(int(raw[6:])))
-            elif raw.startswith("mount:"):
-                with open(raw[6:], encoding="ascii") as snapshot:
-                    raw = snapshot.read()
             parsed = json.loads(raw)
-        except (ValueError, KeyError, OSError):
+        except ValueError:
             parsed = None
         if isinstance(parsed, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in parsed.items()):
             return _clean_env(parsed)
