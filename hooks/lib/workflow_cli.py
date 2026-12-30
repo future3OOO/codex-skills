@@ -347,7 +347,7 @@ def _fast(identity: RepoIdentity, intent: str) -> JsonObject:
         base = clean_head()
         if not base or base == "(initial)":
             return {"fast": "fallback", "error": "the checkout has uncommitted changes or no commit"}
-        with _scratch_git(identity) as (objects, algorithm), tempfile.TemporaryDirectory(prefix="workflow-fast-") as tmp:
+        with _scratch_git(identity) as (objects, algorithm), tempfile.TemporaryDirectory(prefix="workflow-fast-", ignore_cleanup_errors=True) as tmp:
             # Materialize just the selected commit. Cloning also advertises and copies every unrelated ref.
             root = Path(tmp)
             _git(identity, "init", "--quiet", "--template=", f"--object-format={algorithm}", tmp)
@@ -388,27 +388,26 @@ def _fast(identity: RepoIdentity, intent: str) -> JsonObject:
             tree = result["tree"]
             paths = changed_paths(scratch, base, tree)
             patch = _git(scratch, "diff", "--default-prefix", "--binary", "--no-ext-diff", "--no-textconv", base, tree)
-            joined = None
-            if (moved := clean_head() != base) and result["check"]:
-                with Lab(Path(identity.root), root) as lab:  # the result's files over the checkout as it is now
-                    joined = lab.check(tree, result["check"])
-        if not patch:
-            return {"fast": "fallback", **result, "error": "the result does not differ from the original"}
-        # Git can leave earlier files changed if it cannot write a later directory.
-        closed = [path for path in paths if not (directory := next(p for p in (identity.root / path).parents if p.exists())).is_dir()
-                  or not os.access(directory, os.W_OK | os.X_OK)]
-        try:
-            if closed or any(_git(identity, "--literal-pathspecs", "diff", *staged, "--name-only", base, "--", *paths) for staged in ((), ("--cached",))):
-                raise ValueError(f"not writable: {closed[0]}" if closed else "files it edits were changed while it ran")
-            if joined and joined.rc:
-                raise ValueError(f"with what was changed in the checkout while it ran, {result['check']} exits {joined.rc}:\n{joined.tail[-3000:]}")
-            _git(identity, "apply", "--whitespace=nowarn", "-", stdin=patch)
-            if moved and not joined:
-                result["open"].append("the checkout was changed while this ran, so the check has not seen both changes together")
-        except (OSError, ValueError, RuntimeError) as exc:  # reviewed work outlives a checkout that somebody changed meanwhile
-            saved = Path(os.fsdecode(_git(identity, "rev-parse", "--path-format=absolute", "--git-path", f"fast-path-{tree[:12]}.patch")).rstrip("\n"))
-            saved.write_bytes(patch)
-            return {"fast": "fallback", **result, "error": f"finished and reviewed, but not applied: {exc}", "patch": str(saved)}
+            if not patch:
+                return {"fast": "fallback", **result, "error": "the result does not differ from the original"}
+            # Git can leave earlier files changed if it cannot write a later directory.
+            closed = [path for path in paths if not (directory := next(p for p in (identity.root / path).parents if p.exists())).is_dir()
+                      or not os.access(directory, os.W_OK | os.X_OK)]
+            try:
+                if closed or any(_git(identity, "--literal-pathspecs", "diff", *staged, "--name-only", base, "--", *paths) for staged in ((), ("--cached",))):
+                    raise ValueError(f"not writable: {closed[0]}" if closed else "files it edits were changed while it ran")
+                moved, check = clean_head() != base, result["check"]
+                if moved and check:
+                    with Lab(Path(identity.root), root) as lab:  # the result's files over the checkout as it is now
+                        if (joined := lab.check(tree, check)).rc:
+                            raise ValueError(f"with what was changed in the checkout while it ran, {check} exits {joined.rc}:\n{joined.tail[-3000:]}")
+                _git(identity, "apply", "--whitespace=nowarn", "-", stdin=patch)
+                if moved and not check:
+                    result["open"].append("the checkout was changed while this ran, and no check has seen both changes together")
+            except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:  # reviewed work outlives this
+                saved = Path(os.fsdecode(_git(identity, "rev-parse", "--path-format=absolute", "--git-path", f"fast-path-{tree[:12]}.patch")).rstrip("\n"))
+                saved.write_bytes(patch)
+                return {"fast": "fallback", **result, "error": f"finished and reviewed, but not applied: {exc}", "patch": str(saved)}
         return {"fast": "applied", **result}
     except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:
         return {"fast": "fallback", "error": str(exc)[:3000]}

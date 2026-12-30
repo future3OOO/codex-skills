@@ -1292,7 +1292,7 @@ def run_fast_path(
                 if tree == candidate.tree:
                     return candidate
             tests, old = _with_tests(root, head, tree) if command else ((), head)
-            proof = pool.submit(lab.check, old, command) if tests else None
+            proof = pool.submit(lab.check, old, command) if old not in (head, tree) else None  # tests alone change no code
             checked = pool.submit(lab.check, tree, command, trace=bool(tests)) if command else None
             compared = pool.submit(measure, operation, head, tree, timed=stage != "review")
             try:
@@ -1488,8 +1488,11 @@ def run_fast_path(
                 idle = [path for path in best.tests if best.check.read and path not in best.check.read]
                 if idle:
                     findings.append(f"changed tests that {command} does not run: " + ", ".join(idle))
-                faster = best.report.same_output() and any(phase.verdict == "less CPU" for phase in best.report.phases)
-                if len(idle) < len(best.tests) and not best.proof.rc and not faster:
+                proven = not best.proof or best.proof.rc or len(idle) == len(best.tests)
+                report = best.report
+                if not proven and best is not first and report.same_output():  # a reviewed tree was compared by one run each
+                    report = measure(operation, head, best.tree, profile=False)
+                if not proven and not (report.same_output() and any(phase.verdict == "less CPU" for phase in report.phases)):
                     findings.append(f"{command} with the changed tests also passes on the original code, so they do not prove the change: "
                                     + ", ".join(path for path in best.tests if path not in idle))
             if best.gate:
