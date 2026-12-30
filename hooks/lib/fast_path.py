@@ -117,7 +117,8 @@ _WORK_INSTRUCTIONS = (
 
 _WRITER_DIRECTIVE = (
     "Implement the requested change and the test updates it requires. Preserve every other outcome of each guard, condition "
-    "and variable you change, including boundary, delimiter, character, whitespace, empty and error cases.\n"
+    "and variable you change, including boundary, delimiter, character, whitespace, empty and error cases. Write one "
+    "`OPEN: path, requirement, reason` line for each requirement you leave out because its source is not shown.\n"
 )
 
 _DRIVER_DIRECTIVE = (
@@ -1490,7 +1491,9 @@ def run_fast_path(
             result["draftMeasurement"] = first.report.text
 
             stage = "review"
-            spans = []
+            left_out = {note: [rel for rel in lab._files(first.tree, list(dict.fromkeys(re.findall(r"[\w.@-]+(?:/[\w.@-]+)*", note))))]
+                        for note in written.notes.get("OPEN", ())}
+            read, spans = spans, []
             gate = f"=== QUALITY GATE FINDINGS ===\n{first.gate}\n\n" if first.gate else ""
             if first.errors:
                 gate += "=== COMPILER ERRORS THAT ONLY THE CANDIDATE HAS ===\n" + "\n".join(first.errors.values()) + "\n\n"
@@ -1503,6 +1506,13 @@ def run_fast_path(
                 for _, block in lost:
                     _aimed_at(root, block, places, spans)
                 gate += "=== EDITS OF THE CANDIDATE THAT DID NOT APPLY AND ARE MISSING ===\n" + "\n\n".join((missing, *places)) + "\n\n"
+            if left_out:
+                places = []
+                for rel in dict.fromkeys(sum(left_out.values(), [])):
+                    end = max((last for path, _, last in read if path == rel), default=0)  # it goes on where the Writer's excerpt stopped
+                    _source_spans(root, rel, [(end + 1, end + 400)], 400, places, spans, mode="ranges")
+                gate += ("=== LEFT OUT OF THE CANDIDATE, SAYS ITS WRITER ===\n" + "\n\n".join(("\n".join(left_out), *places))
+                         + "\nAdd it with your edits, or reply with its `OPEN` line again.\n\n")
             context = build_review_context(root, files, covered=spans)
             # The place of an error is shown whatever the draft's own size left of the budget.
             context += _hotspot_source(root, _error_sites(root, first.errors.values()), 300 + sum(last - start + 1 for _, start, last in spans), spans)
@@ -1597,6 +1607,11 @@ def run_fast_path(
             except (FastPathError, PatchError) as exc:
                 result["reviewStatus"] = f"failed: {exc}"[:300]
                 findings.append("the change was not reviewed")
+            # What the Writer left out stays unmet, unless the review has worked there or says so itself.
+            for note, named in left_out.items():
+                worked = subprocess.run(["git", "-C", str(root), "--literal-pathspecs", "diff", "--quiet", first.tree, best.tree, "--", *named]).returncode
+                if not worked and not any(rel in other for other in unmet for rel in named):
+                    unmet.append(note)
             if lost and best.tree == first.tree:
                 findings.append(f"these edits did not apply and are missing:\n{missing[:3000]}")
             reports = (best.report, best.cost) if best.cost else (best.report,)
