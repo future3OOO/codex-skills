@@ -18,6 +18,7 @@ import re
 import shlex
 import shutil
 import stat
+import struct
 import subprocess
 import tempfile
 import time
@@ -39,6 +40,11 @@ from .repo_identity import CanonicalRoot, RepoIdentity
 RUN_SECONDS, SETTLE_SECONDS, SLOW_SECONDS = 30, 8, 2
 MARGIN = math.log(1.05)  # a smaller difference is not reported as better or worse
 _SHELLS = frozenset({"env", "sh", "bash", "dash"})
+# On x86-64, fsync, fdatasync, sync and syncfs return success at once. Nothing here has to survive a power cut, and
+# waiting for the disk hides the work: a database program waits 1.9 of its 2.2 seconds.
+_NO_SYNC = b"".join(struct.pack("HBBI", *step) for step in (
+    (0x20, 0, 0, 4), (0x15, 0, 6, 0xC000003E), (0x20, 0, 0, 0), *((0x15, 3 - i, 0, call) for i, call in enumerate((74, 75, 162))),
+    (0x15, 0, 1, 306), (6, 0, 0, 0x50000), (6, 0, 0, 0x7FFF0000)))
 # Test the opening word boundary after the first hex digit so the scanner can skip non-starters.
 _MASK = partial(re.compile(r"[0-9a-fA-F](?<![^\W_].)[0-9a-fA-F]{11,}\b|\d+").sub, "#")
 _WORD = r'"(?:[^"\\]|\\.)*"(?:\.\.\.)?'
@@ -386,12 +392,14 @@ class Lab:
                 binds += ["--bind", str(version.bytecode), "/tmp/.bytecode"]
         for target in directories:
             binds += ["--dir", target]
-        with tempfile.TemporaryFile() as control:
+        with tempfile.TemporaryFile() as control, tempfile.TemporaryFile() as no_sync:
+            no_sync.write(_NO_SYNC)
+            no_sync.seek(0)
             out, err, rc, timed_out = run(
-                ["bwrap", "--die-with-parent", "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "--bind", "/proc", "/proc", *binds,
+                ["bwrap", "--die-with-parent", "--seccomp", str(no_sync.fileno()), "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "--bind", "/proc", "/proc", *binds,
                  "--chdir", root, "--",
                  "python3", "-I", "-S", "-c", _CPU_SUPERVISOR, str(control.fileno()), str(_memory_available() // 4), "", *words],
-                self.identity, RUN_SECONDS, env=environment, split=True, pass_fds=(control.fileno(),))
+                self.identity, RUN_SECONDS, env=environment, split=True, pass_fds=(control.fileno(), no_sync.fileno()))
             control.seek(0)
             usage = usage_fields(control.read().splitlines())
         def private_tmp(value):
