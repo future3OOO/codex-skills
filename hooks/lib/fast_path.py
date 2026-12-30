@@ -26,7 +26,7 @@ import subprocess
 import tempfile
 import time
 import tomllib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
@@ -696,6 +696,10 @@ def _compile_errors(root: Path, project: Path, files: Sequence[str], check: Call
                     file = os.path.normpath(folder / (path or "tsconfig.json"))
                     found.setdefault((file, error), f"{file}{place}: {error}")
     return found
+
+
+def _error_sites(errors: Iterable[str]) -> list[tuple[str, int]]:
+    return [(match[1], int(match[2])) for error in errors if (match := re.match(r"(.+?)\((\d+),\d+\): ", error))]
 
 
 def _task_names(task: str) -> set[str]:
@@ -1423,6 +1427,7 @@ def run_fast_path(
                 gate += "=== EDITS OF THE CANDIDATE THAT DID NOT APPLY AND ARE MISSING ===\n" + "\n".join(lost) + "\n"
             context = build_review_context(root, files, covered=spans)
             sites = _repository_sites(root, first.report)
+            sites[:0] = _error_sites(first.errors.values())
             if first.check and first.check.rc and not original.rc:
                 sites[:0] = _check_sites(project, lab, first.tree, first.check)
             context += _hotspot_source(root, sites, 1500, spans)
@@ -1482,6 +1487,11 @@ def run_fast_path(
                                 "`DEFECT: input, wrong result, cause` line for each repair you keep. "
                                 "Your edits replace your earlier reply.\n"
                             )
+                        # An error in a file the review did not touch: it needs that source, with line numbers, to repair it.
+                        elsewhere: list[tuple[str, int, int]] = []
+                        added = _error_sites(text for key, text in second.errors.items() if key not in first.errors)
+                        question += _hotspot_source(root, [site for site in added if site[0] not in changed], 300, elsewhere)
+                        shown.update(_shown_files(root, elsewhere))
                         prior_calls = len(calls)
                         unused = "the review's answer to the engine's question was not used: "
                         try:
