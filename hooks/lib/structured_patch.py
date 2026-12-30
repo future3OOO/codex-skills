@@ -105,10 +105,12 @@ def parse_block(text: str) -> EditBlock:
     except ValueError as exc:
         raise PatchError(f"{rel}: invalid <<<RANGE line number") from exc
     quoted = shown[:-1] or [""] * (start == end)  # an empty line quotes as nothing
-    if (not 1 <= start <= end or not quoted or start == end and len(set(quoted)) > 1 or shown[-1] == "<<<DELETE"
+    if start == end and len(set(quoted)) == 1:
+        del quoted[1:]
+    if (not 1 <= start <= end or len(quoted) not in (min(2, end - start + 1), end - start + 1) or shown[-1] == "<<<DELETE"
             or any(map(_MARKER.fullmatch, quoted))):
         raise PatchError(f"{rel}: {directive} needs its exact first line, and its last line if it spans several, before <<<REPLACE")
-    return EditBlock(rel, "range", "", replacement, start, end, (quoted[0], quoted[-1]))
+    return EditBlock(rel, "range", "", replacement, start, end, tuple(quoted))
 
 
 def _resolve_target(root: Path, rel_path: str) -> Path:
@@ -121,8 +123,7 @@ def _resolve_target(root: Path, rel_path: str) -> Path:
 
 
 def _find_line_aligned_matches(content: str, needle: str) -> tuple[list[tuple[int, int]], bool]:
-    """Return exact line-aligned ``(start, end)`` spans, else those inside lines, and whether a span ends without
-    its newline."""
+    """Return exact line-aligned ``(start, end)`` spans and whether EOF-no-newline matched."""
     matches: list[tuple[int, int]] = []
     pos = 0
     nlen = len(needle)
@@ -145,8 +146,7 @@ def _find_line_aligned_matches(content: str, needle: str) -> tuple[list[tuple[in
             start = len(content) - len(trimmed)
             if start == 0 or content[start - 1] == "\n":
                 return [(start, len(content))], True
-    part = needle.removesuffix("\n")
-    return [match.span() for match in re.finditer(re.escape(part), content)] if part.strip() else [], True
+    return [], False
 
 
 def _replacement(text: str, eof_no_nl: bool, newline: str) -> str:
@@ -157,11 +157,12 @@ def _replacement(text: str, eof_no_nl: bool, newline: str) -> str:
 
 
 def _anchor(lines: Sequence[str], number: int, expected: str) -> int:
-    """The line a range means: its number if the quoted text is there, else the only match within two lines."""
+    """The line a range means: its number if the quoted text is there, else the only match within two lines.
+    A blank line is no such text."""
     near = {n: lines[n - 1].rstrip("\r\n") for n in range(max(1, number - 2), min(len(lines), number + 2) + 1)}
     if near.get(number) == expected:
         return number
-    matches = [n for n, line in near.items() if line == expected]
+    matches = [n for n, line in near.items() if line == expected and line.strip()]
     if len(matches) == 1:
         return matches[0]
     actual = repr(near[number]) if number in near else f"past the end ({len(lines)} lines)"
@@ -173,9 +174,12 @@ def _apply_ranges(original: str, ranges: Mapping[int, EditBlock], failed: dict[i
     spans, snapped = [], 0
     for index, block in ranges.items():
         try:
-            found = [_anchor(lines, number, text) for number, text in zip((block.start_line, block.end_line), block.anchors)]
+            found = [_anchor(lines, number, text) for number, text in
+                     zip((block.start_line, block.end_line), (block.anchors[0], block.anchors[-1]))]
             if found[0] > found[-1]:
                 raise PatchError("its last line is above its first")
+            if len(block.anchors) > 2 and [line.rstrip("\r\n") for line in lines[found[0] - 1:found[-1]]] != list(block.anchors):
+                raise PatchError("its quoted lines are not the file's")
             spans.append((found[0], found[-1], index))
             snapped += found[0] != block.start_line or found[-1] != block.end_line
         except PatchError as exc:

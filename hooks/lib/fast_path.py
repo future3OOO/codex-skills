@@ -1385,8 +1385,6 @@ def run_fast_path(
                     f"{_operation_text(operation) if unmeasured else ''}=== ORIGINAL (before) AND CANDIDATE (after), MEASURED ===\n{first.report.text}\n\n{context}",
                     shown)
                 result["reviewStatus"] = "clean"
-                if lost and not changed:
-                    findings.append("these edits did not apply and are missing:\n" + "\n".join(lost)[:3000])
                 operation = (recovered := unmeasured and reply.operation) or operation
                 if changed:
                     defects = result["defects"] = list(reply.notes.get("DEFECT", ()))
@@ -1456,6 +1454,8 @@ def run_fast_path(
             except (FastPathError, PatchError) as exc:
                 result["reviewStatus"] = f"failed: {exc}"[:300]
                 findings.append("the change was not reviewed")
+            if lost and best.tree == first.tree:
+                findings.append("these edits did not apply and are missing:\n" + "\n".join(lost)[:3000])
             reports = (best.report, best.cost) if best.cost else (best.report,)
             if failures := dict.fromkeys(phase.text for report in reports for phase in report.phases if phase.failed):
                 findings.append("the measured command fails on the result: " + "; ".join(failures))
