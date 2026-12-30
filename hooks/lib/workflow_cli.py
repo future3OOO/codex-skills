@@ -326,7 +326,7 @@ def _scratch_git(identity: RepoIdentity):
         os.environ.update(saved)
 
 
-def _fast(identity: RepoIdentity, intent: str) -> JsonObject | None:
+def _fast(identity: RepoIdentity, intent: str) -> JsonObject:
     """Publish only the engine's compiled, gated tree. A failed attempt leaves normal begin its original checkout."""
     from .state_store import _git, changed_paths
 
@@ -346,7 +346,7 @@ def _fast(identity: RepoIdentity, intent: str) -> JsonObject | None:
         make_codex_runner()
         base = clean_head()
         if not base or base == "(initial)":
-            return None
+            return {"fast": "fallback", "error": "the checkout has uncommitted changes or no commit"}
         with _scratch_git(identity) as (objects, algorithm), tempfile.TemporaryDirectory(prefix="workflow-fast-") as tmp:
             # Materialize just the selected commit. Cloning also advertises and copies every unrelated ref.
             root = Path(tmp)
@@ -386,18 +386,26 @@ def _fast(identity: RepoIdentity, intent: str) -> JsonObject | None:
             if "stage" in result:
                 return {"fast": "fallback", **result}
             tree = result["tree"]
-            # Git can leave earlier files changed if it cannot write a later directory.
-            for path in changed_paths(scratch, base, tree):
-                directory = next(p for p in (identity.root / path).parents if p.exists())
-                if not directory.is_dir() or not os.access(directory, os.W_OK | os.X_OK):
-                    return None
+            paths = changed_paths(scratch, base, tree)
             patch = _git(scratch, "diff", "--default-prefix", "--binary", "--no-ext-diff", "--no-textconv", base, tree)
-        if not patch or clean_head() != base:
-            return None
-        _git(identity, "apply", "--whitespace=nowarn", "-", stdin=patch)
+        if not patch:
+            return {"fast": "fallback", **result, "error": "the result does not differ from the original"}
+        # Reviewed work outlives a checkout that somebody changed meanwhile.
+        saved = Path(os.fsdecode(_git(identity, "rev-parse", "--path-format=absolute", "--git-path", "fast-path.patch")).rstrip("\n"))
+        saved.write_bytes(patch)
+        # Git can leave earlier files changed if it cannot write a later directory.
+        closed = [path for path in paths if not os.access(next(p for p in (identity.root / path).parents if p.exists()), os.W_OK | os.X_OK)]
+        try:
+            if closed or _git(identity, "--literal-pathspecs", "diff", "--name-only", base, "--", *paths):
+                raise ValueError(f"not writable: {closed[0]}" if closed else "files it edits were changed while it ran")
+            if clean_head() != base:
+                result["open"].append("the checkout was changed while this ran, so the check has not seen both changes together")
+            _git(identity, "apply", "--whitespace=nowarn", "-", stdin=patch)
+        except (OSError, ValueError, RuntimeError) as exc:
+            return {"fast": "fallback", **result, "error": f"finished and reviewed, but not applied: {exc}", "patch": str(saved)}
         return {"fast": "applied", **result}
-    except (OSError, ValueError, subprocess.SubprocessError, RuntimeError):
-        return None
+    except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:
+        return {"fast": "fallback", "error": str(exc)[:3000]}
 
 
 def _try_begin_fast(identity: RepoIdentity, args: argparse.Namespace, intent: str) -> JsonObject | None:
