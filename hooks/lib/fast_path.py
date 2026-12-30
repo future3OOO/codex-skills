@@ -29,7 +29,7 @@ import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 
 from hooks.lib.command_runner import split_assignments
@@ -191,6 +191,7 @@ class Candidate:
     cost: Report | None = None
     tests: tuple[str, ...] = ()  # added or edited
     proof: Run | None = None  # the check on the original with these tests, which has to fail
+    errors: Mapping[tuple[str, str], str] = field(default_factory=dict)  # of the compiler, that the original has not
 
 
 def _is_excluded_path(rel: str) -> bool:
@@ -674,6 +675,25 @@ def _syntax_error(root: Path, files: Sequence[str], lab: Lab, tree: str) -> str:
         if parsed.rc == 2:
             return parsed.tail
     return ""
+
+
+def _compile_errors(root: Path, project: Path, files: Sequence[str], check: Callable[[str, str], Run], head: str, tree: str) -> dict[tuple[str, str], str]:
+    """The errors of the project's own TypeScript compiler, over all its files, that a tree has and the original has not."""
+    folders = {next((parent for parent in PurePosixPath(rel).parents if (root / parent / "tsconfig.json").is_file()), None)
+               for rel in files if rel.endswith((".ts", ".tsx"))}
+    found = {}
+    for folder in sorted(folders - {None}):
+        places = [project / parent / "node_modules/.bin/tsc" for parent in (folder, *folder.parents)]
+        if compiler := next((place for place in places if os.access(place, os.X_OK)), None):
+            command = shlex.join(["env", "-C", str(folder), str(compiler), "--noEmit", "--pretty", "false"])
+            old, new = (re.findall(r"(?m)^(\S.*?)(\(\d+,\d+\)): (error TS.*)", check(version, command).out.decode("utf-8", "replace"))
+                        for version in (head, tree))
+            known = {(path, error) for path, _, error in old}  # a line number alone is no new error
+            for path, place, error in new:
+                if (path, error) not in known:
+                    file = os.path.normpath(folder / path)
+                    found.setdefault((file, error), f"{file}{place}: {error}")
+    return found
 
 
 def _task_names(task: str) -> set[str]:
@@ -1283,6 +1303,8 @@ def run_fast_path(
             except (Unmeasured, OSError, ValueError, subprocess.SubprocessError) as exc:
                 return Report(f"RUN: {operation.run}\nnot measured: {exc}", measured=False, phases=getattr(exc, "failures", ()))
 
+        compiled = functools.cache(lab.check)
+
         def assess(files, *known):
             """Check, gate and measure the scratch checkout against the original."""
             tree = compute_worktree_sha(root)
@@ -1295,6 +1317,7 @@ def run_fast_path(
             proof = pool.submit(lab.check, old, command) if old not in (head, tree) else None  # tests alone change no code
             checked = pool.submit(lab.check, tree, command, trace=bool(tests)) if command else None
             compared = pool.submit(measure, operation, head, tree, timed=stage != "review")
+            typed = pool.submit(_compile_errors, root, project, files, compiled, head, tree)
             try:
                 gate = quality_gate(tree)
             except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:
@@ -1302,10 +1325,13 @@ def run_fast_path(
             check = checked.result() if checked else None
             # A test the change adds passes on no original, so the draft's own result counts too.
             failed = check and check.rc and not all(run.rc for run in (original, *(candidate.check for candidate in known)))
-            broken = _syntax_error(root, files, lab, tree) or (f"{command}: exit {check.rc}\n{check.tail}" if failed else "")
+            errors = typed.result()
+            added = [text for key, text in errors.items() if known and key not in known[0].errors]  # by the review
+            broken = (_syntax_error(root, files, lab, tree) or (f"{command}: exit {check.rc}\n{check.tail}" if failed else "")
+                      or "\n".join(added))
             report = compared.result()
             cost = measure(operation, first.tree, tree, profile=False) if known and not broken and not unmeasured else None
-            return Candidate(tree, check, broken, gate, report, cost, tests, proof and proof.result())
+            return Candidate(tree, check, broken, gate, report, cost, tests, proof and proof.result(), errors)
 
         try:
             named = _named_command(task, project)
@@ -1389,6 +1415,8 @@ def run_fast_path(
             stage = "review"
             spans = []
             gate = f"=== QUALITY GATE FINDINGS ===\n{first.gate}\n\n" if first.gate else ""
+            if first.errors:
+                gate += "=== COMPILER ERRORS THAT ONLY THE CANDIDATE HAS ===\n" + "\n".join(first.errors.values()) + "\n\n"
             if lost:
                 gate += "=== EDITS OF THE CANDIDATE THAT DID NOT APPLY AND ARE MISSING ===\n" + "\n".join(lost) + "\n"
             context = build_review_context(root, files, covered=spans)
@@ -1495,6 +1523,8 @@ def run_fast_path(
                 if not proven and not (report.same_output() and any(phase.verdict == "less CPU" for phase in report.phases)):
                     findings.append(f"{command} with the changed tests also passes on the original code, so they do not prove the change: "
                                     + ", ".join(path for path in best.tests if path not in idle))
+            if best.errors:
+                findings.append("compiler errors that the original does not have:\n" + "\n".join(best.errors.values())[:3000])
             if best.gate:
                 findings.append(f"quality gate:\n{best.gate[:3000]}")
             there = "\n".join(subprocess.check_output(["git", "-C", str(root), "ls-tree", "-r", "--name-only", tree], text=True) for tree in (head, best.tree))
