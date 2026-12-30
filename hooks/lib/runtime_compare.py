@@ -449,7 +449,8 @@ class Lab:
         """The repository's own check on a tree."""
         state = self._folder()
         try:
-            run = self._run(command, self._version(tree), state, trace=trace)
+            shell = shlex.join(["bash", "-c", command]) if re.search(r"[|&;<>()$`\n]", command) else command
+            run = self._run(shell, self._version(tree), state, trace=trace)
             budget, shown = 4000, []
             for size, name in self._tracked(run.read):
                 if 0 < size <= budget:

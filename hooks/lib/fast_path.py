@@ -145,7 +145,7 @@ _REVIEWER_DIRECTIVE = (
     "Review the candidate against the task and the original. Audit every changed or deleted guard and branch for unrequested "
     "changes at boundaries, delimiters, characters, whitespace, empty input, errors, state transitions and teardown, and for "
     "requirements the change misses. The results below are facts: decide for each output difference whether the task asked for "
-    "it, and remove regressions and dominant costs at source. Delete new tests, duplication and obsolete code.\n"
+    "it, and remove regressions and dominant costs at source. Delete duplication and obsolete code.\n"
     "The EDITED rows are the requested operation. Judge the work inside each for itself, however small its share of the "
     "command, because less CPU for the whole command does not show that the operation got cheaper. Calls inside that grow "
     "with stored or unrelated data instead of the result are avoidable: select, index or reuse before computing.\n"
@@ -1275,7 +1275,8 @@ def run_fast_path(
             except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:
                 gate = str(exc) or type(exc).__name__
             check = checked.result() if checked else None
-            failed = check and check.rc and not original.rc
+            # A test the change adds passes on no original, so the draft's own result counts too.
+            failed = check and check.rc and not all(run.rc for run in (original, *(candidate.check for candidate in known)))
             broken = _syntax_error(root, files, lab, tree) or (f"{command}: exit {check.rc}\n{check.tail}" if failed else "")
             report = compared.result()
             cost = measure(operation, first.tree, tree, profile=False) if known and not broken and not unmeasured else None
@@ -1324,17 +1325,13 @@ def run_fast_path(
             reviewer = role("review", review_model or model, review_effort, instructions)
             located = ask(selector, "selector", "call1", f"{task_section}=== REPOSITORY OUTLINE ===\n{outline}{source}")
             excerpts, spans = _select_ranges(root, located.ranges, max_total_lines)
-            original, checks = None, {named: early} if early else {}
-            command = located.notes.get("CHECK", [named])[0]
-            if command != named:
-                checks = {command: pool.submit(lab.check, head, command, trace=True), **checks}
+            original, command = None, located.notes.get("CHECK", [named])[0]
+            checked = early if command == named else pool.submit(lab.check, head, command, trace=True)
             operation = None if located.operation and _asks_for_new(root, head, task) else located.operation
             driver = operation and operation.files
-            # Only the selected check disqualifies a command. A driver also needs its environment.
-            baseline = measure(operation, head) if not driver and len(checks) <= 1 else None
-            for command, run in checks.items():
-                if not (original := run.result()).rc:
-                    break
+            # A driver needs the check's environment.
+            baseline = None if driver else measure(operation, head)
+            original = checked.result() if checked else None
             baseline = baseline or measure(operation, head)
             if operation and (not baseline.measured or driver and Report.NO_SOURCE in baseline.text):
                 cause = baseline.text if not baseline.measured else Report.NO_SOURCE
@@ -1464,7 +1461,13 @@ def run_fast_path(
                                 f"so it did not verify the change:\n{best.check.tail[-1500:]}")
             if best.gate:
                 findings.append(f"quality gate:\n{best.gate[:3000]}")
-            result.update(tree=best.tree, check=command or "", open=findings)
+            there = "\n".join(subprocess.check_output(["git", "-C", str(root), "ls-tree", "-r", "--name-only", tree], text=True) for tree in (head, best.tree))
+            if absent := [path for path in dict.fromkeys(re.findall(r"`((?:[\w.@-]+/)+[\w.@-]+\.\w+)`", task))
+                          if not (project / path).exists() and not re.search(rf"(?m)(?:^|/){re.escape(path)}$", there)]:
+                findings.append("files the request names that do not exist: " + ", ".join(absent))
+            size = {name: subprocess.check_output(["git", "-C", str(root), "diff", "--shortstat", head, tree], text=True).strip()
+                    for name, tree in (("draft", first.tree), ("delivered", best.tree))}
+            result.update(tree=best.tree, check=command or "", open=findings, size=size)
             if best.broken:
                 raise FastPathError(best.broken)
         except (FastPathError, PatchError) as exc:
