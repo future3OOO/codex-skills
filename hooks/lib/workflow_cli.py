@@ -374,6 +374,8 @@ def _fast(identity: RepoIdentity, intent: str) -> JsonObject | None:
                 key: value
                 for key, env_key in (
                     ("model", "CODEX_FAST_MODEL"),
+                    ("selector_model", "CODEX_FAST_SELECTOR_MODEL"),
+                    ("review_model", "CODEX_FAST_REVIEW_MODEL"),
                     ("selector_effort", "CODEX_FAST_SELECTOR_EFFORT"),
                     ("effort", "CODEX_FAST_WRITER_EFFORT"),
                     ("review_effort", "CODEX_FAST_REVIEW_EFFORT"),

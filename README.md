@@ -133,6 +133,17 @@ excluded. Repository instructions and unrelated user hooks remain active.
 Claude uses its native settings, credentials and session paths separately,
 honoring `CLAUDE_CONFIG_DIR`. Installation writes only into the Codex estate.
 
+### Fast path models
+
+The selector, Writer and Reviewer do not follow the lead's model. Variables in the
+environment Codex is started in set them: `CODEX_FAST_MODEL` for all three
+(`gpt-6.3-astra`), `CODEX_FAST_SELECTOR_MODEL` and `CODEX_FAST_REVIEW_MODEL` for one of
+them, `CODEX_FAST_SELECTOR_EFFORT` (`high`), `CODEX_FAST_WRITER_EFFORT` (`high`) and
+`CODEX_FAST_REVIEW_EFFORT` (`xhigh`).
+
+`PROFILE:MODEL`, for example `codexc:claude-opus-5-6`, runs a role on the provider of
+`$CODEX_HOME/PROFILE.config.toml`. Nothing else is taken from the profile.
+
 ### External tool updates
 
 `./install.sh` does not upgrade GitNexus, Repo Context Forge or SoulForge, and

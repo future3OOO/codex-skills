@@ -24,6 +24,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -940,9 +941,19 @@ def _disabled_skills_config() -> str | None:
     return "skills.config=[" + ",".join(f"{{name={json.dumps(n)},enabled=false}}" for n in sorted(names)) + "]"
 
 
+def _inline_toml(value) -> str:
+    if isinstance(value, dict):
+        return "{" + ",".join(f"{_inline_toml(k)}={_inline_toml(v)}" for k, v in value.items()) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(map(_inline_toml, value)) + "]"
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
 def make_codex_runner(*, model: str = "gpt-6.3-astra", effort: str = "low", instructions: str = "",
                       session_dir: str | os.PathLike[str] | None = None) -> ModelRunner:
-    """Build a tool-less, read-only ``codex exec`` runner whose later calls resume its session."""
+    """Build a tool-less, read-only ``codex exec`` runner whose later calls resume its session.
+    A model ``PROFILE:MODEL`` runs on the provider of the caller's Codex profile, any other on the login's own."""
+    profile, model = model.split(":", 1) if ":" in model else (None, model)
     policy = {"approval_policy": "never", "web_search": "disabled", "sandbox_mode": "read-only"}
     disabled = ("shell_tool", "unified_exec", "apps", "plugins", "goals", "image_generation", "view_image", "sleep_tool",
                 "browser_use", "computer_use", "web_search_request", "memories")
@@ -956,9 +967,19 @@ def make_codex_runner(*, model: str = "gpt-6.3-astra", effort: str = "low", inst
     )), None)
     if auth_src is None:
         raise FastPathError(f"codex auth.json not found at {default_auth}")
+    models = auth_src.parent / "models_cache.json"
+    if profile is not None:
+        try:
+            settings = tomllib.loads((auth_src.parent / f"{profile}.config.toml").read_text(encoding="utf-8"))
+            provider = settings["model_provider"]
+            config = (f"model_provider = {_inline_toml(provider)}\n"
+                      f"model_providers = {_inline_toml({provider: settings['model_providers'][provider]})}\n{config}")
+            models = auth_src.parent / settings.get("model_catalog_json", models)
+        except (OSError, ValueError, LookupError, TypeError) as exc:
+            raise FastPathError(f"Codex profile {profile!r} gives no provider: {type(exc).__name__} {exc}") from exc
     # The model's own entry asks for tools that no feature turns off.
     try:
-        listed = json.loads((auth_src.parent / "models_cache.json").read_bytes())["models"]
+        listed = json.loads(models.read_bytes())["models"]
         entry = next(entry for entry in listed if entry["slug"] == model)
         catalog = json.dumps({"models": [{**{key: entry[key] for key in entry.keys() - {"tool_mode", "apply_patch_tool_type"}},
                                           "experimental_supported_tools": [], "supports_search_tool": False, "shell_type": "disabled"}]})
@@ -969,7 +990,7 @@ def make_codex_runner(*, model: str = "gpt-6.3-astra", effort: str = "low", inst
         call_dir = call_dir.absolute()
         ch = Path(session_dir).absolute() if session_dir is not None else call_dir / "codex-home"
         run_cwd = call_dir.parent / "empty-cwd"
-        project_key = json.dumps(str(run_cwd), ensure_ascii=False).replace("\x7f", "\\u007f")
+        project_key = _inline_toml(str(run_cwd))
         for d in (call_dir, ch, ch / "sessions", ch / "skills", run_cwd):
             d.mkdir(parents=True, exist_ok=True)
 
@@ -1137,11 +1158,11 @@ def run_fast_path(
     project_root: str | os.PathLike[str],
     quality_gate: Callable[[str], str],
     model: str = "gpt-6.3-astra",
-    effort: str = "medium",
+    effort: str = "high",
     selector_model: str | None = None,
-    selector_effort: str = "low",
+    selector_effort: str = "high",
     review_model: str | None = None,
-    review_effort: str = "medium",
+    review_effort: str = "xhigh",
     max_outline_bytes: int = 48_000,
     max_total_lines: int = 4000,
     runner: ModelRunner | None = None,
@@ -1292,6 +1313,9 @@ def run_fast_path(
                     + _DRIVER_DIRECTIVE.format("")
                 )
             selector = role("selector", selector_model or model, selector_effort, instructions)
+            instructions = _WORK_INSTRUCTIONS.format(quality=_quality_standard())
+            writer = role("writer", model, effort, instructions)
+            reviewer = role("review", review_model or model, review_effort, instructions)
             located = ask(selector, "selector", "call1", f"{task_section}=== REPOSITORY OUTLINE ===\n{outline}{source}")
             excerpts, spans = _select_ranges(root, located.ranges, max_total_lines)
             original, checks = None, {named: early} if early else {}
@@ -1322,9 +1346,8 @@ def run_fast_path(
             excerpts += _hotspot_source(root, _repository_sites(root, baseline), max_total_lines, spans)
 
             stage = "writer"
-            instructions = _WORK_INSTRUCTIONS.format(quality=_quality_standard())
             written, files = edit(
-                role("writer", model, effort, instructions), "writer", "call2",
+                writer, "writer", "call2",
                 f"{task_section}{_WRITER_DIRECTIVE}{'' if baseline.measured else _COMMAND_DIRECTIVE}\n{facts}"
                 f"{_check_text(project, command, original, recipe=not baseline.measured)}=== ORIGINAL, MEASURED ===\n{baseline.text}\n\n=== SOURCE EXCERPTS ===\n{excerpts}",
                 _shown_files(root, spans))
@@ -1346,7 +1369,6 @@ def run_fast_path(
             unmeasured = not first.report.measured
             findings: list[str] = []
             try:
-                reviewer = role("review", review_model or model, review_effort, instructions)
                 shown = _shown_files(root, spans)
                 reply, changed = edit(
                     reviewer, "reviewer", "call3",
