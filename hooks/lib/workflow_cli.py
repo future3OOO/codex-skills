@@ -461,13 +461,10 @@ def _next(identity: RepoIdentity, lines: list[str], *, chained: bool = False, ex
         state = ws._live(identity, current)
     action = state["nextAction"]
     details = {}
-    if action == "repo-context-forge":  # full-risk bootstrap prints the packet; the pass's next step follows it
+    if action == "repo-context-forge":  # bootstrap prints the packet; the pass's next step follows it
         if code := subprocess.run(ws.context_command(identity, state), check=False).returncode:
             return code
         state = ws.bound_state(identity)
-    elif action == "approve" and ws.folder_text(identity, "manifest").strip():  # low-risk AST path: judge lead's folder on original with no preflight advisor
-        state = ws.approve_low_risk(identity)
-        action = state["nextAction"]
     if action in ("tdd", "final-review") and state.get("approval"):
         # a failing probe the look left is the lead's: it is not judged again before the lead's edit
         if not chained or (state.get("judged") or {}).get("green"):
@@ -582,8 +579,6 @@ def main(argv: list[str] | None = None, *, evidence_file: bool = False, from_too
                     start_evidence = (state.get("judged") or {}).get("evidence")
                     if not state.get("approval"):
                         raise WorkflowError(f"nothing is approved yet to dispute: {ws.reply(identity, state)['next']}")
-                    if not state.get("final") and (state.get("approval") or {}).get("route") == "low":
-                        raise WorkflowError("low-risk approval has no preflight advisor to dispute; edit probes in place")
                     ws.restore_active_floor(identity, state)  # the author is asked about its own floor, never the lead's edit of it
                     if (prior := ws.standing_dispute(identity, state, final=bool(state.get("final")))) is not None:
                         sys.stdout.write(prior.strip() + "\n" + json.dumps(ws.reply(identity, state), sort_keys=True) + "\n")

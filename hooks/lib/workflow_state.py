@@ -1,10 +1,7 @@
 """Repository-scoped production workflow policy and transactional commands."""
 from __future__ import annotations
 
-import ast
-import codecs
 import contextlib
-import functools
 import hashlib
 import json
 import os
@@ -24,7 +21,7 @@ from .repo_identity import RepoIdentity
 from .workflow_documents import validate_advisor_projection, validate_design_declaration
 from .state_store import (
     _EXECUTION, _candidate_matches, _flock, _git, active_candidate_tree, analysis_unchanged, changed_paths,
-    comparison_scope, drifted_since, is_reviewable_path, read_blobs, replacing_ignored_directory, repo_state_dir, utc_timestamp,
+    comparison_scope, drifted_since, is_reviewable_path, replacing_ignored_directory, repo_state_dir, utc_timestamp,
 )
 
 JsonObject = dict[str, object]
@@ -35,12 +32,6 @@ SLUG_MISMATCH = "--slug does not match the active workflow"
 INSTANCE_MISMATCH = "--workflow-id does not match the active workflow instance"
 VERDICTS = ("commit-ready", "fix-before-commit", "context-mismatch")  # the final advisor's one recording call
 LOOKS = 2  # the final review's fresh advisor sessions, each given the whole change
-
-sys.path.insert(0, str(SKILLS / "production-code/scripts"))
-try:
-    from _quality_gate import path_policy
-finally:
-    sys.path.pop(0)
 
 
 class WorkflowMissing(WorkflowError):
@@ -65,7 +56,7 @@ def read_workflow(identity: RepoIdentity) -> JsonObject | None:
 def _live(identity: RepoIdentity, state: JsonObject | None) -> JsonObject | None:
     if state and state.get("phase") not in ENDED:
         candidate, folder = active_candidate_tree(identity), folder_tree(identity)
-        state["looks"] = _looks(identity, state, candidate, folder)
+        state["looks"] = LOOKS
         state["nextAction"] = next_action(identity, state, candidate, folder)
     return state
 
@@ -105,158 +96,6 @@ def _asks(state: JsonObject) -> list[JsonObject]:
     return [entry for entry in open_findings(state) if "decision" in entry]
 
 
-def _ast_risk(before: ast.AST, after: ast.AST, path: str) -> str:
-    """Compare paired trees once. String edits alone stay low anywhere, but count toward body confinement."""
-    functions = (ast.FunctionDef, ast.AsyncFunctionDef)
-    boundaries = {*functions, ast.ClassDef, ast.Lambda, ast.If, ast.IfExp, ast.Match, ast.For, ast.AsyncFor,
-                  ast.While, ast.Try, ast.TryStar, ast.BoolOp, ast.Assert}
-    conditional = {ast.Compare, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp}
-
-    def production():
-        return bool(path) and is_reviewable_path(path) and path_policy.classify_path(path).role == path_policy.ROLE_PRODUCTION
-
-    def boundary(node):
-        # Only chained comparisons and filtered comprehensions have guarded operands.
-        if type(node) is ast.Compare:
-            return len(node.ops) > 1
-        if type(node) in conditional:
-            return any(gen.ifs for gen in node.generators)
-        return type(node) in boundaries
-
-    def collect(root, found):
-        # A replacement can itself contain guards and declarations. Visit them in the
-        # same order as the paired walk, stopping at each protected subtree.
-        pending = [root]
-        while pending:
-            node = pending.pop()
-            if type(node) is list:
-                pending.extend(node)
-            elif isinstance(node, ast.AST):
-                if boundary(node):
-                    found.append(node)
-                else:
-                    for field in node._fields:
-                        pending.append(getattr(node, field))
-
-    stack = [(before, after, None)]
-    untouched = object()
-    changed = untouched
-    structural = False
-    path_budget = 0
-    while stack:
-        if path_budget:
-            path_budget -= 1
-            if not path_budget and not production():
-                return "structure changed"
-        left, right, body = stack.pop()
-        if left is right:
-            continue
-        kind = type(left)
-        paired = kind is type(right)
-        if paired and body is not None:
-            protected = kind in boundaries
-            if kind in conditional:
-                protected = boundary(left)
-                paired = protected == boundary(right)
-            if paired and protected:
-                body[0].append(left)
-                body[1].append(right)
-                continue
-        if paired:
-            if kind is list:
-                if len(left) == len(right):
-                    for a, b in zip(left, right):
-                        stack.append((a, b, body))
-                    continue
-            elif isinstance(left, ast.AST):
-                if kind is ast.Constant and type(left.value) is str and type(right.value) is str:
-                    if left.value != right.value or left.kind != right.kind:
-                        if changed is untouched:
-                            changed = body
-                        elif changed is not body:
-                            if structural:
-                                return "structure changed"
-                            changed = None
-                    continue
-                for field in left._fields:
-                    a, b = getattr(left, field), getattr(right, field)
-                    if a is b or type(a) is list and not a and not b:
-                        continue
-                    owner = body
-                    if field == "body" and kind in functions:
-                        # Compare this body's protected subtrees in order, after its ordinary
-                        # nodes. Sibling insertions/deletions can shift them even at equal length.
-                        owner = ([], [])
-                        stack.append((*owner, None))
-                    stack.append((a, b, owner))
-                continue
-            elif left == right:
-                continue
-        if body is None or changed is not untouched and changed is not body:
-            return "structure changed"
-        changed = body
-        if not structural:
-            # A warm path classification costs roughly 16 comparisons. Give nearby edits
-            # that much room to prove full first, but never search excluded replacements.
-            path_budget = 16
-            structural = True
-        if isinstance(left, (ast.AST, list)) or isinstance(right, (ast.AST, list)):
-            if path_budget and not production():
-                return "structure changed"
-            path_budget = 0
-            collect(left, body[0])
-            collect(right, body[1])
-    if path_budget and not production():
-        return "structure changed"
-    return "one function body" if structural else "string constants only"
-
-
-@functools.lru_cache(maxsize=64)
-def _risk(identity: RepoIdentity, start: str, candidate: str) -> tuple[str, str]:
-    """How much review the actual change from `start` to `candidate` needs; both are immutable, so this is computed once.
-    Only one modified Python file with unchanged mode can take the short route."""
-    changes = _git(identity, "diff", "--raw", "--no-renames", "--no-abbrev", start, candidate).decode().splitlines()
-    if not changes:
-        return "pending", "no change yet"
-    if len(changes) != 1:
-        return "full", f"{len(changes)} changed paths"
-    meta, path = changes[0].split("\t", 1)
-    old_mode, new_mode, old_blob, new_blob, status = meta[1:].split()
-    quoted = path.startswith('"')
-    if status != "M" or old_mode != new_mode or not path.endswith('.py"' if quoted else '.py'):
-        return "full", f"{path}: {status} {old_mode} -> {new_mode}"
-    # Git C-quotes special names in --raw output. Use the literal name for path policy,
-    # without changing the old status verdict on quoted paths outside the new class.
-    name = os.fsdecode(codecs.escape_decode(path[1:-1].encode())[0]) if quoted else path
-    sources = read_blobs(Path(identity.root), [old_blob, new_blob])
-    try:
-        reason = _ast_risk(ast.parse(sources[old_blob] or ""), ast.parse(sources[new_blob] or ""),
-                           name if old_mode in ("100644", "100755") else "")
-    except (SyntaxError, ValueError, RecursionError):  # the parser recurses per nesting level of an expression
-        reason = "does not parse"
-    if quoted and reason != "one function body":
-        return "full", f"{path}: {status} {old_mode} -> {new_mode}"
-    return ("low" if reason in ("one function body", "string constants only") else "full"), f"{path}: {reason}"
-
-
-def diff_risk(identity: RepoIdentity, state: JsonObject, candidate: str) -> tuple[str, str]:
-    return _risk(identity, state["passStartOid"], candidate)
-
-
-def _low_route(identity: RepoIdentity, state: JsonObject, candidate: str) -> bool:
-    """A pass approved on the low route whose current change still qualifies."""
-    return (state.get("approval") or {}).get("route") == "low" and diff_risk(identity, state, candidate)[0] == "low"
-
-
-def _looks(identity: RepoIdentity, state: JsonObject, candidate: str, folder: str | None) -> int:
-    """One look suffices only when its latest record judged this low-risk code and folder clean and recorded nothing:
-    no finding of any status, no repair, no question. Anything else keeps the second look."""
-    final = state.get("final") or {}
-    one = (final.get("look", 1) == 1 and final.get("verdict") == "commit-ready" and not state.get("findings")
-           and _at(identity, final.get("clean"), candidate, folder) and _low_route(identity, state, candidate))
-    return 1 if one else LOOKS
-
-
 def fresh_look(state: JsonObject) -> int | None:
     """The look a final package starts in a new session: the first, or the next once the current one is done (no
     question open, and it judged clean, applied its repair, or had its last finding closed by the lead); else None."""
@@ -264,23 +103,18 @@ def fresh_look(state: JsonObject) -> int | None:
     if final is None:
         return 1
     done = not _asks(state) and ("clean" in final or "repair" in final or "settled" in state)
-    return final.get("look", 1) + 1 if done and final.get("look", 1) < state.get("looks", LOOKS) else None
+    return final.get("look", 1) + 1 if done and final.get("look", 1) < LOOKS else None
 
 
 def next_action(identity: RepoIdentity, state: JsonObject, candidate: str, folder: str | None) -> str:
     approval = state.get("approval")
-    if not approval and (risk := diff_risk(identity, state, candidate)[0]) != "full":
-        if risk == "low":
-            return "approve"  # low-risk change made directly keeps its route
+    if not approval and candidate == original_tree(identity, state):
         if folder is None or not folder_text(identity, "contract.md").strip():
             return "edit"
-    low = bool(approval) and approval.get("route") == "low"
-    if low and _low_route(identity, state, candidate):
-        pass  # a low-risk change proceeds without a context packet
-    elif state.get("repoContextForge") != "passed" or not state.get("repoContextForgeEvidence"):
+    if state.get("repoContextForge") != "passed" or not state.get("repoContextForgeEvidence"):
         return "repo-context-forge"
-    elif not approval or low:
-        return "preflight"  # a low approval whose change turned full is replaced by the advisor's
+    if not approval:
+        return "preflight"
     judged, gate = state.get("judged") or {}, state.get("gate") or {}
     if not (judged.get("green") and judged.get("tree") == candidate and judged.get("folder") == folder
             and gate.get("valid") and _same_code(identity, gate.get("tree"), candidate)):
@@ -289,7 +123,7 @@ def next_action(identity: RepoIdentity, state: JsonObject, candidate: str, folde
     if final is None:
         return "final-review"
     asks = _asks(state)  # its open question keeps the pass from complete, on the code its applied repair left too
-    if not asks and final.get("look", 1) == state.get("looks", LOOKS) and any(
+    if not asks and final.get("look", 1) == LOOKS and any(
             _at(identity, pair, candidate, folder) for pair in (final.get("clean"), final.get("repair"), state.get("settled"))):
         return "complete"
     # a question of the final advisor waits on an edit or a dispute: asking it again on what it judged changes nothing
@@ -690,13 +524,11 @@ def _disputed(state: JsonObject, **ruling: object) -> None:
     state.setdefault("disputes", []).append({**ruling, "at": utc_timestamp(), "lines": len(state.get("userLines", ()))})
 
 
-def record_approval(identity: RepoIdentity, answer: str, *, design: JsonObject | None = None, dispute: str | None = None,
-                    route: str | None = None) -> JsonObject:
+def record_approval(identity: RepoIdentity, answer: str, *, design: JsonObject | None = None, dispute: str | None = None) -> JsonObject:
     """The preflight advisor's answer: the folder it leaves decides, never its words. On a dispute, when `manifest`
     and every approved non-contract file are unchanged, the ruling stands and keeps the last judgment. Otherwise the
     folder is judged on the original: one whose manifest lists a probe, each in order there, is approved and
-    replaces the approved floor. Either way the governing design the consult carried is bound. `route` marks an
-    approval given without the advisor (approve_low_risk)."""
+    replaces the approved floor. Either way the governing design the consult carried is bound."""
     state = bound_state(identity)
     folder = folder_tree(identity) if dispute is not None else None
     stands = dispute is not None and _runnable_unchanged(identity, state.get("floorFolder") or (state.get("approval") or {}).get("folder"), folder)
@@ -710,8 +542,7 @@ def record_approval(identity: RepoIdentity, answer: str, *, design: JsonObject |
     with _change(identity, "advisor-dispute" if stands else "approval") as (state, writes):
         if not stands:
             writes.append(_hold(state, document))
-            state["approval"] = {"folder": folder, "evidence": writes[0].evidence_id, "findings": answer.strip()[:6000],
-                                 **({"route": route} if route else {})}
+            state["approval"] = {"folder": folder, "evidence": writes[0].evidence_id, "findings": answer.strip()[:6000]}
             state["floorFolder"] = folder
             state.pop("replacedCases", None)
             state["advisorPreflight"] = {"status": "approved"}
@@ -721,18 +552,6 @@ def record_approval(identity: RepoIdentity, answer: str, *, design: JsonObject |
             writes.append(evidence_write(state["workflowId"], "governed-design", validate_design_declaration(design)))
             state["governedDesignEvidence"] = writes[-1].evidence_id  # a deepened design is recorded append-only in the same pass
     return _live(identity, state)
-
-
-def approve_low_risk(identity: RepoIdentity) -> JsonObject:
-    """Approve a low-risk change's folder without the preflight advisor: the lead's probes are judged on the original
-    exactly as the advisor's are. It holds while the change stays low risk; any other change goes through context and
-    preflight, whose approval replaces it."""
-    state = bound_state(identity)
-    risk, why = diff_risk(identity, state, active_candidate_tree(identity))
-    if state.get("approval") or risk != "low":
-        raise WorkflowError(f"only an unapproved low-risk change is approved without the preflight advisor ({why})")
-    return record_approval(identity, "", route="low",
-                           design={"schemaVersion": 1, "status": "absent", "reason": f"low-risk change: {why}"})
 
 
 def record_note(identity: RepoIdentity, kind: str, **fields: object) -> JsonObject:
@@ -844,9 +663,7 @@ def package(identity: RepoIdentity, role: str, directory: str, *, dispute: str |
                        + ("; " + "; ".join(str(row["probe"]) for row in judged.get("failing", ())) if action == "tdd" and judged.get("failing") else "") + ")")
     evidence_id = state.get("repoContextForgeEvidence")
     graph, projection = evidence_document(identity, evidence_id), None
-    if final and evidence_id is None and _low_route(identity, state, candidate):
-        pass  # a low-risk change is reviewed without a context packet: none was built for it
-    elif not _own_graph(graph, state.get("slug"), state.get("workflowId")):
+    if not _own_graph(graph, state.get("slug"), state.get("workflowId")):
         missing.append("advisor projection evidence of this pass")
     elif final or dispute is None:
         try:
@@ -1060,10 +877,7 @@ def _sentence(identity: RepoIdentity, state: JsonObject, *, current: bool) -> st
         return "This pass was abandoned: begin --slug NAME starts another."
     if action == "edit":
         return (f"Write {FOLDER}/contract.md (outcomes, preserved behavior, constraints) without profiling or editing production code, then {again}: "
-                f"context and preflight run on this clean original before you implement. For a low-risk string-only edit, make the edit directly and {again}.")
-    if action == "approve":
-        return (f"This change is low risk ({diff_risk(identity, state, active_candidate_tree(identity))[1]}). Write its probes in "
-                f"{FOLDER}/ (manifest and probe files), then {again} to approve them on the original.")
+                "context and preflight run on this clean original before you implement.")
     if action == "repo-context-forge":
         return f"To build the context packet, {again}."
     if action == "preflight":

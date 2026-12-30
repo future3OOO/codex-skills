@@ -31,11 +31,10 @@ killed for memory decides nothing.
 
 ### 1. Repo Context Forge
 
-For a full-risk change, write `.workflow-probes/contract.md` with `production-preflight`
+Write `.workflow-probes/contract.md` with `production-preflight`
 without profiling or editing production code first, then call `[]`. That call runs the
 context bootstrap and preflight on the clean original. Stop on packet blockers. The
-packet fixes the initial target and coverage surface. A low-risk string-only edit made
-directly keeps its route without context or preflight.
+packet fixes the initial target and coverage surface.
 
 ### 2. Task contract
 
