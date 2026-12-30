@@ -696,12 +696,12 @@ def _syntax_error(root: Path, files: Sequence[str], lab: Lab, tree: str) -> str:
 def _dependents(root: Path, files: Iterable[PurePosixPath]) -> set[PurePosixPath]:
     """The folders of the packages that depend on the packages of these files, directly or through another."""
     packages = {}
-    for rel in subprocess.check_output(["git", "-C", str(root), "ls-files", "-z", "*package.json"], text=True).split("\0"):
+    for rel in subprocess.check_output(["git", "-C", str(root), "ls-files", "-z", ":(glob)**/package.json"], text=True).split("\0"):
         try:
             package = json.loads((root / rel).read_bytes())
             packages[PurePosixPath(rel).parent] = package.get("name"), {
                 name for kind in ("dependencies", "devDependencies", "peerDependencies") for name in package.get(kind) or ()}
-        except (OSError, ValueError, AttributeError):
+        except (OSError, ValueError, AttributeError, TypeError):
             continue
     owners = [next((parent for parent in rel.parents if parent in packages), None) for rel in files]
     found = [packages[owner][0] for owner in owners if owner]
