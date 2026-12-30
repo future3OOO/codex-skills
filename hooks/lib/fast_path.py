@@ -53,6 +53,7 @@ _EXCLUDED_DIRS = frozenset({
     "third_party", "testdata", "fixtures",
 })
 _TASK_TOKEN_RE = re.compile(r"[A-Za-z0-9_./-]{3,}")
+_FILE_NAME_RE = re.compile(r"(?:\./)*([\w.@-]+(?:/[\w.@-]+)*\.\w+)")
 _DIFF_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _STATE_MUTATION_RE = re.compile(r"(?:this|self|cls|[a-z]\w{0,15})\s*(?:\.|->)\s*(#?[A-Za-z_]\w{2,})\s*(?:=(?!=)|[+\-*/|&?]=)")
 _OUTLINE_SPAN_RE = re.compile(r"^(\s*)(.+?)\s+(\d+)-(\d+)$")
@@ -751,6 +752,12 @@ def _error_sites(root: Path, errors: Iterable[str]) -> list[tuple[str, int]]:
                 lines = (root / match[1]).read_text(encoding="utf-8", errors="replace").splitlines()
                 sites += [(match[1], number) for number, line in enumerate(lines, 1) if used(line)][:12]
     return sites
+
+
+def _named_files(text: str, files: Iterable[str]) -> list[str]:
+    """The files that a text names, by their path or the end of it."""
+    names = _FILE_NAME_RE.findall(text)
+    return [rel for rel in files if any(f"/{rel}".endswith(f"/{name}") for name in names)]
 
 
 def _task_names(task: str) -> set[str]:
@@ -1491,8 +1498,7 @@ def run_fast_path(
             result["draftMeasurement"] = first.report.text
 
             stage = "review"
-            left_out = {note: [rel for rel in lab._files(first.tree, list(dict.fromkeys(re.findall(r"[\w.@-]+(?:/[\w.@-]+)*", note))))]
-                        for note in written.notes.get("OPEN", ())}
+            left_out = dict.fromkeys(written.notes.get("OPEN", ()))
             read, spans = spans, []
             gate = f"=== QUALITY GATE FINDINGS ===\n{first.gate}\n\n" if first.gate else ""
             if first.errors:
@@ -1507,10 +1513,11 @@ def run_fast_path(
                     _aimed_at(root, block, places, spans)
                 gate += "=== EDITS OF THE CANDIDATE THAT DID NOT APPLY AND ARE MISSING ===\n" + "\n\n".join((missing, *places)) + "\n\n"
             if left_out:
-                places = []
-                for rel in dict.fromkeys(sum(left_out.values(), [])):
+                places, limit = [], 800
+                tracked = subprocess.check_output(["git", "-C", str(root), "ls-tree", "-r", "--name-only", first.tree], text=True).splitlines()
+                for rel in dict.fromkeys(rel for note in left_out for rel in _named_files(note, tracked)):
                     end = max((last for path, _, last in read if path == rel), default=0)  # it goes on where the Writer's excerpt stopped
-                    _source_spans(root, rel, [(end + 1, end + 400)], 400, places, spans, mode="ranges")
+                    limit = _source_spans(root, rel, [(end + 1, end + 400)], limit, places, spans, mode="ranges")
                 gate += ("=== LEFT OUT OF THE CANDIDATE, SAYS ITS WRITER ===\n" + "\n\n".join(("\n".join(left_out), *places))
                          + "\nAdd it with your edits, or reply with its `OPEN` line again.\n\n")
             context = build_review_context(root, files, covered=spans)
@@ -1608,10 +1615,9 @@ def run_fast_path(
                 result["reviewStatus"] = f"failed: {exc}"[:300]
                 findings.append("the change was not reviewed")
             # What the Writer left out stays unmet, unless the review has worked there or says so itself.
-            for note, named in left_out.items():
-                worked = subprocess.run(["git", "-C", str(root), "--literal-pathspecs", "diff", "--quiet", first.tree, best.tree, "--", *named]).returncode
-                if not worked and not any(rel in other for other in unmet for rel in named):
-                    unmet.append(note)
+            edited = left_out and subprocess.check_output(["git", "-C", str(root), "diff", "--name-only", first.tree, best.tree], text=True).splitlines()
+            unmet += [note for note in left_out if note not in unmet and not _named_files(note, edited)
+                      and not any(name in other for name in _FILE_NAME_RE.findall(note) for other in unmet)]
             if lost and best.tree == first.tree:
                 findings.append(f"these edits did not apply and are missing:\n{missing[:3000]}")
             reports = (best.report, best.cost) if best.cost else (best.report,)
