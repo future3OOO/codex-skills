@@ -390,18 +390,17 @@ def _fast(identity: RepoIdentity, intent: str) -> JsonObject:
             patch = _git(scratch, "diff", "--default-prefix", "--binary", "--no-ext-diff", "--no-textconv", base, tree)
         if not patch:
             return {"fast": "fallback", **result, "error": "the result does not differ from the original"}
-        # Reviewed work outlives a checkout that somebody changed meanwhile.
-        saved = Path(os.fsdecode(_git(identity, "rev-parse", "--path-format=absolute", "--git-path", "fast-path.patch")).rstrip("\n"))
-        saved.write_bytes(patch)
         # Git can leave earlier files changed if it cannot write a later directory.
         closed = [path for path in paths if not os.access(next(p for p in (identity.root / path).parents if p.exists()), os.W_OK | os.X_OK)]
         try:
-            if closed or _git(identity, "--literal-pathspecs", "diff", "--name-only", base, "--", *paths):
+            if closed or any(_git(identity, "--literal-pathspecs", "diff", *staged, "--name-only", base, "--", *paths) for staged in ((), ("--cached",))):
                 raise ValueError(f"not writable: {closed[0]}" if closed else "files it edits were changed while it ran")
             if clean_head() != base:
                 result["open"].append("the checkout was changed while this ran, so the check has not seen both changes together")
             _git(identity, "apply", "--whitespace=nowarn", "-", stdin=patch)
-        except (OSError, ValueError, RuntimeError) as exc:
+        except (OSError, ValueError, RuntimeError) as exc:  # reviewed work outlives a checkout that somebody changed meanwhile
+            saved = Path(os.fsdecode(_git(identity, "rev-parse", "--path-format=absolute", "--git-path", f"fast-path-{tree[:12]}.patch")).rstrip("\n"))
+            saved.write_bytes(patch)
             return {"fast": "fallback", **result, "error": f"finished and reviewed, but not applied: {exc}", "patch": str(saved)}
         return {"fast": "applied", **result}
     except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:

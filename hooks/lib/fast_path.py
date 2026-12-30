@@ -110,7 +110,7 @@ _WORK_INSTRUCTIONS = (
     "work it already had. Work saved in shared code is saved for every caller, mode and option whose result stays the same. "
     "Never make it depend on what the measured command happens to pass. "
     "Replace and consolidate in place. Delete duplication, obsolete code and needless branches. No parallel "
-    "paths, flags, wrappers or speculative state. Edit only existing tests the change directly breaks, and add none.\n"
+    "paths, flags, wrappers or speculative state. Edit only tests the request names or the change directly breaks.\n"
 )
 
 _WRITER_DIRECTIVE = (
@@ -1462,7 +1462,7 @@ def run_fast_path(
             if best.gate:
                 findings.append(f"quality gate:\n{best.gate[:3000]}")
             there = "\n".join(subprocess.check_output(["git", "-C", str(root), "ls-tree", "-r", "--name-only", tree], text=True) for tree in (head, best.tree))
-            if absent := [path for path in dict.fromkeys(re.findall(r"`((?:[\w.@-]+/)+[\w.@-]+\.\w+)`", task))
+            if absent := [path for path in dict.fromkeys(re.findall(r"`(?:\./)*((?:[\w.@-]+/)+[\w.@-]+\.\w+)`", task))
                           if not (project / path).exists() and not re.search(rf"(?m)(?:^|/){re.escape(path)}$", there)]:
                 findings.append("files the request names that do not exist: " + ", ".join(absent))
             size = {name: subprocess.check_output(["git", "-C", str(root), "diff", "--shortstat", head, tree], text=True).strip()

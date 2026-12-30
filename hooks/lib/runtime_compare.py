@@ -396,7 +396,7 @@ class Lab:
             no_sync.write(_NO_SYNC)
             no_sync.seek(0)
             out, err, rc, timed_out = run(
-                ["bwrap", "--die-with-parent", "--seccomp", str(no_sync.fileno()), "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "--bind", "/proc", "/proc", *binds,
+                ["bwrap", "--die-with-parent", *(("--seccomp", str(no_sync.fileno())) if env else ()), "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "--bind", "/proc", "/proc", *binds,
                  "--chdir", root, "--",
                  "python3", "-I", "-S", "-c", _CPU_SUPERVISOR, str(control.fileno()), str(_memory_available() // 4), "", *words],
                 self.identity, RUN_SECONDS, env=environment, split=True, pass_fds=(control.fileno(), no_sync.fileno()))
@@ -457,7 +457,7 @@ class Lab:
         """The repository's own check on a tree."""
         state = self._folder()
         try:
-            shell = shlex.join(["bash", "-c", command]) if re.search(r"[|&;<>()$`\n]", command) else command
+            shell = shlex.join(["bash", "-c", command]) if re.search(r"[|&;<>()$`*?~\[\n]", command) else command
             run = self._run(shell, self._version(tree), state, trace=trace)
             budget, shown = 4000, []
             for size, name in self._tracked(run.read):
