@@ -319,7 +319,7 @@ class Lab:
 
     def _run(self, command: str, version: _Version, state: Path, *, trace=False,
              env: Mapping[str, str] | None = None, profile: Sequence[str] | None = None, saved: Path | None = None,
-             given: Mapping[str, str] = {}, warm=True) -> Run:
+             given: Mapping[str, str] = {}, warm=True, seconds: float = RUN_SECONDS) -> Run:
         """Run a command: a check or a build over the user's caches and what the first check added to them, or with `env` an
         operation, whose general cache starts empty. `given` are variables that the command's own assignments override."""
         args = shlex.split(command)
@@ -412,7 +412,7 @@ class Lab:
                 ["bwrap", "--die-with-parent", "--seccomp", str(no_sync.fileno()), "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "--bind", "/proc", "/proc", *binds,
                  "--chdir", root, "--",
                  "python3", "-I", "-S", "-c", _CPU_SUPERVISOR, str(control.fileno()), str(_memory_available() // 4), "", *words],
-                self.identity, RUN_SECONDS, env=environment, split=True, pass_fds=(control.fileno(), no_sync.fileno()))
+                self.identity, seconds, env=environment, split=True, pass_fds=(control.fileno(), no_sync.fileno()))
             control.seek(0)
             usage = usage_fields(control.read().splitlines())
         def private_tmp(value):
@@ -466,12 +466,12 @@ class Lab:
         root = f"{self.project}/"
         return {root + name for name in self._files(version.tree, [path.removeprefix(root) for path in paths if path.startswith(root)])}
 
-    def check(self, tree: str, command: str, *, trace=False) -> Run:
+    def check(self, tree: str, command: str, *, trace=False, seconds: float = RUN_SECONDS) -> Run:
         """The repository's own check on a tree."""
         state = self._folder()
         try:
             shell = shlex.join(["bash", "-c", command]) if re.search(r"[|&;<>()$`*?~\[\n]", command) else command
-            run = self._run(shell, self._version(tree), state, trace=trace)
+            run = self._run(shell, self._version(tree), state, trace=trace, seconds=seconds)
             budget, shown = 4000, []
             for size, name in self._tracked(run.read):
                 if 0 < size <= budget:

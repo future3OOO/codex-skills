@@ -39,10 +39,11 @@ from pathlib import Path, PurePosixPath
 
 from hooks.lib.command_runner import split_assignments
 from hooks.lib.page_view import changes
-from hooks.lib.runtime_compare import Lab, Operation, Report, Run, Unmeasured, View, env_command
+from hooks.lib.runtime_compare import RUN_SECONDS, Lab, Operation, Report, Run, Unmeasured, View, env_command
 from hooks.lib.structured_patch import PatchError, apply_blocks, compute_worktree_sha, safe_rel_path as _safe_rel_path
 
 CALL_SECONDS = 1800
+TESTS_SECONDS = 60  # for all existing tests of one candidate together
 _BROWSERS = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser")
 _STYLES = (".css", ".scss", ".less")
 _NOTE_RE = re.compile(r"(CHECK|BUILD|RUN|DEFECT|OPEN|PAGE):\s*`?(\S.*)")
@@ -850,8 +851,45 @@ def _covered_by_command(command: str, rel: str) -> bool:
     return any(word.removeprefix("./") == rel for word in words)
 
 
+def _edited_functions(root: Path, head: str, tree: str, rel: str) -> set[str]:
+    """The names of the original's functions that the change edits or removes in a file."""
+    git = ["git", "-C", str(root), "--literal-pathspecs"]
+    source = subprocess.run([*git, "show", f"{head}:{rel}"], capture_output=True)
+    if source.returncode:  # a new file
+        return set()
+    spans = [match for line in _outline_file(rel, source.stdout.decode("utf-8", "replace"))[1:] if (match := _OUTLINE_SPAN_RE.match(line))
+             and not re.match(r"(?:export |default |abstract |declare |public )*(?:class|interface|struct|enum|type|namespace)\b", match[2])]
+    names = set()
+    for hunk in filter(None, map(_DIFF_HUNK_RE.match, subprocess.check_output(
+            [*git, "diff", "-U0", head, tree, "--", rel], text=True, errors="replace").splitlines())):
+        first, count = int(hunk[1]), int(hunk[2] or 1)  # without lines of its own it goes in behind the first
+        for span in spans:
+            start, end = int(span[3]), int(span[4])
+            if start <= first + max(count, 1) - 1 and (first <= end if count else first < end):
+                names.update([name for name in re.findall(r"(\w+)\s*(?:<[^>]*>)?\s*(?:\(|=|$)", span[2])
+                              if name not in ("func", "function", "async") and len(name) > 2][:1])
+    return names
+
+
+def _tests_that_name(root: Path, head: str, names: set[str]) -> list[str]:
+    """The files that look like tests and name one of these functions, those with the rarest names first."""
+    if not names:
+        return []
+    grep = subprocess.run(["git", "-C", str(root), "grep", "-zowIF", "-f", "-", head, "--", ":(glob,icase)**/*test*", ":(glob,icase)**/*spec*"],
+                          input="\n".join(sorted(names)).encode(), capture_output=True)
+    users: dict[str, set[str]] = {}
+    for line in grep.stdout.decode("utf-8", "replace").splitlines():
+        path, _, name = line.partition("\0")
+        users.setdefault(name, set()).add(path.partition(":")[2])
+    weight: dict[str, float] = {}
+    for paths in users.values():
+        for path in paths:
+            weight[path] = weight.get(path, 0) + 1 / len(paths)
+    return sorted(weight, key=lambda path: (-weight[path], path))
+
+
 def _existing_tests(root: Path, head: str, tree: str, files: Sequence[str], command: str) -> tuple[list[str], list[str]]:
-    """Existing runnable test files belonging to the changed files, plus notes for any skipped by cap or fanout."""
+    """Existing runnable test files belonging to the changed files, nearest first, plus notes for any left out."""
     head_files = [p for p in subprocess.check_output(["git", "-C", str(root), "ls-tree", "-r", "--name-only", "-z", head], text=True).split("\0") if p]
     tree_set = set(subprocess.check_output(["git", "-C", str(root), "ls-tree", "-r", "--name-only", "-z", tree], text=True).split("\0"))
     existing = {rel: info for rel in head_files if rel in tree_set and (info := _test_stem(rel))}
@@ -865,8 +903,9 @@ def _existing_tests(root: Path, head: str, tree: str, files: Sequence[str], comm
 
     matched: list[str] = [rel for rel in changed if rel in existing]
     seen = set(matched)
-    # Co-located companion tests first, then cross-directory exact-stem companions, then low-fanout direct importers.
-    colocated, cross, importers, skipped = [], [], [], []
+    # Co-located companion tests first, then cross-directory exact-stem companions, low-fanout direct importers and tests that
+    # name an edited function.
+    colocated, cross, importers, crowds, named = [], [], [], {}, []
     for rel in changed:
         if rel in existing or not (src := _source_stem(rel)):
             continue
@@ -899,15 +938,16 @@ def _existing_tests(root: Path, head: str, tree: str, files: Sequence[str], comm
                             importers.append(t_rel)
                             seen.add(t_rel)
                 elif len(hits) > 4:
-                    unseen = [t_rel for t_rel in hits if t_rel not in seen]
-                    if unseen:
-                        skipped.append(f"{rel}: {len(unseen)} importing tests not run (fanout > 4)")
-    eligible = [rel for rel in (*matched, *colocated, *cross, *importers) if not _covered_by_command(command, rel)]
-    if len(eligible) > 8:
-        overflow = eligible[8:]
-        tail = ", ".join(overflow[:4]) + ("..." if len(overflow) > 4 else "")
-        skipped.append(f"{len(overflow)} matching tests not run (cap 8): {tail}")
-    return eligible[:8], skipped
+                    crowds[rel] = hits
+        users = [t_rel for t_rel in _tests_that_name(root, head, _edited_functions(root, head, tree, rel))
+                 if t_rel in existing and existing[t_rel][0] == family and (allowed is None or pkg_of(t_rel) in allowed)]
+        named += users
+        if users:
+            crowds.pop(rel, None)
+    ordered = dict.fromkeys((*matched, *colocated, *cross, *importers, *named))
+    skipped = [f"{rel}: no test names an edited function, {left} that import it were not run" for rel, hits in crowds.items()
+               if (left := sum(t_rel not in ordered for t_rel in hits))]
+    return [rel for rel in ordered if not _covered_by_command(command, rel)], skipped
 
 
 def _test_command(root: Path, project: Path, tree: str, rel: str, command: str) -> str:
@@ -1035,47 +1075,63 @@ def _test_command(root: Path, project: Path, tree: str, rel: str, command: str) 
 
 
 def _existing_test_errors(
-    root: Path, project: Path, head: str, tree: str, files: Sequence[str], command: str,
-    check: Callable[[str, str], Run], recheck: Callable[[str, str], Run] | None = None,
+    root: Path, project: Path, head: str, tree: str, files: Sequence[str], command: str, check: Callable[..., Run], known: dict[str, Run],
 ) -> tuple[dict[str, str], tuple[tuple[str, Run], ...], tuple[str, ...]]:
-    """Existing tests for changed files that pass on the original and fail on the candidate, plus any that could not verify it."""
-    chosen, skipped = _existing_tests(root, head, tree, files, command)
-    if not chosen and not skipped:
-        return {}, (), ()
-    errors: dict[str, str] = {}
-    runs_out: list[tuple[str, Run]] = []
-    unrun: list[str] = list(skipped)
-    targets: list[tuple[str, str]] = []
-    for rel in chosen:
-        if cmd := _test_command(root, project, tree, rel, command):
-            targets.append((rel, cmd))
-        else:
-            unrun.append(f"{rel}: no local test runner")
-    if not targets:
-        return {}, (), tuple(unrun)
-    with ThreadPoolExecutor(4) as pool:
-        started = [(rel, cmd, [pool.submit(check, version, cmd) for version in (head, tree)]) for rel, cmd in targets]
-        suspect: list[tuple[str, str, Run]] = []
-        for rel, cmd, futures in started:
-            orig, cand = (f.result() for f in futures)
-            if orig.rc == 124:
-                unrun.append(f"{rel}: exceeded 30s on the original")
-            elif orig.rc != 0:
-                unrun.append(f"{rel}: already fails on the original (exit {orig.rc})")
-            elif orig.rc == 0 and cand.rc != 0:
-                suspect.append((rel, cmd, cand))
-        if suspect:
-            confirm = recheck or check
-            restarted = [(rel, cmd, cand, [pool.submit(confirm, version, cmd) for version in (head, tree)]) for rel, cmd, cand in suspect]
-            for rel, cmd, cand, futures in restarted:
-                orig2, cand2 = (f.result() for f in futures)
-                if orig2.rc == 0 and cand2.rc != 0:
-                    status = "timed out after 30s" if cand2.rc == 124 else f"exits {cand2.rc}"
-                    errors[rel] = f"{rel} ({cmd}): passes on the original and {status} on the candidate:\n{cand2.tail[-1500:]}"
-                    runs_out.append((rel, cand2))
-                else:
-                    unrun.append(f"{rel}: unsteady (original exit 0/{orig2.rc}, candidate exit {cand.rc}/{cand2.rc})")
-    return errors, tuple(runs_out), tuple(unrun)
+    """Existing tests for changed files that pass on the original and fail on the candidate, plus any that could not verify it.
+    `known` keeps what the commands gave on the original."""
+    chosen, unrun = _existing_tests(root, head, tree, files, command)
+    started = time.monotonic()
+
+    def run(version: str, cmd: str, until: float, *, fresh=False) -> Run | None:
+        """One command within what is left of the time, or None once that is over."""
+        if version == head and cmd in known and not fresh:
+            return known[cmd]
+        if (left := started + until - time.monotonic()) <= 0:
+            return None
+        result = check(version, cmd, seconds=min(RUN_SECONDS, left))
+        if result.rc == 124 and left < RUN_SECONDS:
+            return None
+        if version == head and not fresh:
+            known[cmd] = result
+        return result
+
+    def compare(rel: str) -> str | tuple[str, Run] | None:
+        """Why a test says nothing about the change, or its command and its failure on the candidate. None if all is well."""
+        until = TESTS_SECONDS * .75  # the rest is for repeating what fails
+        if not (cmd := _test_command(root, project, tree, rel, command)):
+            return "no local test runner"
+        if (before := run(head, cmd, until)) is None:
+            return ""
+        if before.rc:
+            return f"exceeded {RUN_SECONDS}s on the original" if before.rc == 124 else f"already fails on the original (exit {before.rc})"
+        if (after := run(tree, cmd, until)) is None:
+            return ""
+        return (cmd, after) if after.rc else None
+
+    with ThreadPoolExecutor(6) as pool:
+        results = dict(zip(chosen, pool.map(compare, chosen)))
+    errors, failures = {}, []
+    for rel, result in results.items():
+        if isinstance(result, tuple):
+            # A test that fails by chance, more so on a busy machine, is not the change's fault. So twice more, when all else is done.
+            cmd, after = result
+            for _ in range(2):
+                before, again = run(head, cmd, TESTS_SECONDS, fresh=True), run(tree, cmd, TESTS_SECONDS)
+                if before is None or again is None:
+                    unrun.append(f"{rel}: fails on the candidate (exit {after.rc}), no time was left to repeat it")
+                    break
+                if before.rc or not again.rc:
+                    unrun.append(f"{rel}: unsteady (original exit 0/{before.rc}, candidate exit {after.rc}/{again.rc})")
+                    break
+            else:
+                status = f"timed out after {RUN_SECONDS}s" if again.rc == 124 else f"exits {again.rc}"
+                errors[rel] = f"{rel} ({cmd}): passes on the original and {status} on the candidate:\n{again.tail[-1500:]}"
+                failures.append((rel, again))
+        elif result:
+            unrun.append(f"{rel}: {result}")
+    if late := [rel for rel, result in results.items() if result == ""]:
+        unrun.append(f"not run, the {TESTS_SECONDS}s for all tests were over: {', '.join(late)}")
+    return errors, tuple(failures), tuple(unrun)
 
 
 def _test_sites(root: Path, project: Path, lab: Lab, tree: str, runs: Sequence[tuple[str, Run]]) -> list[tuple[str, int]]:
@@ -1849,6 +1905,7 @@ def run_fast_path(
                 return Report(f"RUN: {operation.run}\nnot measured: {exc}", measured=False, phases=getattr(exc, "failures", ()))
 
         compiled = functools.cache(lab.check)
+        tested_before: dict[str, Run] = {}
 
         def assess(files, *known):
             """Check, gate and measure the scratch checkout against the original."""
@@ -1864,7 +1921,7 @@ def run_fast_path(
             compared = pool.submit(measure, operation, head, tree, timed=stage != "review")
             typed = pool.submit(_compile_errors, root, project, files, compiled, head, tree)
             looked = pages and pool.submit(lambda: opened.result() or pages.view(tree))
-            tested = pool.submit(_existing_test_errors, root, project, head, tree, files, command, compiled, lab.check)
+            tested = pool.submit(_existing_test_errors, root, project, head, tree, files, command, lab.check, tested_before)
             try:
                 gate = quality_gate(tree)
             except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:
