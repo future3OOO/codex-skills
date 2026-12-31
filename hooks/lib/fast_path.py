@@ -205,7 +205,7 @@ class Candidate:
     old: str = ""  # the original's tree with these tests
     test_errors: Mapping[str, str] = field(default_factory=dict)  # existing tests that pass on original and fail here
     test_runs: tuple[tuple[str, Run], ...] = ()  # failing existing test runs, for failure-site extraction
-    slow_tests: tuple[str, ...] = ()  # existing tests that exceeded the 30s limit on the original
+    unrun_tests: tuple[str, ...] = ()  # chosen existing tests that could not verify the change (no runner, >30s, red on original)
 
     @property
     def unproven(self) -> list[str]:
@@ -975,24 +975,34 @@ def _test_command(root: Path, project: Path, tree: str, rel: str, command: str) 
 def _existing_test_errors(
     root: Path, project: Path, head: str, tree: str, files: Sequence[str], command: str, check: Callable[[str, str], Run],
 ) -> tuple[dict[str, str], tuple[tuple[str, Run], ...], tuple[str, ...]]:
-    """Existing tests for changed files that pass on the original and fail on the candidate, plus any >30s timeouts."""
-    targets = [(rel, cmd) for rel in _existing_tests(root, head, tree, files, command) if (cmd := _test_command(root, project, tree, rel, command))]
-    if not targets:
+    """Existing tests for changed files that pass on the original and fail on the candidate, plus any that could not verify it."""
+    chosen = _existing_tests(root, head, tree, files, command)
+    if not chosen:
         return {}, (), ()
     errors: dict[str, str] = {}
     runs_out: list[tuple[str, Run]] = []
-    slow: list[str] = []
+    unrun: list[str] = []
+    targets: list[tuple[str, str]] = []
+    for rel in chosen:
+        if cmd := _test_command(root, project, tree, rel, command):
+            targets.append((rel, cmd))
+        else:
+            unrun.append(f"{rel}: no local test runner")
+    if not targets:
+        return {}, (), tuple(unrun)
     with ThreadPoolExecutor(4) as pool:
         started = [(rel, cmd, [pool.submit(check, version, cmd) for version in (head, tree)]) for rel, cmd in targets]
         for rel, cmd, futures in started:
             orig, cand = (f.result() for f in futures)
             if orig.rc == 124:
-                slow.append(rel)
+                unrun.append(f"{rel}: exceeded 30s on the original")
+            elif orig.rc != 0:
+                unrun.append(f"{rel}: already fails on the original (exit {orig.rc})")
             elif orig.rc == 0 and cand.rc != 0:
                 status = "timed out after 30s" if cand.rc == 124 else f"exits {cand.rc}"
                 errors[rel] = f"{rel} ({cmd}): passes on the original and {status} on the candidate:\n{cand.tail[-1500:]}"
                 runs_out.append((rel, cand))
-    return errors, tuple(runs_out), tuple(slow)
+    return errors, tuple(runs_out), tuple(unrun)
 
 
 def _test_sites(root: Path, project: Path, lab: Lab, tree: str, runs: Sequence[tuple[str, Run]]) -> list[tuple[str, int]]:
@@ -1668,14 +1678,14 @@ def run_fast_path(
             # A test the change adds passes on no original, so the draft's own result counts too.
             failed = check and check.rc and not all(run.rc for run in (original, *(candidate.check for candidate in known)))
             errors = typed.result()
-            test_errors, test_runs, slow_tests = tested.result()
+            test_errors, test_runs, unrun_tests = tested.result()
             added = [text for key, text in errors.items() if known and key not in known[0].errors]  # by the review
             added += [text for key, text in test_errors.items() if known and key not in known[0].test_errors]
             broken = (_syntax_error(root, files, lab, tree) or (f"{command}: exit {check.rc}\n{check.tail}" if failed else "")
                       or "\n".join(added))
             report = compared.result()
             cost = measure(operation, first.tree, tree, profile=False) if known and not broken and not unmeasured else None
-            return Candidate(tree, check, broken, gate, report, cost, tests, proof and proof.result(), errors, old, test_errors, test_runs, slow_tests)
+            return Candidate(tree, check, broken, gate, report, cost, tests, proof and proof.result(), errors, old, test_errors, test_runs, unrun_tests)
 
         try:
             named = _named_command(task, project)
@@ -1912,8 +1922,8 @@ def run_fast_path(
                 findings.append("compiler errors that the original does not have:\n" + "\n".join(best.errors.values())[:3000])
             if best.test_errors:
                 findings.append("existing tests that pass on the original and fail on the result:\n" + "\n\n".join(best.test_errors.values())[:3000])
-            if best.slow_tests:
-                result["slowTests"] = list(best.slow_tests)
+            if best.unrun_tests:
+                result["unrunTests"] = list(best.unrun_tests)
             if best.gate:
                 findings.append(f"quality gate:\n{best.gate[:3000]}")
             there = "\n".join(subprocess.check_output(["git", "-C", str(root), "ls-tree", "-r", "--name-only", tree], text=True) for tree in (head, best.tree))
