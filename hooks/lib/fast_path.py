@@ -810,13 +810,13 @@ def _covered_by_command(command: str, rel: str) -> bool:
     return any(word.removeprefix("./") == rel for word in words)
 
 
-def _existing_tests(root: Path, head: str, tree: str, files: Sequence[str], command: str) -> list[str]:
-    """Existing runnable test files belonging to the changed files, never whole suites or directories."""
+def _existing_tests(root: Path, head: str, tree: str, files: Sequence[str], command: str) -> tuple[list[str], list[str]]:
+    """Existing runnable test files belonging to the changed files, plus notes for any skipped by cap or fanout."""
     head_files = [p for p in subprocess.check_output(["git", "-C", str(root), "ls-tree", "-r", "--name-only", "-z", head], text=True).split("\0") if p]
     tree_set = set(subprocess.check_output(["git", "-C", str(root), "ls-tree", "-r", "--name-only", "-z", tree], text=True).split("\0"))
     existing = {rel: info for rel in head_files if rel in tree_set and (info := _test_stem(rel))}
     if not existing:
-        return []
+        return [], []
     changed = list(dict.fromkeys(rel.removeprefix("./") for rel in files))
     pkg_dirs = {PurePosixPath(rel).parent for rel in head_files if PurePosixPath(rel).name == "package.json"}
 
@@ -826,7 +826,7 @@ def _existing_tests(root: Path, head: str, tree: str, files: Sequence[str], comm
     matched: list[str] = [rel for rel in changed if rel in existing]
     seen = set(matched)
     # Co-located companion tests first, then cross-directory exact-stem companions, then low-fanout direct importers.
-    colocated, cross, importers = [], [], []
+    colocated, cross, importers, skipped = [], [], [], []
     for rel in changed:
         if rel in existing or not (src := _source_stem(rel)):
             continue
@@ -842,7 +842,7 @@ def _existing_tests(root: Path, head: str, tree: str, files: Sequence[str], comm
             elif stem not in _GENERIC_STEMS and len(stem) >= 2 and (allowed is None or pkg_of(t_rel) in allowed):
                 cross.append(t_rel)
                 seen.add(t_rel)
-        if family in ("py", "js") and stem not in _GENERIC_STEMS and len(stem) >= 4:
+        if family in ("py", "js") and stem not in _GENERIC_STEMS and len(stem) >= 2:
             esc = re.sub(r"([.^$*+?()[\]{}|\\])", r"\\\1", PurePosixPath(rel).stem)
             pat = (rf"(^|[[:space:]])(import|from)[[:space:]](.*[^[:alnum:]_])?{esc}([^[:alnum:]_]|$)" if family == "py"
                    else rf"""(from|import|require)[[:space:]]*\(?['"][^'"]*/{esc}(\.[cm]?[jt]sx?)?['"]""")
@@ -858,8 +858,16 @@ def _existing_tests(root: Path, head: str, tree: str, files: Sequence[str], comm
                         if t_rel not in seen:
                             importers.append(t_rel)
                             seen.add(t_rel)
-    ordered = [*matched, *colocated, *cross, *importers]
-    return [rel for rel in ordered if not _covered_by_command(command, rel)][:8]
+                elif len(hits) > 4:
+                    unseen = [t_rel for t_rel in hits if t_rel not in seen]
+                    if unseen:
+                        skipped.append(f"{rel}: {len(unseen)} importing tests not run (fanout > 4)")
+    eligible = [rel for rel in (*matched, *colocated, *cross, *importers) if not _covered_by_command(command, rel)]
+    if len(eligible) > 8:
+        overflow = eligible[8:]
+        tail = ", ".join(overflow[:4]) + ("..." if len(overflow) > 4 else "")
+        skipped.append(f"{len(overflow)} matching tests not run (cap 8): {tail}")
+    return eligible[:8], skipped
 
 
 def _test_command(root: Path, project: Path, tree: str, rel: str, command: str) -> str:
@@ -880,14 +888,24 @@ def _test_command(root: Path, project: Path, tree: str, rel: str, command: str) 
                 base = os.path.basename(words[0])
                 if base.startswith("pytest"):
                     runner = [prog, "-q", "--tb=short"]
-                elif base.startswith("python") and len(words) >= 3 and words[1] == "-m" and words[2] == "pytest":
-                    runner = [prog, "-m", "pytest", "-q", "--tb=short"]
+                elif base.startswith("python") and len(words) >= 3 and words[1] == "-m":
+                    if words[2] == "pytest":
+                        runner = [prog, "-m", "pytest", "-q", "--tb=short"]
+                    elif words[2] == "unittest":
+                        runner = [prog, "-m", "unittest"]
         if not runner:
             for parent in (py_root, *py_root.parents):
                 for venv in (".venv", "venv"):
                     cand = project / parent / venv / "bin" / "pytest"
                     if os.access(cand, os.X_OK):
                         runner = [str(cand), "-q", "--tb=short"]
+                        break
+                    for py_name in ("python3", "python"):
+                        vpy = project / parent / venv / "bin" / py_name
+                        if os.access(vpy, os.X_OK):
+                            runner = [str(vpy), "-m", "unittest"]
+                            break
+                    if runner:
                         break
                 if runner:
                     break
@@ -944,30 +962,29 @@ def _test_command(root: Path, project: Path, tree: str, rel: str, command: str) 
             cmd = [b, "test", sub]
         elif not uses_node_test and ("mocha" in scripts_test or "mocha" in deps) and (m := find_bin("mocha")):
             cmd = [m, sub]
-        elif node := shutil.which("node"):
-            if scripts_test and not re.search(r"[|&;<>()$`\n]", scripts_test):
-                try:
-                    words, assigns = split_assignments(shlex.split(scripts_test))
-                except ValueError:
-                    words, assigns = [], {}
-                if words and "--test" in words:
-                    base = os.path.basename(words[0])
-                    if base == "node":
-                        prefix = [f"{k}={v}" for k, v in assigns.items()]
-                        cmd = [node, *words[1:words.index("--test") + 1], sub]
-                    elif base == "tsx" and (tsx := find_bin("tsx")):
-                        prefix = [f"{k}={v}" for k, v in assigns.items()]
-                        cmd = [tsx, *words[1:words.index("--test") + 1], sub]
-            if not cmd:
-                if low.endswith((".ts", ".tsx", ".mts", ".cts")) and ("tsx" in deps or find_bin("tsx")):
-                    cmd = [node, "--import", "tsx", "--test", sub]
-                elif low.endswith((".js", ".mjs", ".cjs")):
-                    cmd = [node, "--test", sub]
+        if not cmd and scripts_test and not re.search(r"[|&;<>()$`\n]", scripts_test):
+            try:
+                words, assigns = split_assignments(shlex.split(scripts_test))
+            except ValueError:
+                words, assigns = [], {}
+            if words and "--test" in words:
+                base = os.path.basename(words[0])
+                if base == "node" and (node := shutil.which("node")):
+                    prefix = [f"{k}={v}" for k, v in assigns.items()]
+                    cmd = [node, *words[1:words.index("--test") + 1], sub]
+                elif base == "tsx" and (tsx := find_bin("tsx")):
+                    prefix = [f"{k}={v}" for k, v in assigns.items()]
+                    cmd = [tsx, *words[1:words.index("--test") + 1], sub]
         if not cmd and not uses_node_test:
             if v := find_bin("vitest"):
                 cmd = [v, "run", sub]
             elif j := find_bin("jest"):
                 cmd = [j, "--runTestsByPath", sub]
+        if not cmd and (node := shutil.which("node")):
+            if low.endswith((".ts", ".tsx", ".mts", ".cts")) and ("tsx" in deps or find_bin("tsx")):
+                cmd = [node, "--import", "tsx", "--test", sub]
+            elif low.endswith((".js", ".mjs", ".cjs")):
+                cmd = [node, "--test", sub]
         return shlex.join([*prefix, "env", "-C", str(pkg), *cmd]) if cmd else ""
     return ""
 
@@ -976,12 +993,12 @@ def _existing_test_errors(
     root: Path, project: Path, head: str, tree: str, files: Sequence[str], command: str, check: Callable[[str, str], Run],
 ) -> tuple[dict[str, str], tuple[tuple[str, Run], ...], tuple[str, ...]]:
     """Existing tests for changed files that pass on the original and fail on the candidate, plus any that could not verify it."""
-    chosen = _existing_tests(root, head, tree, files, command)
-    if not chosen:
+    chosen, skipped = _existing_tests(root, head, tree, files, command)
+    if not chosen and not skipped:
         return {}, (), ()
     errors: dict[str, str] = {}
     runs_out: list[tuple[str, Run]] = []
-    unrun: list[str] = []
+    unrun: list[str] = list(skipped)
     targets: list[tuple[str, str]] = []
     for rel in chosen:
         if cmd := _test_command(root, project, tree, rel, command):
