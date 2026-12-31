@@ -883,6 +883,11 @@ def _test_command(root: Path, project: Path, tree: str, rel: str, command: str) 
                 words, _ = env_command(split_assignments(shlex.split(command))[0])
             except ValueError:
                 words = []
+            while len(words) >= 3 and words[0] == "-C":
+                try:
+                    words, _ = env_command(split_assignments(words[2:])[0])
+                except ValueError:
+                    words = []
             if words:
                 prog = str(project / words[0]) if "/" in words[0] else words[0]
                 base = os.path.basename(words[0])
@@ -990,7 +995,8 @@ def _test_command(root: Path, project: Path, tree: str, rel: str, command: str) 
 
 
 def _existing_test_errors(
-    root: Path, project: Path, head: str, tree: str, files: Sequence[str], command: str, check: Callable[[str, str], Run],
+    root: Path, project: Path, head: str, tree: str, files: Sequence[str], command: str,
+    check: Callable[[str, str], Run], recheck: Callable[[str, str], Run] | None = None,
 ) -> tuple[dict[str, str], tuple[tuple[str, Run], ...], tuple[str, ...]]:
     """Existing tests for changed files that pass on the original and fail on the candidate, plus any that could not verify it."""
     chosen, skipped = _existing_tests(root, head, tree, files, command)
@@ -1009,6 +1015,7 @@ def _existing_test_errors(
         return {}, (), tuple(unrun)
     with ThreadPoolExecutor(4) as pool:
         started = [(rel, cmd, [pool.submit(check, version, cmd) for version in (head, tree)]) for rel, cmd in targets]
+        suspect: list[tuple[str, str, Run]] = []
         for rel, cmd, futures in started:
             orig, cand = (f.result() for f in futures)
             if orig.rc == 124:
@@ -1016,9 +1023,18 @@ def _existing_test_errors(
             elif orig.rc != 0:
                 unrun.append(f"{rel}: already fails on the original (exit {orig.rc})")
             elif orig.rc == 0 and cand.rc != 0:
-                status = "timed out after 30s" if cand.rc == 124 else f"exits {cand.rc}"
-                errors[rel] = f"{rel} ({cmd}): passes on the original and {status} on the candidate:\n{cand.tail[-1500:]}"
-                runs_out.append((rel, cand))
+                suspect.append((rel, cmd, cand))
+        if suspect:
+            confirm = recheck or check
+            restarted = [(rel, cmd, cand, [pool.submit(confirm, version, cmd) for version in (head, tree)]) for rel, cmd, cand in suspect]
+            for rel, cmd, cand, futures in restarted:
+                orig2, cand2 = (f.result() for f in futures)
+                if orig2.rc == 0 and cand2.rc != 0:
+                    status = "timed out after 30s" if cand2.rc == 124 else f"exits {cand2.rc}"
+                    errors[rel] = f"{rel} ({cmd}): passes on the original and {status} on the candidate:\n{cand2.tail[-1500:]}"
+                    runs_out.append((rel, cand2))
+                else:
+                    unrun.append(f"{rel}: unsteady (original exit 0/{orig2.rc}, candidate exit {cand.rc}/{cand2.rc})")
     return errors, tuple(runs_out), tuple(unrun)
 
 
@@ -1686,7 +1702,7 @@ def run_fast_path(
             checked = pool.submit(lab.check, tree, command, trace=bool(tests)) if command else None
             compared = pool.submit(measure, operation, head, tree, timed=stage != "review")
             typed = pool.submit(_compile_errors, root, project, files, compiled, head, tree)
-            tested = pool.submit(_existing_test_errors, root, project, head, tree, files, command, compiled)
+            tested = pool.submit(_existing_test_errors, root, project, head, tree, files, command, compiled, lab.check)
             try:
                 gate = quality_gate(tree)
             except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:
