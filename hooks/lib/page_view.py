@@ -110,7 +110,8 @@ class _Browser:
                 found.append(details.get("exception", {}).get("description") or details["text"])
             elif event.get("method") == "Runtime.consoleAPICalled" and params["type"] == "error":
                 found.append(" ".join(str(part.get("value", part.get("description", ""))) for part in params["args"]))
-            elif event.get("method") == "Log.entryAdded" and params["entry"]["level"] == "error":
+            elif (event.get("method") == "Log.entryAdded" and params["entry"]["level"] == "error"
+                  and "ERR_INTERNET_DISCONNECTED" not in params["entry"]["text"]):  # there is no network here
                 found.append(f"{params['entry']['text']} {params['entry'].get('url', '')}")
         return found
 
