@@ -439,6 +439,8 @@ def _try_begin_fast(identity: RepoIdentity, args: argparse.Namespace, intent: st
                                "and pass on the result. Edit nothing for them unless an output there shows a wrong result.")
         if result.get("unmet"):
             result["next"] += "\nIn your final reply, state the notes in `unmet` as requirements the change may not meet; edit nothing for them."
+        if result.get("slowTests"):
+            result["next"] += "\nIn your final reply, name the existing tests in `slowTests`: they exceeded the 30s limit and were not run."
     return result
 
 

@@ -52,6 +52,13 @@ _EXCLUDED_DIRS = frozenset({
     "vendor", "node_modules", "__pycache__", "target", "dist", "build",
     "third_party", "testdata", "fixtures",
 })
+_TEST_SUPPORT_DIRS = frozenset({"__fixtures__", "__mocks__", "__snapshots__", "fixture", "fixtures", "snapshots"})
+_GENERIC_STEMS = frozenset({
+    "index", "main", "init", "__init__", "app", "mod", "lib", "types",
+    "utils", "helpers", "common", "config", "constants", "server", "client", "test", "tests", "setup",
+})
+_TEST_FILTER_FLAGS = frozenset({"-k", "-t", "-g", "-m", "-run", "--grep", "--test-name-pattern", "--filter"})
+_TEST_FILTER_PREFIXES = tuple(f"{flag}=" for flag in _TEST_FILTER_FLAGS)
 _TASK_TOKEN_RE = re.compile(r"[A-Za-z0-9_./-]{3,}")
 _FILE_NAME_RE = re.compile(r"(?:\./)*([\w.@-]+(?:/[\w.@-]+)*\.\w+)")
 _DIFF_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -196,6 +203,9 @@ class Candidate:
     proof: Run | None = None  # the check on the original with these tests, which has to fail
     errors: Mapping[tuple[str, str], str] = field(default_factory=dict)  # of the compiler, that the original has not
     old: str = ""  # the original's tree with these tests
+    test_errors: Mapping[str, str] = field(default_factory=dict)  # existing tests that pass on original and fail here
+    test_runs: tuple[tuple[str, Run], ...] = ()  # failing existing test runs, for failure-site extraction
+    slow_tests: tuple[str, ...] = ()  # existing tests that exceeded the 30s limit on the original
 
     @property
     def unproven(self) -> list[str]:
@@ -751,6 +761,253 @@ def _error_sites(root: Path, errors: Iterable[str]) -> list[tuple[str, int]]:
                 used = re.compile(rf"\b(?:{'|'.join(names)})\b").search
                 lines = (root / match[1]).read_text(encoding="utf-8", errors="replace").splitlines()
                 sites += [(match[1], number) for number, line in enumerate(lines, 1) if used(line)][:12]
+    return sites
+
+
+def _test_stem(rel: str) -> tuple[str, str] | None:
+    """The language family and subject stem of a runnable test file, or None."""
+    if _is_excluded_path(rel):
+        return None
+    parts = PurePosixPath(rel).parts
+    if any(part.lower() in _TEST_SUPPORT_DIRS for part in parts[:-1]):
+        return None
+    low = parts[-1].lower()
+    if low.endswith(".py") and low != "conftest.py":
+        if low.startswith("test_") and len(low) > 8:
+            return "py", low[5:-3]
+        if low.endswith("_test.py") and len(low) > 8:
+            return "py", low[:-8]
+        return None
+    if match := re.match(r"^(.+)\.(?:test|spec)\.[cm]?[jt]sx?$", low):
+        return "js", match[1]
+    if low.endswith("_test.go") and len(low) > 8:
+        return "go", low[:-8]
+    return None
+
+
+def _source_stem(rel: str) -> tuple[str, str] | None:
+    """The language family and stem of a source file, or None."""
+    low = rel.lower()
+    if low.endswith(".py"):
+        return "py", PurePosixPath(rel).stem.lower()
+    if re.search(r"\.[cm]?[jt]sx?$", low) and not low.endswith(".d.ts"):
+        return "js", PurePosixPath(rel).stem.lower()
+    if low.endswith(".go"):
+        return "go", PurePosixPath(rel).stem.lower()
+    return None
+
+
+def _covered_by_command(command: str, rel: str) -> bool:
+    """Whether a check command already runs this whole test file unfiltered."""
+    if not command:
+        return False
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    if any(word in _TEST_FILTER_FLAGS or word.startswith(_TEST_FILTER_PREFIXES) for word in words):
+        return False
+    return any(word.removeprefix("./") == rel for word in words)
+
+
+def _existing_tests(root: Path, head: str, tree: str, files: Sequence[str], command: str) -> list[str]:
+    """Existing runnable test files belonging to the changed files, never whole suites or directories."""
+    head_files = [p for p in subprocess.check_output(["git", "-C", str(root), "ls-tree", "-r", "--name-only", "-z", head], text=True).split("\0") if p]
+    tree_set = set(subprocess.check_output(["git", "-C", str(root), "ls-tree", "-r", "--name-only", "-z", tree], text=True).split("\0"))
+    existing = {rel: info for rel in head_files if rel in tree_set and (info := _test_stem(rel))}
+    if not existing:
+        return []
+    changed = list(dict.fromkeys(rel.removeprefix("./") for rel in files))
+    pkg_dirs = {PurePosixPath(rel).parent for rel in head_files if PurePosixPath(rel).name == "package.json"}
+
+    def pkg_of(rel: str) -> PurePosixPath:
+        return next((parent for parent in PurePosixPath(rel).parents if parent in pkg_dirs), PurePosixPath("."))
+
+    matched: list[str] = [rel for rel in changed if rel in existing]
+    seen = set(matched)
+    # Co-located companion tests first, then cross-directory exact-stem companions, then low-fanout direct importers.
+    colocated, cross, importers = [], [], []
+    for rel in changed:
+        if rel in existing or not (src := _source_stem(rel)):
+            continue
+        family, stem = src
+        src_dir = PurePosixPath(rel).parent
+        allowed = ({pkg_of(rel)} | _dependents(root, [PurePosixPath(rel)])) if family == "js" and pkg_dirs else None
+        for t_rel, (t_fam, t_stem) in existing.items():
+            if t_rel in seen or t_fam != family or t_stem != stem:
+                continue
+            if PurePosixPath(t_rel).parent in (src_dir, src_dir / "__tests__"):
+                colocated.append(t_rel)
+                seen.add(t_rel)
+            elif stem not in _GENERIC_STEMS and len(stem) >= 2 and (allowed is None or pkg_of(t_rel) in allowed):
+                cross.append(t_rel)
+                seen.add(t_rel)
+        if family in ("py", "js") and stem not in _GENERIC_STEMS and len(stem) >= 4:
+            esc = re.sub(r"([.^$*+?()[\]{}|\\])", r"\\\1", PurePosixPath(rel).stem)
+            pat = (rf"(^|[[:space:]])(import|from)[[:space:]](.*[^[:alnum:]_])?{esc}([^[:alnum:]_]|$)" if family == "py"
+                   else rf"""(from|import|require)[[:space:]]*\(?['"][^'"]*/{esc}(\.[cm]?[jt]sx?)?['"]""")
+            proc = subprocess.run(["git", "-C", str(root), "grep", "-l", "-z", "-E", pat, head], capture_output=True)
+            if proc.returncode == 0:
+                hits = []
+                for entry in proc.stdout.decode("utf-8", "replace").split("\0"):
+                    t_rel = entry.partition(":")[2]
+                    if t_rel in existing and existing[t_rel][0] == family and (allowed is None or pkg_of(t_rel) in allowed):
+                        hits.append(t_rel)
+                if 0 < len(hits) <= 4:
+                    for t_rel in hits:
+                        if t_rel not in seen:
+                            importers.append(t_rel)
+                            seen.add(t_rel)
+    ordered = [*matched, *colocated, *cross, *importers]
+    return [rel for rel in ordered if not _covered_by_command(command, rel)][:8]
+
+
+def _test_command(root: Path, project: Path, tree: str, rel: str, command: str) -> str:
+    """A single-file test command for an existing test file, or empty if no local runner is known."""
+    path = PurePosixPath(rel)
+    low = rel.lower()
+    if low.endswith(".py"):
+        py_root = next((p for p in path.parents if any((root / p / m).is_file() for m in ("pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini"))), PurePosixPath("."))
+        sub = str(path.relative_to(py_root))
+        runner: list[str] = []
+        if command:
+            try:
+                words, _ = env_command(split_assignments(shlex.split(command))[0])
+            except ValueError:
+                words = []
+            if words:
+                prog = str(project / words[0]) if "/" in words[0] else words[0]
+                base = os.path.basename(words[0])
+                if base.startswith("pytest"):
+                    runner = [prog, "-q", "--tb=short"]
+                elif base.startswith("python") and len(words) >= 3 and words[1] == "-m" and words[2] == "pytest":
+                    runner = [prog, "-m", "pytest", "-q", "--tb=short"]
+        if not runner:
+            for parent in (py_root, *py_root.parents):
+                for venv in (".venv", "venv"):
+                    cand = project / parent / venv / "bin" / "pytest"
+                    if os.access(cand, os.X_OK):
+                        runner = [str(cand), "-q", "--tb=short"]
+                        break
+                if runner:
+                    break
+        if not runner and (pytest_bin := shutil.which("pytest")):
+            runner = [pytest_bin, "-q", "--tb=short"]
+        if not runner and (py := shutil.which("python3")):
+            runner = [py, "-m", "unittest"]
+        return shlex.join(["env", "-C", str(py_root), *runner, sub]) if runner else ""
+    if low.endswith("_test.go"):
+        if not (go_bin := shutil.which("go")):
+            return ""
+        blob = subprocess.run(["git", "-C", str(root), "show", f"{tree}:{rel}"], capture_output=True)
+        if blob.returncode:
+            return ""
+        src = blob.stdout.decode("utf-8", "replace")
+        tests = list(dict.fromkeys(re.findall(r"(?m)^func\s+(Test\w+)\s*\(", src)))
+        if not tests:
+            return ""
+        mod = next((p for p in path.parents if (root / p / "go.mod").is_file()), PurePosixPath("."))
+        pkg_dir = path.parent.relative_to(mod)
+        target = "./" if str(pkg_dir) == "." else f"./{pkg_dir}"
+        return shlex.join(["env", "-C", str(mod), go_bin, "test", "-count=1", "-run", f"^({'|'.join(tests)})$", target])
+    if re.search(r"\.(?:test|spec)\.[cm]?[jt]sx?$", low):
+        pkg = next((p for p in path.parents if (root / p / "package.json").is_file()), PurePosixPath("."))
+        sub = str(path.relative_to(pkg))
+        scripts_test, deps = "", set()
+        try:
+            data = json.loads((root / pkg / "package.json").read_bytes())
+            if isinstance(data, dict):
+                scripts = data.get("scripts")
+                scripts_test = str(scripts.get("test") or "") if isinstance(scripts, dict) else ""
+                for kind in ("dependencies", "devDependencies"):
+                    if isinstance(mapping := data.get(kind), dict):
+                        deps.update(mapping)
+        except (OSError, ValueError):
+            pass
+
+        def find_bin(name: str) -> str | None:
+            for parent in (pkg, *pkg.parents):
+                cand = project / parent / "node_modules" / ".bin" / name
+                if os.access(cand, os.X_OK):
+                    return str(cand)
+            return None
+
+        prefix: list[str] = []
+        cmd: list[str] = []
+        blob = subprocess.run(["git", "-C", str(root), "show", f"{tree}:{rel}"], capture_output=True)
+        uses_node_test = not blob.returncode and bool(re.search(rb"""['"]node:test['"]""", blob.stdout[:4096]))
+        if not uses_node_test and ("vitest" in scripts_test or "vitest" in deps) and (v := find_bin("vitest")):
+            cmd = [v, "run", sub]
+        elif not uses_node_test and ("jest" in scripts_test or "jest" in deps) and (j := find_bin("jest")):
+            cmd = [j, "--runTestsByPath", sub]
+        elif not uses_node_test and "bun test" in scripts_test and (b := shutil.which("bun")):
+            cmd = [b, "test", sub]
+        elif not uses_node_test and ("mocha" in scripts_test or "mocha" in deps) and (m := find_bin("mocha")):
+            cmd = [m, sub]
+        elif node := shutil.which("node"):
+            if scripts_test and not re.search(r"[|&;<>()$`\n]", scripts_test):
+                try:
+                    words, assigns = split_assignments(shlex.split(scripts_test))
+                except ValueError:
+                    words, assigns = [], {}
+                if words and "--test" in words:
+                    base = os.path.basename(words[0])
+                    if base == "node":
+                        prefix = [f"{k}={v}" for k, v in assigns.items()]
+                        cmd = [node, *words[1:words.index("--test") + 1], sub]
+                    elif base == "tsx" and (tsx := find_bin("tsx")):
+                        prefix = [f"{k}={v}" for k, v in assigns.items()]
+                        cmd = [tsx, *words[1:words.index("--test") + 1], sub]
+            if not cmd:
+                if low.endswith((".ts", ".tsx", ".mts", ".cts")) and ("tsx" in deps or find_bin("tsx")):
+                    cmd = [node, "--import", "tsx", "--test", sub]
+                elif low.endswith((".js", ".mjs", ".cjs")):
+                    cmd = [node, "--test", sub]
+        if not cmd and not uses_node_test:
+            if v := find_bin("vitest"):
+                cmd = [v, "run", sub]
+            elif j := find_bin("jest"):
+                cmd = [j, "--runTestsByPath", sub]
+        return shlex.join([*prefix, "env", "-C", str(pkg), *cmd]) if cmd else ""
+    return ""
+
+
+def _existing_test_errors(
+    root: Path, project: Path, head: str, tree: str, files: Sequence[str], command: str, check: Callable[[str, str], Run],
+) -> tuple[dict[str, str], tuple[tuple[str, Run], ...], tuple[str, ...]]:
+    """Existing tests for changed files that pass on the original and fail on the candidate, plus any >30s timeouts."""
+    targets = [(rel, cmd) for rel in _existing_tests(root, head, tree, files, command) if (cmd := _test_command(root, project, tree, rel, command))]
+    if not targets:
+        return {}, (), ()
+    errors: dict[str, str] = {}
+    runs_out: list[tuple[str, Run]] = []
+    slow: list[str] = []
+    with ThreadPoolExecutor(4) as pool:
+        started = [(rel, cmd, [pool.submit(check, version, cmd) for version in (head, tree)]) for rel, cmd in targets]
+        for rel, cmd, futures in started:
+            orig, cand = (f.result() for f in futures)
+            if orig.rc == 124:
+                slow.append(rel)
+            elif orig.rc == 0 and cand.rc != 0:
+                status = "timed out after 30s" if cand.rc == 124 else f"exits {cand.rc}"
+                errors[rel] = f"{rel} ({cmd}): passes on the original and {status} on the candidate:\n{cand.tail[-1500:]}"
+                runs_out.append((rel, cand))
+    return errors, tuple(runs_out), tuple(slow)
+
+
+def _test_sites(root: Path, project: Path, lab: Lab, tree: str, runs: Sequence[tuple[str, Run]]) -> list[tuple[str, int]]:
+    """Source locations mentioned in failing existing-test output, falling back to the test file itself."""
+    sites: list[tuple[str, int]] = []
+    for rel, run in runs:
+        found = _check_sites(project, lab, tree, run)
+        if not found:
+            text = (run.out + b"\n" + run.err).decode("utf-8", "replace")
+            base = re.escape(PurePosixPath(rel).name)
+            if match := re.search(rf'\b{base}(?:", line |:)(\d+)\b', text):
+                found = [(rel, int(match[1]))]
+            elif (root / rel).is_file():
+                found = [(rel, 1)]
+        sites.extend(found)
     return sites
 
 
@@ -1402,6 +1659,7 @@ def run_fast_path(
             checked = pool.submit(lab.check, tree, command, trace=bool(tests)) if command else None
             compared = pool.submit(measure, operation, head, tree, timed=stage != "review")
             typed = pool.submit(_compile_errors, root, project, files, compiled, head, tree)
+            tested = pool.submit(_existing_test_errors, root, project, head, tree, files, command, compiled)
             try:
                 gate = quality_gate(tree)
             except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:
@@ -1410,12 +1668,14 @@ def run_fast_path(
             # A test the change adds passes on no original, so the draft's own result counts too.
             failed = check and check.rc and not all(run.rc for run in (original, *(candidate.check for candidate in known)))
             errors = typed.result()
+            test_errors, test_runs, slow_tests = tested.result()
             added = [text for key, text in errors.items() if known and key not in known[0].errors]  # by the review
+            added += [text for key, text in test_errors.items() if known and key not in known[0].test_errors]
             broken = (_syntax_error(root, files, lab, tree) or (f"{command}: exit {check.rc}\n{check.tail}" if failed else "")
                       or "\n".join(added))
             report = compared.result()
             cost = measure(operation, first.tree, tree, profile=False) if known and not broken and not unmeasured else None
-            return Candidate(tree, check, broken, gate, report, cost, tests, proof and proof.result(), errors, old)
+            return Candidate(tree, check, broken, gate, report, cost, tests, proof and proof.result(), errors, old, test_errors, test_runs, slow_tests)
 
         try:
             named = _named_command(task, project)
@@ -1503,6 +1763,8 @@ def run_fast_path(
             gate = f"=== QUALITY GATE FINDINGS ===\n{first.gate}\n\n" if first.gate else ""
             if first.errors:
                 gate += "=== COMPILER ERRORS THAT ONLY THE CANDIDATE HAS ===\n" + "\n".join(first.errors.values()) + "\n\n"
+            if first.test_errors:
+                gate += "=== EXISTING TESTS THAT PASS ON THE ORIGINAL AND FAIL ON THE CANDIDATE ===\n" + "\n\n".join(first.test_errors.values()) + "\n\n"
             if first.unproven:
                 gate += ("=== CHANGED TESTS THAT THE CHECK DOES NOT PROVE ===\n" + "\n".join(first.unproven) + "\nAlso reply, after CLEAN too, "
                          "`CHECK: command`, one that runs exactly these tests. It must fail on the original code and pass on the candidate.\n\n")
@@ -1522,7 +1784,8 @@ def run_fast_path(
                          + "\nAdd it with your edits, or reply with its `OPEN` line again.\n\n")
             context = build_review_context(root, files, covered=spans)
             # The place of an error is shown whatever the draft's own size left of the budget.
-            context += _hotspot_source(root, _error_sites(root, first.errors.values()), 300 + sum(last - start + 1 for _, start, last in spans), spans)
+            error_sites = [*_error_sites(root, first.errors.values()), *_test_sites(root, project, lab, first.tree, first.test_runs)]
+            context += _hotspot_source(root, error_sites, 300 + sum(last - start + 1 for _, start, last in spans), spans)
             sites = _repository_sites(root, first.report)
             if first.check and first.check.rc and not original.rc:
                 sites[:0] = _check_sites(project, lab, first.tree, first.check)
@@ -1587,7 +1850,8 @@ def run_fast_path(
                             )
                         draft_again()
                         added = _error_sites(root, (text for key, text in second.errors.items() if key not in first.errors))
-                        question += _hotspot_source(root, added, 300 + sum(last - start + 1 for _, start, last in spans), spans)
+                        added_runs = [(rel, run) for rel, run in second.test_runs if rel not in first.test_errors]
+                        question += _hotspot_source(root, [*added, *_test_sites(root, project, lab, second.tree, added_runs)], 300 + sum(last - start + 1 for _, start, last in spans), spans)
                         shown.update(_shown_files(root, spans))
                         prior_calls = len(calls)
                         unused = "the review's answer to the engine's question was not used: "
@@ -1632,9 +1896,24 @@ def run_fast_path(
                 # Failing on both may only mean that it cannot run here, without a network or a header. The reader sees why.
                 unproven = [] if before.rc and not after.rc else [
                     *unproven, f"{test_check[0]} exits {before.rc} with them on the original and {after.rc} on the result:\n{after.tail[-1500:]}"]
+            if unproven and not test_check and best.old not in (head, best.tree):
+                to_prove = [(rel, cmd) for rel in unproven if (cmd := _test_command(root, project, best.tree, rel, command))]
+                if to_prove:
+                    proven: set[str] = set()
+                    with ThreadPoolExecutor(4) as proof_pool:
+                        proof_runs = [(rel, [proof_pool.submit(compiled, version, cmd) for version in (best.old, best.tree)]) for rel, cmd in to_prove]
+                        for rel, futures in proof_runs:
+                            before, after = (f.result() for f in futures)
+                            if before.rc not in (0, 124, 126, 127) and after.rc == 0:
+                                proven.add(rel)
+                    unproven = [rel for rel in unproven if rel not in proven]
             result["unproven"] = unproven
             if best.errors:
                 findings.append("compiler errors that the original does not have:\n" + "\n".join(best.errors.values())[:3000])
+            if best.test_errors:
+                findings.append("existing tests that pass on the original and fail on the result:\n" + "\n\n".join(best.test_errors.values())[:3000])
+            if best.slow_tests:
+                result["slowTests"] = list(best.slow_tests)
             if best.gate:
                 findings.append(f"quality gate:\n{best.gate[:3000]}")
             there = "\n".join(subprocess.check_output(["git", "-C", str(root), "ls-tree", "-r", "--name-only", tree], text=True) for tree in (head, best.tree))
