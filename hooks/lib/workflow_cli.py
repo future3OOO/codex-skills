@@ -441,6 +441,8 @@ def _try_begin_fast(identity: RepoIdentity, args: argparse.Namespace, intent: st
             result["next"] += "\nIn your final reply, say that nobody has looked at the changed pages, and why: `unseen`."
         if result.get("unmet"):
             result["next"] += "\nIn your final reply, state the notes in `unmet` as requirements the change may not meet; edit nothing for them."
+        if result.get("unrunTests"):
+            result["next"] += "\nIn your final reply, name the existing tests in `unrunTests` and why they did not verify the change."
     return result
 
 
