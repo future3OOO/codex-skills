@@ -896,30 +896,47 @@ def _operation_text(operation: Operation | None) -> str:
 class Pages:
     """The changed pages of any tree, opened by one program whose author sees only the original."""
 
-    def __init__(self, write: Callable[[str], Operation | None], look: Callable[[Operation, str], View]):
-        self.write, self.look, self.program, self.views = write, look, None, {}
+    def __init__(self, write: Callable[[str], Reply | None], look: Callable[[Operation, str], View]):
+        self.write, self.look, self.program, self.views, self.doubt = write, look, None, {}, ""
 
     def view(self, tree: str) -> View:
         if tree not in self.views:
             self.views[tree] = self.look(self.program, tree) if self.program else View(failed="no program opens them")
         return self.views[tree]
 
-    def open(self, turns: int, *trees: str, prompt: str = "") -> None:
-        """Have the program written, or corrected where a tree's pages do not open or one tree has two looks."""
-        for _ in range(turns):
-            trouble = next(filter(None, (self.view(tree).failed for tree in trees)), "")
-            if prompt and self.program and not trouble:
-                again = self.look(self.program, trees[0])
-                trouble = again.failed or "".join(
-                    f"The same code gave two different pictures of {page}. Wait for what the page still does.\n"
-                    for page, picture in self.view(trees[0]).pictures.items() if changes(picture, again.pictures[page]))
-            if self.program and not trouble:
-                break
-            program = self.write(f"{trouble[-3000:]}\nReturn only the corrected whole program, BUILD if needed and RUN. It must run "
-                                 "on the original and on the change.\n" if self.program else prompt)
-            if not program:
-                break
-            self.program, self.views = program, {}
+    def _doubt(self, original: str) -> str:
+        """Why the pages, as they are on the original, are not what a user sees."""
+        first, again = self.view(original), self.look(self.program, original)
+        if first.failed or again.failed:
+            return first.failed or again.failed
+        return "".join(
+            [f"The same code gave two different pictures of {page}. Wait for what the page still does.\n"
+             for page, picture in first.pictures.items() if changes(picture, again.pictures[page])]
+            + [f"On the original, {page} reports: {message}\n" for page, messages in first.said.items() for message in messages])
+
+    def write_for(self, original: str, prompt: str) -> None:
+        """Have the program written, and corrected once if the original's pages are in doubt."""
+        reply = self.write(prompt)
+        if not reply or not reply.operation:
+            return
+        self.program = reply.operation
+        self.doubt = self._doubt(original)
+        if self.doubt:
+            reply = self.write(f"{self.doubt[-3000:]}\nReturn only the corrected whole program, BUILD if needed and RUN. It must run on the "
+                               "original and on the change. If the app itself behaves like this for its users, reply only `OPEN: why`.\n")
+            if reply and reply.operation:
+                self.program, self.views = reply.operation, {}
+                self.doubt = self._doubt(original)
+            elif reply and "OPEN" in reply.notes and not self.view(original).failed:
+                self.doubt = ""
+
+    def correct_for(self, tree: str) -> None:
+        """Ask once more if the pages open on the original only."""
+        if failed := self.view(tree).failed:
+            reply = self.write(f"{failed[-3000:]}\nThis is the change, the original runs. Return only the corrected whole program, BUILD if "
+                               "needed and RUN. It must run on both.\n")
+            if reply and reply.operation:
+                self.program, self.views = reply.operation, {}
 
 
 def _browser_starts(root: Path, files: Iterable[str]) -> str:
@@ -1632,13 +1649,13 @@ def run_fast_path(
 
                 def program(question):
                     try:
-                        return ask(author, "pages", f"call2p{len(asked) or ''}", question, log=asked).operation
+                        return ask(author, "pages", f"call2p{len(asked) or ''}", question, log=asked)
                     except FastPathError:
                         return None
 
                 pages = Pages(program, lambda operation, tree: lab.look(
                     replace(operation, environment=original.environment if original else {}), tree, browser))
-                opened = pool.submit(pages.open, 2, head, prompt=(
+                opened = pool.submit(pages.write_for, head, (
                     f"{task_section}{_PAGES_DIRECTIVE}{facts}{_check_text(project, command, original, recipe=True)}"
                     f"=== SOURCE EXCERPTS ===\n{excerpts}{_browser_starts(root, (rel for rel, _, _ in spans))}"))
 
@@ -1684,9 +1701,12 @@ def run_fast_path(
             if pages:
                 if not pages.view(head).failed:
                     if not first.errors:  # else the review repairs those first
-                        pages.open(1, head, first.tree)
+                        pages.correct_for(first.tree)
                     looks = _pictures(pages.view(head), pages.view(first.tree), work / "call3", "original", "candidate")
-                    gate += _PICTURES.format(looks or "The original and the candidate look the same.\n") + _style_rules(root, files, spans)
+                    looks = looks or "The original and the candidate look the same.\n"
+                    if pages.doubt:
+                        looks = f"They may not show what a user sees:\n{pages.doubt[:1500]}{looks}"
+                    gate += _PICTURES.format(looks) + _style_rules(root, files, spans)
             sites = _repository_sites(root, first.report)
             if first.check and first.check.rc and not original.rc:
                 sites[:0] = _check_sites(project, lab, first.tree, first.check)
@@ -1808,8 +1828,9 @@ def run_fast_path(
                     *unproven, f"{test_check[0]} exits {before.rc} with them on the original and {after.rc} on the result:\n{after.tail[-1500:]}"]
             result["unproven"] = unproven
             if pages:
-                result["unseen"] = pages.view(best.tree).failed[-1500:]
-                if result["unseen"] and not pages.view(head).failed:
+                failed = pages.view(best.tree).failed
+                result["unseen"] = (failed or pages.doubt)[-1500:]
+                if failed and not pages.view(head).failed:
                     findings.append(f"the changed pages open on the original and not on the result:\n{result['unseen']}")
             if best.errors:
                 findings.append("compiler errors that the original does not have:\n" + "\n".join(best.errors.values())[:3000])

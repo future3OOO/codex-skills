@@ -178,9 +178,10 @@ def main(program: str, *command: str) -> None:
     if failed := subprocess.run(["env", *command], stdout=sys.stderr).returncode:
         raise SystemExit(failed)
     site, pictures = Path("/tmp/pages"), Path("/tmp/.pictures")
-    pages = sorted(site.glob("*.html"))[:PAGES]
-    if not pages:
-        raise SystemExit("the command left no .html file in /tmp/pages")
+    pages = sorted(site.glob("*.html"))
+    if not 0 < len(pages) <= PAGES:
+        raise SystemExit(f"the command has to leave one to {PAGES} .html files in /tmp/pages and left {len(pages)}: "
+                         + ", ".join(page.name for page in pages[:20]))
     pictures.mkdir()
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_Site, directory=str(site)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
