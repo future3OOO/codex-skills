@@ -136,6 +136,8 @@ def rows(picture: bytes) -> list[bytes]:
             row = above.to_bytes(size, "big")
         elif raw[start]:
             raise ValueError(f"a picture has the unknown filter {raw[start]}")
+        else:
+            above = int.from_bytes(row, "big")
         if form[1] == 2:  # without the byte for transparency
             row, solid = bytearray(b"\xff") * (width * 4), row
             for color in range(3):
@@ -172,7 +174,10 @@ def _visible(old: list[bytes], new: list[bytes]) -> bool:
 
 def changes(before: bytes, after: bytes) -> list[tuple[int, int, bytes, bytes]]:
     """Where two pictures of a page differ: from which row to which, and a picture of the start of it in each."""
-    old, new = rows(before), rows(after)
+    try:
+        old, new = rows(before), rows(after)
+    except (ValueError, zlib.error):  # not as this browser writes them, so both are shown whole
+        return [(0, 0, before, after)] if before != after else []
     parts: list[list[int]] = []
     for a, b, c, d in _different(old, new):
         if parts and a - parts[-1][1] < 2 * AROUND:

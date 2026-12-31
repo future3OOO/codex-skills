@@ -909,34 +909,38 @@ class Pages:
         first, again = self.view(original), self.look(self.program, original)
         if first.failed or again.failed:
             return first.failed or again.failed
+        if first.pictures.keys() != again.pictures.keys():
+            return f"The same code left {', '.join(first.pictures)} and then {', '.join(again.pictures)}. Give the files fixed names.\n"
         return "".join(
             [f"The same code gave two different pictures of {page}. Wait for what the page still does.\n"
              for page, picture in first.pictures.items() if page not in (*first.moving, *again.moving) and changes(picture, again.pictures[page])]
             + [f"On the original, {page} reports: {message}\n" for page, messages in first.said.items() for message in messages])
 
-    def write_for(self, original: str, prompt: str) -> None:
-        """Have the program written, and corrected once if the original's pages are in doubt."""
-        reply = self.write(prompt)
+    def _take(self, reply: Reply | None, original: str) -> None:
+        """Use a program, unless the original's pages open with the one before and not with this one."""
         if not reply or not reply.operation:
             return
-        self.program = reply.operation
+        before = self.program and not self.view(original).failed and (self.program, self.views, self.doubt)
+        self.program, self.views = reply.operation, {}
         self.doubt = self._doubt(original)
+        if before and self.view(original).failed:
+            self.program, self.views, self.doubt = before
+
+    def write_for(self, original: str, prompt: str) -> None:
+        """Have the program written, and corrected once if the original's pages are in doubt."""
+        self._take(self.write(prompt), original)
         if self.doubt:
             reply = self.write(f"{self.doubt[-3000:]}\nReturn only the corrected whole program, BUILD if needed and RUN. It must run on the "
                                "original and on the change. If the app itself behaves like this for its users, reply only `OPEN: why`.\n")
-            if reply and reply.operation:
-                self.program, self.views = reply.operation, {}
-                self.doubt = self._doubt(original)
-            elif reply and "OPEN" in reply.notes and not self.view(original).failed:
+            if reply and not reply.operation and "OPEN" in reply.notes and not self.view(original).failed:
                 self.doubt = ""
+            self._take(reply, original)
 
-    def correct_for(self, tree: str) -> None:
+    def correct_for(self, tree: str, original: str) -> None:
         """Ask once more if the pages open on the original only."""
         if failed := self.view(tree).failed:
-            reply = self.write(f"{failed[-3000:]}\nThis is the change, the original runs. Return only the corrected whole program, BUILD if "
-                               "needed and RUN. It must run on both.\n")
-            if reply and reply.operation:
-                self.program, self.views = reply.operation, {}
+            self._take(self.write(f"{failed[-3000:]}\nThis is the change, the original runs. Return only the corrected whole program, BUILD if "
+                                  "needed and RUN. It must run on both.\n"), original)
 
 
 def _browser_starts(root: Path, files: Iterable[str]) -> str:
@@ -997,6 +1001,8 @@ def _pictures(before: View, after: View, folder: Path, *names: str) -> str:
                     shown += 1
                     lines.append(f"Image {shown}: {page} pixels wide, rows {first} to {last}, {name}.")
                     (folder / f"{shown:02}.png").write_bytes(side)
+    if gone := [page for page in before.pictures if page not in after.pictures]:
+        lines.append(f"No longer there: {', '.join(gone)}.")
     if more:
         lines.append(f"{more} more places look different and are not shown.")
     if lines and (moving := sorted({*before.moving, *after.moving})):
@@ -1703,7 +1709,7 @@ def run_fast_path(
             if pages:
                 if not pages.view(head).failed:
                     if not first.errors:  # else the review repairs those first
-                        pages.correct_for(first.tree)
+                        pages.correct_for(first.tree, head)
                     looks = _pictures(pages.view(head), pages.view(first.tree), work / "call3", "original", "candidate")
                     looks = looks or "The original and the candidate look the same.\n"
                     if pages.doubt:
@@ -1739,7 +1745,7 @@ def run_fast_path(
                     looks = ""
                     if pages and not second.broken and not pages.view(head).failed:
                         looks = _pictures(pages.view(first.tree), pages.view(second.tree), work / "call4", "before your edits", "with your edits")
-                        if not looks and any(name in defect for defect in defects for name in pages.view(head).pictures):
+                        if not looks and re.search(r"(?i)\b(?:pictures?|images?)\b|" + "|".join(map(re.escape, pages.view(head).pictures)), "\n".join(defects)):
                             looks = "Your edits change nothing in them.\n"
                     if cause or unmet or higher_cost or looks:
                         question = (
