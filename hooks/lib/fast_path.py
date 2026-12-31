@@ -7,7 +7,7 @@
    driver. The engine runs the check, the quality gate and the original-against-candidate comparison.
 3. The Reviewer gets those results as facts and returns CLEAN or a patch, which is judged the same way.
 
-When a page's own files are among the source, the Writer's model also writes, beside the Writer and from the original
+When Locate says that the task changes a web page, the Writer's model also writes, beside the Writer and from the original
 alone, a program that leaves the page as files. The engine opens them on every tree in a browser. The Reviewer sees
 what looks different, and what its own edits change.
 
@@ -45,8 +45,7 @@ from hooks.lib.structured_patch import PatchError, apply_blocks, compute_worktre
 CALL_SECONDS = 1800
 _BROWSERS = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser")
 _STYLES = (".css", ".scss", ".less")
-_PAGE_FILES = (".html", ".tsx", ".jsx", ".vue", ".svelte", *_STYLES)
-_NOTE_RE = re.compile(r"(CHECK|BUILD|RUN|DEFECT|OPEN):\s*`?(\S.*)")
+_NOTE_RE = re.compile(r"(CHECK|BUILD|RUN|DEFECT|OPEN|PAGE):\s*`?(\S.*)")
 _RANGE_RE = re.compile(
     r"^(?:[-*+][ \t]+)?`?((?!\s)[^`:\x00-\x1f]+(?<!\s)):L?(\d+)(?:-L?(\d+))?`?(?:[ \t]*(?:#.*|\(.*\)))?$"
 )
@@ -98,6 +97,8 @@ _LOCATE_INSTRUCTIONS = (
     "test whose assertions it affects. Keep them minimal and contiguous, at most 2000 lines in total.\n"
     "- `CHECK: command`, the command the task names for verifying the change, else the narrowest existing test command that "
     "covers this code. It must finish within 30 seconds, so never a whole suite. Omit it if the repository shows none.\n"
+    "- `PAGE: what changes on it`, only if the task changes what a web page shows or how it looks in a browser. Never for a "
+    "terminal or native interface, or for code behind a page whose look stays the same.\n"
     "- Only if an existing command-line entry point performs the operation being changed, one more line. " + _RUN_GUIDE
 )
 
@@ -940,7 +941,7 @@ def _style_rules(root: Path, files: Sequence[str], covered: list[tuple[str, int,
     """The rules of the repository's style sheets for the classes of the changed markup and of what surrounds it."""
     names, chunks, limit = set(), [], 300
     for rel in files:
-        if not rel.endswith(_PAGE_FILES) or rel.endswith(_STYLES) or not (root / rel).is_file():
+        if rel.endswith(_STYLES) or not (root / rel).is_file():
             continue
         lines = (root / rel).read_text(encoding="utf-8", errors="replace").splitlines()
         diff = subprocess.check_output(["git", "-C", str(root), "--literal-pathspecs", "diff", "-U0", "HEAD", "--", rel], text=True)
@@ -1624,9 +1625,9 @@ def run_fast_path(
 
             pages = None
             browser = next(filter(None, map(shutil.which, _BROWSERS)), None)
-            if shows := any(rel.endswith(_PAGE_FILES) for rel, _, _ in spans):
+            if "PAGE" in located.notes:
                 result["unseen"] = "no browser is installed"
-            if shows and browser:
+            if "PAGE" in located.notes and browser:
                 author = role("pages", model, "low", _PAGES_INSTRUCTIONS)
 
                 def program(question):
