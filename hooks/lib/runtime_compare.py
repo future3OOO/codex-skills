@@ -131,6 +131,7 @@ class View:
     """Pages in a browser: a picture for each page and width, and what the browser says to each page."""
     pictures: Mapping[str, bytes] = field(default_factory=dict)
     said: Mapping[str, Sequence[str]] = field(default_factory=dict)
+    moving: Sequence[str] = ()  # the pictures of what never stands still
     failed: str = ""  # why there are none
 
 
@@ -489,9 +490,9 @@ class Lab:
             command = shlex.join(["python3", "-I", "-S", page_view.__file__, browser, *shlex.split(operation.run)])
             run = self._run(command, self._version(tree, operation), state, env={"N": "1"}, given=operation.environment)
             if run.rc:
-                return View(failed=f"RUN: {operation.run}\nexit {run.rc}: {run.tail}")
+                return View(failed=f"RUN: {operation.run}\n" + (f"with the pictures it takes more than {RUN_SECONDS} seconds" if run.rc == 124 else f"exit {run.rc}") + f": {run.tail}")
             return View({path.stem: path.read_bytes() for path in sorted(
-                (state / "tmp/.pictures").iterdir(), key=lambda path: (path.stem.rpartition(" ")[0], len(path.stem), path.stem))}, json.loads(run.out))
+                (state / "tmp/.pictures").iterdir(), key=lambda path: (path.stem.rpartition(" ")[0], len(path.stem), path.stem))}, *json.loads(run.out))
         except (Unmeasured, OSError, ValueError, subprocess.SubprocessError) as exc:
             return View(failed=str(exc))
         finally:

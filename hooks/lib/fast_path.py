@@ -911,7 +911,7 @@ class Pages:
             return first.failed or again.failed
         return "".join(
             [f"The same code gave two different pictures of {page}. Wait for what the page still does.\n"
-             for page, picture in first.pictures.items() if changes(picture, again.pictures[page])]
+             for page, picture in first.pictures.items() if page not in (*first.moving, *again.moving) and changes(picture, again.pictures[page])]
             + [f"On the original, {page} reports: {message}\n" for page, messages in first.said.items() for message in messages])
 
     def write_for(self, original: str, prompt: str) -> None:
@@ -999,6 +999,8 @@ def _pictures(before: View, after: View, folder: Path, *names: str) -> str:
                     (folder / f"{shown:02}.png").write_bytes(side)
     if more:
         lines.append(f"{more} more places look different and are not shown.")
+    if lines and (moving := sorted({*before.moving, *after.moving})):
+        lines.append(f"A part of these never stands still, a difference there may be only that: {', '.join(moving)}.")
     lines += [f"The browser says to {page}: {message}" for page, messages in after.said.items()
               for message in messages if message not in before.said.get(page, ())]
     return "\n".join(lines) + "\n" if lines else ""

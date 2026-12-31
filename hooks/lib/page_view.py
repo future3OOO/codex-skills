@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from itertools import takewhile
@@ -20,12 +21,13 @@ from pathlib import Path
 
 WIDTHS, HEIGHT, LONGEST, PAGES = (500, 1024, 1440), 1400, 16_000, 4
 AROUND = 120  # unchanged rows shown above and below a change
-NOISE = 4000  # the browser draws the same page with a few pixels a shade different: up to 1,500 in all, one letter is far more
+SHADE, NOISE = 2, 4000  # nobody sees a color two steps of 255 off, or a few pixels that the browser draws differently each time
 # What the page does by itself is over, its pictures and fonts are there and nothing moves.
 _SETTLED = """(async () => {
   const start = performance.now();
   let last = start;
-  new MutationObserver(() => { last = performance.now() }).observe(document, {subtree: true, childList: true, attributes: true, characterData: true});
+  // An animation that never ends keeps writing styles. The pictures tell whether it still moves.
+  new MutationObserver(all => { if (all.some(one => one.attributeName !== 'style')) last = performance.now() }).observe(document, {subtree: true, childList: true, attributes: true, characterData: true});
   while (performance.now() - last < 500 && performance.now() - start < 5000) await new Promise(done => setTimeout(done, 50));
   await Promise.allSettled([document.fonts.ready, ...[...document.images].map(image => { image.loading = 'eager'; return image.decode() })]);
   document.getAnimations().forEach(moving => { try { moving.finish() } catch { moving.cancel() } });
@@ -70,7 +72,8 @@ class _Browser:
                 return message["result"]
             self.events.append(message)
 
-    def picture(self, address: str, width: int) -> bytes:
+    def picture(self, address: str, width: int) -> tuple[bytes, bool]:
+        """The whole page, and whether it never stops moving."""
         self.session = {}
         tab = self.call("Target.createTarget", url="about:blank")["targetId"]
         self.session = {"sessionId": self.call("Target.attachToTarget", targetId=tab, flatten=True)["sessionId"]}
@@ -88,13 +91,14 @@ class _Browser:
         self.call("Runtime.evaluate", expression=_SETTLED, awaitPromise=True)
         height = min(int(self.call("Page.getLayoutMetrics")["cssContentSize"]["height"]), LONGEST)
         last = b""
-        for _ in range(8):  # until a late picture has arrived
+        for _ in range(6):
             shot = base64.b64decode(self.call("Page.captureScreenshot", format="png", captureBeyondViewport=True, optimizeForSpeed=True,
                                               clip={"x": 0, "y": 0, "width": width, "height": height, "scale": 1})["data"])
             if last and (shot == last or not _different(rows(last), rows(shot))):
-                break
+                return shot, False
             last = shot
-        return shot
+            time.sleep(.2)
+        return shot, True
 
     def reports(self) -> list[str]:
         """Errors of the page and what it could not load."""
@@ -153,8 +157,16 @@ def _different(old: list[bytes], new: list[bytes]) -> list[tuple[int, int, int, 
     end = sum(1 for _ in takewhile(lambda pair: pair[0] == pair[1], zip(reversed(old[top:]), reversed(new[top:]))))
     blocks = difflib.SequenceMatcher(None, old[top:len(old) - end], new[top:len(new) - end]).get_opcodes()
     return [(a + top, b + top, c + top, d + top) for kind, a, b, c, d in blocks if kind != "equal" and (
-        b - a != d - c or b - a > 99
-        or sum(abs(m - n) for row, other in zip(old[a + top:b + top], new[c + top:d + top]) for m, n in zip(row, other)) > NOISE)]
+        b - a != d - c or _visible(old[a + top:b + top], new[c + top:d + top]))]
+
+
+def _visible(old: list[bytes], new: list[bytes]) -> bool:
+    seen = 0
+    for row, other in zip(old, new):
+        seen += sum(step for step in (abs(m - n) for m, n in zip(row, other)) if step > SHADE)
+        if seen > NOISE:
+            return True
+    return False
 
 
 def changes(before: bytes, after: bytes) -> list[tuple[int, int, bytes, bytes]]:
@@ -183,14 +195,18 @@ def main(program: str, *command: str) -> None:
         raise SystemExit(f"the command has to leave one to {PAGES} .html files in /tmp/pages and left {len(pages)}: "
                          + ", ".join(page.name for page in pages[:20]))
     pictures.mkdir()
+    _Site.log_request = lambda *_: None  # it would bury the reason of a failure
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(_Site, directory=str(site)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    address = f"http://127.0.0.1:{server.server_port}/"
+    address, moving = f"http://127.0.0.1:{server.server_port}/", []
 
     def take(width: int) -> dict[str, list[str]]:
         browser, said = _Browser(program, str(width)), {}
         for page in pages:
-            (pictures / f"{page.stem} {width}.png").write_bytes(browser.picture(address + page.name, width))
+            picture, moves = browser.picture(address + page.name, width)
+            (pictures / f"{page.stem} {width}.png").write_bytes(picture)
+            if moves:
+                moving.append(f"{page.stem} {width}")
             said[page.stem] = [report.replace(address, "/").strip().partition("\n")[0][:300] for report in browser.reports()]
         browser.session = {}
         browser.call("Browser.close")
@@ -198,7 +214,7 @@ def main(program: str, *command: str) -> None:
 
     with ThreadPoolExecutor(len(WIDTHS)) as pool:
         said = list(pool.map(take, WIDTHS))
-    print(json.dumps({page.stem: sorted({report for reports in said for report in reports[page.stem]}) for page in pages}))
+    print(json.dumps([{page.stem: sorted({report for reports in said for report in reports[page.stem]}) for page in pages}, sorted(moving)]))
 
 
 if __name__ == "__main__":
