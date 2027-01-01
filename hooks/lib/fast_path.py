@@ -52,7 +52,7 @@ _JS_FUNCTION_RE = re.compile(r"""(?:(?:export|default|declare)\s+)*(?:
   | (?:const|let|var)\s+(?P<assigned>[\w$]+)\s*(?::[^=]+)?=\s*(?:(?:React\.)?(?:memo|forwardRef|useCallback)(?:<.*>)?\(\s*)?
     (?:async\s*)?(?:function\b|<[^>]*>\s*\(|\((?!\s*(?:async\b|function\b|\())[^()]*(?:\([^()]*\)[^()]*)*(?:$|\)\s*(?::|=>))|[\w$]+\s*=>)
   | (?:(?:public|private|protected|static|override|async|get|set)\s+)*[*\#]?(?P<method>[\w$]+)\s*(?:<[^()]*>)?\([^'"`]*\)\s*(?::[^=]+)?$)""", re.X)
-_NOTE_RE = re.compile(r"(CHECK|BUILD|RUN|DEFECT|OPEN|PAGE):\s*`?(\S.*)")
+_NOTE_RE = re.compile(r"(CHECK|BUILD|RUN|DEFECT|OPEN|PAGE):\s*(\S.*)")
 _RANGE_RE = re.compile(
     r"^(?:[-*+][ \t]+)?`?((?!\s)[^`:\x00-\x1f]+(?<!\s)):L?(\d+)(?:-L?(\d+))?`?(?:[ \t]*(?:#.*|\(.*\)))?$"
 )
@@ -735,8 +735,8 @@ def parse_reply(text: str) -> Reply:
                 continue
             ranges.append((path, min(first, last), max(first, last)))
         elif match := _NOTE_RE.fullmatch(line):
-            value = match[2]
-            notes.setdefault(match[1], []).append(value[:-1] if len(value) > 1 and value.endswith("`") else value)
+            bare = match[2].strip("`")  # quotes around the whole line, not around a name in it
+            notes.setdefault(match[1], []).append(bare if bare and "`" not in bare else match[2])
     run, build = notes.get("RUN"), notes.get("BUILD", [""])
     return Reply(tuple(blocks), tuple(ranges), notes, Operation(run[0], build[0], drivers) if run else None)
 
@@ -1212,6 +1212,7 @@ def _left_out_source(root: Path, tree: str, notes: Iterable[str], read: Sequence
     tracked = subprocess.check_output(["git", "-C", str(root), "ls-tree", "-r", "--name-only", tree], text=True).splitlines()
     sites: dict[tuple[str, int], None] = {}
     rest: dict[str, None] = {}
+    seen = (*read, *covered)
     for note in notes:
         named = _named_files(note, tracked)
         places: dict[tuple[str, int], None] = {}
@@ -1221,15 +1222,16 @@ def _left_out_source(root: Path, tree: str, notes: Iterable[str], read: Sequence
             hits = [(rel.partition(":")[2], int(line)) for rel, line in re.findall(r"(?m)^([^\0\n]+)\0(\d+)\0", found)]
             places.update(dict.fromkeys(hits if len(hits) <= 12 else [hit for hit in hits if hit[0] in named][:12]))  # a common name only there
         sites.update(places)
-        rest.update(dict.fromkeys(set(named) - {rel for rel, _ in places}))
+        rest.update(dict.fromkeys(set(named) - {rel for rel, line in places if not any(path == rel and first <= line <= last for path, first, last in seen)}))
     shown, limit = [], 800
     for rel in dict.fromkeys(rel for rel, _ in sites):
         limit = _source_spans(root, rel, [(line, line) for path, line in sites if path == rel], limit, shown, covered, mode="hotspot",
                               exclude=[(first, last) for path, first, last in covered if path == rel])
     for rel in sorted(rest):
         end = max((last for path, _, last in read if path == rel), default=0)
-        limit = _source_spans(root, rel, [(end + 1, end + 400)], limit, shown, covered, mode="ranges",
-                              exclude=[(first, last) for path, first, last in covered if path == rel])
+        most = min(limit, 400)
+        limit -= most - _source_spans(root, rel, [(end + 1, 10 ** 9)], most, shown, covered, mode="ranges",
+                                      exclude=[(first, last) for path, first, last in covered if path == rel])
     return shown
 
 
