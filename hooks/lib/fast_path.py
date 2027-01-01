@@ -1206,6 +1206,32 @@ def _named_files(text: str, files: Iterable[str]) -> list[str]:
     return [rel for rel in files if any(f"/{rel}".endswith(f"/{name}") for name in names)]
 
 
+def _left_out_source(root: Path, tree: str, notes: Iterable[str], read: Sequence[tuple[str, int, int]], covered: list[tuple[str, int, int]]) -> list[str]:
+    """What the Writer says it could not see: the places of the names its notes quote, and a file they name without one from where
+    its excerpt stopped."""
+    tracked = subprocess.check_output(["git", "-C", str(root), "ls-tree", "-r", "--name-only", tree], text=True).splitlines()
+    sites: dict[tuple[str, int], None] = {}
+    rest: dict[str, None] = {}
+    for note in notes:
+        named = _named_files(note, tracked)
+        places: dict[tuple[str, int], None] = {}
+        for name in dict.fromkeys(name for quoted in re.findall(r"`([^`]+)`", note) for name in re.findall(r"[A-Za-z_][\w-]{3,}", quoted)):
+            found = subprocess.run(["git", "-C", str(root), "grep", "-nzwIF", "-e", name, tree, "--"], capture_output=True).stdout.decode("utf-8", "replace")
+            hits = [(rel.partition(":")[2], int(line)) for rel, line in re.findall(r"(?m)^([^\0\n]+)\0(\d+)\0", found)]
+            places.update(dict.fromkeys(hits if len(hits) <= 12 else [hit for hit in hits if hit[0] in named][:12]))  # a common name only there
+        sites.update(places)
+        rest.update(dict.fromkeys(set(named) - {rel for rel, _ in places}))
+    shown, limit = [], 800
+    for rel in dict.fromkeys(rel for rel, _ in sites):
+        limit = _source_spans(root, rel, [(line, line) for path, line in sites if path == rel], limit, shown, covered, mode="hotspot",
+                              exclude=[(first, last) for path, first, last in covered if path == rel])
+    for rel in sorted(rest):
+        end = max((last for path, _, last in read if path == rel), default=0)
+        limit = _source_spans(root, rel, [(end + 1, end + 400)], limit, shown, covered, mode="ranges",
+                              exclude=[(first, last) for path, first, last in covered if path == rel])
+    return shown
+
+
 def _task_names(task: str) -> set[str]:
     return {word for word in re.findall(r"\w+", task) if "_" in word or any(c.isupper() for c in word[1:])}
 
@@ -2109,11 +2135,7 @@ def run_fast_path(
                     _aimed_at(root, block, places, spans)
                 gate += "=== EDITS OF THE CANDIDATE THAT DID NOT APPLY AND ARE MISSING ===\n" + "\n\n".join((missing, *places)) + "\n\n"
             if left_out:
-                places, limit = [], 800
-                tracked = subprocess.check_output(["git", "-C", str(root), "ls-tree", "-r", "--name-only", first.tree], text=True).splitlines()
-                for rel in dict.fromkeys(rel for note in left_out for rel in _named_files(note, tracked)):
-                    end = max((last for path, _, last in read if path == rel), default=0)  # it goes on where the Writer's excerpt stopped
-                    limit = _source_spans(root, rel, [(end + 1, end + 400)], limit, places, spans, mode="ranges")
+                places = _left_out_source(root, first.tree, left_out, read, spans)
                 gate += ("=== LEFT OUT OF THE CANDIDATE, SAYS ITS WRITER ===\n" + "\n\n".join(("\n".join(left_out), *places))
                          + "\nAdd it with your edits, or reply with its `OPEN` line again.\n\n")
             context = build_review_context(root, files, covered=spans)
