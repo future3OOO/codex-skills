@@ -9,7 +9,7 @@ import json  # noqa: E402
 import re  # noqa: E402
 
 MAKES = re.compile(r"\bmkdtemp(?:Sync)?\s*\(|(?:^|[(`;&|])\s*mktemp\s+(?:-\w+\s+)*(?:-\w*d\b|--directory\b)(?!['\"])", re.M)
-REMOVES = re.compile(r"\brmtree\b|\btrap\s+\S|\baddCleanup\b|\brmSync\b|\bfs\.rm\b|\brm\s+-\w*r|\brmdir(?:Sync)?\b|\s-delete\b")
+REMOVES = re.compile(r"\brmtree\b|\btrap\s+\S|\baddCleanup\b|\brmSync\b|\bfs\.rm\b|\brm\s+-\w*[rR]|\brmdir(?:Sync)?\b|\s-delete\b")
 REASON = """This makes a temporary folder and never removes it. Remove it in the same command or script, on failure too:
 shell: d=$(mktemp -d); trap 'find "$d" -delete' EXIT   (rm -rf is refused here)
 Python: signal.signal(signal.SIGTERM, lambda *_: sys.exit(143)), or a timeout leaves it; then with tempfile.TemporaryDirectory() as d:

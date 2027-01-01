@@ -130,7 +130,8 @@ skill names and configured MCP server names. Rule paths are relative to that
 JSON file, or absolute. Changes take effect on the next consultation; installation
 preserves the JSON. The defaults select `proof-invariants.md` and the
 `code-quality` rubric as rules, `codebase-design` and `gitnexus`. Other automatic skill sources and the compaction re-arm hook are
-excluded. Repository instructions, `temp-folders.py` and unrelated user hooks remain active.
+excluded. Repository instructions and unrelated user hooks remain active, as does `temp-folders.py` for the
+Codex advisor; the Claude advisor gets its rule but not the hook.
 
 Claude uses its native settings, credentials and session paths separately,
 honoring `CLAUDE_CONFIG_DIR`. Installation writes only into the Codex estate.
