@@ -32,11 +32,10 @@ find "$DEST/skills" "$DEST/hooks" -type d \
 # Merge our hook entries into the live hooks.json. A managed command replaces
 # every installed copy of itself — a command-keyed append-only merge leaves
 # stale matchers, events, and timeouts behind forever. Entries the installer
-# does not own (gitnexus and any others) survive. Commands expand $HOME, and
-# ~/.codex to the estate being installed. Retired
+# does not own (gitnexus and any others) survive. Commands expand $HOME. Retired
 # hooks go with their entries, files and (the poll hold's) leftover FIFOs.
 python3 - "$SRC/hooks.json" "$DEST/hooks.json" <<'PY'
-import json, os, shlex, shutil, sys
+import json, os, shutil, sys
 from pathlib import Path
 
 live_path = Path(sys.argv[2])
@@ -45,7 +44,7 @@ home = os.environ["HOME"]
 
 def expand(value):
     if isinstance(value, str):
-        return value.replace("$HOME", home).replace("~/.codex", shlex.quote(str(live_path.parent)))
+        return value.replace("$HOME", home).replace("~/.codex", home + "/.codex")
     if isinstance(value, list):
         return [expand(v) for v in value]
     if isinstance(value, dict):
@@ -55,7 +54,7 @@ def expand(value):
 managed = expand(json.loads(Path(sys.argv[1]).read_text())["hooks"])
 ours = {h.get("command") for gs in managed.values() for g in gs for h in g.get("hooks", [])}
 ours.update(f"{run} {prefix}/hooks/{script}" for prefix in (home + "/.codex", str(live_path.parent)) for run, script in (
-    ("python3", "skill-discipline-rearm.py"), ("python3", "rcf-intake-gate.py"), ("python3", "code-quality-gate.py"), ("python3", "review-handoff.py"),
+    ("python3", "rcf-intake-gate.py"), ("python3", "code-quality-gate.py"), ("python3", "review-handoff.py"),
     ("sh", "workflow-command.sh"), ("sh", "workflow-command.sh answered")))
 
 for event, groups in live.setdefault("hooks", {}).items():

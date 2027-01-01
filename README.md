@@ -131,7 +131,7 @@ JSON file, or absolute. Changes take effect on the next consultation; installati
 preserves the JSON. The defaults select `proof-invariants.md` and the
 `code-quality` rubric as rules, `codebase-design` and `gitnexus`. Other automatic skill sources and the compaction re-arm hook are
 excluded. Repository instructions and unrelated user hooks remain active, as does `temp-folders.py` for the
-Codex advisor; the Claude advisor gets its rule but not the hook.
+Codex advisor of an estate at `~/.codex`; the Claude advisor gets its rule but not the hook.
 
 Claude uses its native settings, credentials and session paths separately,
 honoring `CLAUDE_CONFIG_DIR`. Installation writes only into the Codex estate.
