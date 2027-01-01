@@ -1207,15 +1207,16 @@ def _named_files(text: str, files: Iterable[str]) -> list[str]:
 
 
 def _left_out_source(root: Path, tree: str, notes: Iterable[str], read: Sequence[tuple[str, int, int]], covered: list[tuple[str, int, int]]) -> list[str]:
-    """What the Writer says it could not see: the places of the names its notes quote, and a file they name without one from where
-    its excerpt stopped."""
+    """What the Writer or the review says it could not see: the places of the names in its notes, and a file they name without one
+    from where its excerpt stopped."""
     tracked = subprocess.check_output(["git", "-C", str(root), "ls-tree", "-r", "--name-only", tree], text=True).splitlines()
     sites: dict[tuple[str, int], None] = {}
     rest: dict[str, None] = {}
     for note in notes:
         named = _named_files(note, tracked)
         places: dict[tuple[str, int], None] = {}
-        for name in dict.fromkeys(name for quoted in re.findall(r"`([^`]+)`", note) for name in re.findall(r"[A-Za-z_][\w-]{3,}", quoted)):
+        quoted = (name for text in re.findall(r"`([^`]+)`", note) if not _named_files(text, named) for name in re.findall(r"[A-Za-z_][\w-]{3,}", text))
+        for name in dict.fromkeys((*quoted, *sorted(_task_names(_FILE_NAME_RE.sub(" ", note))))):
             found = subprocess.run(["git", "-C", str(root), "grep", "-nzwIF", "-e", name, tree, "--"], capture_output=True).stdout.decode("utf-8", "replace")
             hits = [(rel.partition(":")[2], int(line)) for rel, line in re.findall(r"(?m)^([^\0\n]+)\0(\d+)\0", found)]
             places.update(dict.fromkeys(hits if len(hits) <= 12 else [hit for hit in hits if hit[0] in named][:12]))  # a common name only there
@@ -2183,7 +2184,9 @@ def run_fast_path(
                         looks = _pictures(pages.view(first.tree), pages.view(second.tree), work / "call4", "before your edits", "with your edits")
                         if not looks and re.search(r"(?i)\b(?:pictures?|images?)\b|" + "|".join(map(re.escape, pages.view(head).pictures)), "\n".join(defects)):
                             looks = "Your edits change nothing in them.\n"
-                    if cause or unmet or higher_cost or looks:
+                    # What the draft broke and the review left broken. What the review broke itself is in second.broken.
+                    still = "" if second.broken else "\n\n".join((*second.errors.values(), *second.test_errors.values()))
+                    if cause or unmet or higher_cost or looks or still:
                         question = (
                             f"Your edits were not applied because of this:\n{second.broken}\n"
                             "Send your complete edits again against the same CURRENT candidate with this repaired, "
@@ -2193,6 +2196,14 @@ def run_fast_path(
                             "If any result is wrong, send your complete edits again against the same CURRENT candidate. "
                             "They replace your earlier reply. If every result is right, reply CLEAN to let your edits stand.\n"
                         ) if cause else ""
+                        if still:
+                            cause = cause or still
+                            question += (
+                                f"With your edits this still fails, and on the original it passes:\n{still}\n"
+                                "Send your complete edits again against the same CURRENT candidate with it repaired, keeping every other "
+                                "repair. They replace your earlier reply. Change the test only where the task changes what it checks. If "
+                                "the task itself demands the failure, write one `OPEN: test, reason` line.\n"
+                            )
                         if unmet:
                             missed = "\n".join(f"OPEN: {note}" for note in unmet)
                             cause = cause or missed
@@ -2203,8 +2214,8 @@ def run_fast_path(
                                 "working, even if a new requirement is then met only in part. Write one "
                                 "`DEFECT: input, wrong result, cause` line for the repair and one "
                                 "`OPEN: requirement, reason` line for what is still missed. Your edits replace your "
-                                "earlier reply. If the original does not meet it either, reply with the same `OPEN` "
-                                "line and nothing else: your edits then stand as they are.\n"
+                                "earlier reply. If the original does not meet it either and its source is not below, reply with the same "
+                                "`OPEN` line and nothing else: your edits then stand as they are.\n"
                             )
                         if higher_cost:
                             worse = "; ".join(second.cost.worse)
@@ -2224,9 +2235,10 @@ def run_fast_path(
                                 "If anything in them is wrong, send your complete edits again against the same CURRENT candidate. They "
                                 "replace your earlier reply. If all is right, reply CLEAN to let your edits stand.\n")
                         draft_again()
-                        added = _error_sites(root, (text for key, text in second.errors.items() if key not in first.errors))
-                        added_runs = [(rel, run) for rel, run in second.test_runs if rel not in first.test_errors]
-                        question += _hotspot_source(root, [*added, *_test_sites(root, project, lab, second.tree, added_runs)], 300 + sum(last - start + 1 for _, start, last in spans), spans)
+                        if unmet and (places := _left_out_source(root, first.tree, unmet, read, spans)):
+                            question += "\n=== SOURCE FOR THEM ===\n" + "\n\n".join(places) + "\n"
+                        sites = [*_error_sites(root, second.errors.values()), *_test_sites(root, project, lab, second.tree, second.test_runs)]
+                        question += _hotspot_source(root, sites, 300 + sum(last - start + 1 for _, start, last in spans), spans)
                         shown.update(_shown_files(root, spans))
                         prior_calls = len(calls)
                         unused = "the review's answer to the engine's question was not used: "
