@@ -55,6 +55,8 @@ _STARTED = re.compile(rf"execve\({_WORD}, \[((?:{_WORD}(?:, )?)*)\], \[((?:{_WOR
 # Without the bytecode cache, a measured command would compile everything in every run.
 _NOT_PASSED_ON = frozenset({"_", "PWD", "OLDPWD", "SHLVL", "TMPDIR", "PYTHONPYCACHEPREFIX", "PYTHONDONTWRITEBYTECODE",
                             "NODE_CHANNEL_FD", "NODE_CHANNEL_SERIALIZATION_MODE"})
+# Threads that wait for work by spinning count as work: numpy's 24 idle ones took 2 s of CPU in a run of 0.16 s.
+_IDLE_THREADS_SLEEP = {"OPENBLAS_THREAD_TIMEOUT": "4", "OMP_WAIT_POLICY": "PASSIVE", "KMP_BLOCKTIME": "0"}
 _COMMIT = ("sh -c 'git add -A && git -c user.name=x -c user.email=x -c commit.gpgsign=false -c core.hooksPath=/dev/null "
            "-c maintenance.auto=false commit {} --allow-empty -qm version && git rev-parse HEAD'")
 # Every millisecond of CPU time, on a clock that needs no hardware counter and no privilege, with the callers found in two ways.
@@ -107,6 +109,17 @@ def env_command(words: list[str]) -> tuple[list[str], dict[str, str]]:
             break
         given.update(assignments)
     return words, given
+
+
+def _compiled(words: list[str], program: list[str]) -> list[str]:
+    """A measured command that may keep Python's bytecode, which goes to a private folder. Without it every run compiles
+    everything again, and start-up alone is soon longer than any work."""
+    launcher = [word for word in words[:len(words) - len(program)] if not word.startswith("PYTHONDONTWRITEBYTECODE=")]
+    if not re.fullmatch(r"(?:.*/)?python[\d.]*", program[0]):
+        return launcher + program
+    options = next((i for i, word in enumerate(program) if i and not re.fullmatch(r"-[bBdEiIOPqsSuv]+", word)), len(program))
+    flags = [word.replace("B", "") for word in program[1:options]]
+    return [*launcher, program[0], *(word for word in flags if word != "-"), *program[options:]]
 
 
 class Unmeasured(RuntimeError):
@@ -329,6 +342,9 @@ class Lab:
         cache_args = {key: value for key, value in assignments.items() if "CACHE" in key}
         environment.update(cache_args)
         environment.setdefault("XDG_CACHE_HOME", os.path.expanduser("~/.cache"))
+        if env:
+            words = _compiled(words, program)
+            program = env_command(words)[0]
         root, caches = str(self.project), {}
         local, directories = {}, set()
         checkout, temporary = [], []
@@ -373,6 +389,8 @@ class Lab:
             # The private /tmp already excludes the check's seed. Keep the build's own products.
             environment["XDG_CACHE_HOME"] = "/tmp/.cache"
             directories.add("/tmp/.cache")
+        if env:
+            environment = {**_IDLE_THREADS_SLEEP, **environment, "PYTHONDONTWRITEBYTECODE": ""}
         environment.update({"TMPDIR": "/tmp", "PYTHONPYCACHEPREFIX": "/tmp/.bytecode", **(env or {})})
         if profile is not None:
             environment["NODE_OPTIONS"] = f"{environment.get('NODE_OPTIONS', '')} --cpu-prof --cpu-prof-dir=/tmp/.profile".strip()
