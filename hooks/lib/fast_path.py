@@ -46,6 +46,12 @@ CALL_SECONDS = 1800
 TESTS_SECONDS = 60  # for all existing tests of one candidate together
 _BROWSERS = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser")
 _STYLES = (".css", ".scss", ".less")
+# What an outline line calls a function in JavaScript and TypeScript. Calls, imports and plain constants look alike there.
+_JS_FUNCTION_RE = re.compile(r"""(?:(?:export|default|declare)\s+)*(?:
+    (?:async\s+)?function\b\s*\*?\s*(?P<declared>[\w$]+)
+  | (?:const|let|var)\s+(?P<assigned>[\w$]+)\s*(?::[^=]+)?=\s*(?:(?:React\.)?(?:memo|forwardRef|useCallback)(?:<.*>)?\(\s*)?
+    (?:async\s*)?(?:function\b|<[^>]*>\s*\(|\((?!\s*(?:async\b|function\b|\())[^()]*(?:\([^()]*\)[^()]*)*(?:$|\)\s*(?::|=>))|[\w$]+\s*=>)
+  | (?:(?:public|private|protected|static|override|async|get|set)\s+)*[*\#]?(?P<method>[\w$]+)\s*(?:<[^()]*>)?\([^'"`]*\)\s*(?::[^=]+)?$)""", re.X)
 _NOTE_RE = re.compile(r"(CHECK|BUILD|RUN|DEFECT|OPEN|PAGE):\s*`?(\S.*)")
 _RANGE_RE = re.compile(
     r"^(?:[-*+][ \t]+)?`?((?!\s)[^`:\x00-\x1f]+(?<!\s)):L?(\d+)(?:-L?(\d+))?`?(?:[ \t]*(?:#.*|\(.*\)))?$"
@@ -851,23 +857,35 @@ def _covered_by_command(command: str, rel: str) -> bool:
     return any(word.removeprefix("./") == rel for word in words)
 
 
+def _function_name(rel: str, label: str, body: str) -> str:
+    """The name of the function that an outline line stands for, or nothing. `body` is its first lines in the file."""
+    if rel.endswith(".py"):
+        return label.partition("(")[0].split()[-1] if not label.startswith(("class ", "CLI ")) else ""
+    if rel.endswith(".go"):
+        return match[1] if (match := re.match(r"func\s+(?:\([^)]*\)\s*)?(\w+)", label)) else ""
+    if not (match := _JS_FUNCTION_RE.match(label)) or match["method"] and ("{" not in body or "=>" in label or "function" in label):
+        return ""
+    return match["declared"] or match["assigned"] or match["method"]
+
+
 def _edited_functions(root: Path, head: str, tree: str, rel: str) -> set[str]:
     """The names of the original's functions that the change edits or removes in a file."""
     git = ["git", "-C", str(root), "--literal-pathspecs"]
     source = subprocess.run([*git, "show", f"{head}:{rel}"], capture_output=True)
     if source.returncode:  # a new file
         return set()
-    spans = [match for line in _outline_file(rel, source.stdout.decode("utf-8", "replace"))[1:] if (match := _OUTLINE_SPAN_RE.match(line))
-             and not re.match(r"(?:export |default |abstract |declare |public )*(?:class|interface|struct|enum|type|namespace)\b", match[2])]
+    text = source.stdout.decode("utf-8", "replace")
+    lines, spans = text.splitlines(), []
+    for match in filter(None, map(_OUTLINE_SPAN_RE.match, _outline_file(rel, text)[1:])):
+        start, end = int(match[3]), int(match[4])
+        if len(name := _function_name(rel, match[2], "\n".join(lines[start - 1:start + 1]))) > 2:
+            spans.append((name, start, end))
     names = set()
     for hunk in filter(None, map(_DIFF_HUNK_RE.match, subprocess.check_output(
             [*git, "diff", "-U0", head, tree, "--", rel], text=True, errors="replace").splitlines())):
         first, count = int(hunk[1]), int(hunk[2] or 1)  # without lines of its own it goes in behind the first
-        for span in spans:
-            start, end = int(span[3]), int(span[4])
-            if start <= first + max(count, 1) - 1 and (first <= end if count else first < end):
-                names.update([name for name in re.findall(r"(\w+)\s*(?:<[^>]*>)?\s*(?:\(|=|$)", span[2])
-                              if name not in ("func", "function", "async") and len(name) > 2][:1])
+        names.update(name for name, start, end in spans
+                     if start <= first + max(count, 1) - 1 and (first <= end if count else first < end))
     return names
 
 
