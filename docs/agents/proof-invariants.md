@@ -20,5 +20,9 @@
   Do not duplicate retained probes with a parallel unit-test suite.
 - **Imaginary-risk ban.** A theoretical risk with no demonstrated failure is a
   report line, not a system. Build nothing for it.
+- **Scripts clean up after themselves.** A command or script that makes a temporary
+  folder removes it itself, on success and on failure, inside a workflow pass or not.
+  A folder later commands need goes in your task's own folder; delete it when the task
+  ends. Never delete a folder another agent made, saved results or benchmark runs.
 - **Root-cause-first.** No fix until the failure is reproduced, traced, and
   stated as a testable hypothesis.

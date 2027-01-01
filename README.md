@@ -19,7 +19,9 @@ The project is the source of truth; the estate is an install artifact.
 - `skills/` — custom skills, one directory per skill. Codex-only extras that
   do not exist upstream: `codex-advisor` (the codex-side advisor name),
   `frontend-design`, `setup-pre-commit`, `.system/` is excluded.
-- `hooks/` — the workflow state lib and the read-only compaction re-arm hook.
+- `hooks/` — the workflow state lib, the read-only compaction re-arm hook, and
+  `temp-folders.py`, which refuses a shell command or new script that makes a
+  temporary folder and never removes it. It deletes nothing.
 - `hooks.json` — managed hook entries; install merges them into the live
   `~/.codex/hooks.json` without dropping entries it does not own (the
   GitNexus hook stays live-managed).
@@ -127,8 +129,8 @@ Edit `$CODEX_HOME/docs/agents/advisor-launch.json` to select rule files, install
 skill names and configured MCP server names. Rule paths are relative to that
 JSON file, or absolute. Changes take effect on the next consultation; installation
 preserves the JSON. The defaults select `proof-invariants.md` and the
-`code-quality` rubric as rules, `codebase-design` and `gitnexus`. Other automatic skill sources and estate workflow hooks are
-excluded. Repository instructions and unrelated user hooks remain active.
+`code-quality` rubric as rules, `codebase-design` and `gitnexus`. Other automatic skill sources and the compaction re-arm hook are
+excluded. Repository instructions, `temp-folders.py` and unrelated user hooks remain active.
 
 Claude uses its native settings, credentials and session paths separately,
 honoring `CLAUDE_CONFIG_DIR`. Installation writes only into the Codex estate.
@@ -206,8 +208,9 @@ Codex fires the full Claude event set with the same payload contract
 (`hookSpecificOutput.additionalContext`). Differences that matter:
 
 - `SessionStart` matchers filter `source` directly: `startup|resume|compact|clear`.
-- No workflow hook observes edits: readiness is decided when the workflow reads
-  its state. A shell call is handed back to the model after at most 30 s; an MCP
+- No workflow hook observes edits, except that `temp-folders.py` checks newly added
+  files: readiness is decided when the workflow reads its state. A shell call is
+  handed back to the model after at most 30 s; an MCP
   tool call returns when the tool does, so workflow commands run through the
   `workflow` server's one tool
   (`skills/repo-production-workflow/scripts/workflow_tool.py`), which
