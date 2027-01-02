@@ -7,7 +7,16 @@ description: TDD for production behavior changes through recorded original/candi
 
 The original source is the baseline. The request decides which differences are correct. A probe proves both at once: the workflow runs it on the original and on the edited source. Probe quality is in [tests.md](tests.md).
 
-A probe is a file in `.workflow-probes/` at its repo-relative path, run from the checkout root as written, with one `manifest` line: `change: COMMAND` fails on the original and passes on the candidate; `kept: COMMAND` passes on both; `floor: COMMAND` passes on the candidate and belongs to its author. It prints `WORKFLOW_RESULT=<JSON>` for what both versions must keep, before it asserts what changes. Keep manual diagnostic output in a file (at most one short line).
+A probe is a file in `.workflow-probes/` at its repo-relative path, run from the
+checkout root as written, with one `manifest` line: `change: COMMAND` fails on the
+original and passes on the candidate; `kept: COMMAND` passes on both; `floor: COMMAND`
+passes on the candidate (original decides nothing; cost rules live in `code-quality`);
+optional `observe: COMMAND` runs a project shell command under the runtime's profiler
+or counter with no check files laid into the checkout (raw output head and exit codes
+forwarded). Behavior probes run every case and record each result, print
+`WORKFLOW_RESULT=<JSON>` with the kept outputs (or the case names when nothing is kept),
+then assert, reporting every mismatch together. Keep manual diagnostic output in a
+file (at most one short line).
 
 ## Required probe loop
 

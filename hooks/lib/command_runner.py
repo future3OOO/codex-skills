@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import select
 import shlex
 import signal
 import subprocess
@@ -17,38 +19,60 @@ from .repo_identity import RepoIdentity
 
 MAX_CAPTURE = 16000
 _ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z_0-9]*=")
+LEAD_ENV_VAR = "CODEX_WORKFLOW_ENV"
 _OWNED_ENV = frozenset({
     "SHLVL", "_", "PWD", "OLDPWD", "PYTHONHOME", "TMPDIR", "CODEX_WORKFLOW_STATE_ROOT", "PYTHONDONTWRITEBYTECODE",
     "CODEX_TOOL_CALL_ID", "CODEX_WORKFLOW_EXEC_TRACE", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_CI",
     "CODEX_VERSION", "CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS", "ADVISOR_ACTIVE", "CODEX_ADVISOR_ACTIVE",
-    "ADVISOR_PHASE", "CODEX_WORKFLOW_HELD", "GH_PAGER", "GIT_PAGER", "PAGER", "NO_COLOR", "LC_ALL", "LC_CTYPE",
+    "ADVISOR_PHASE", "CODEX_WORKFLOW_HELD", LEAD_ENV_VAR, "GH_PAGER", "GIT_PAGER", "PAGER", "NO_COLOR", "LC_ALL", "LC_CTYPE",
 })
 TERM_GRACE_SECONDS = 0.2
 KILL_GRACE_SECONDS = 0.2
 GROUP_POLL_SECONDS = 0.05
+_POLL_STEPS = (0.001, 0.002, 0.005, 0.01, 0.02, GROUP_POLL_SECONDS)
 
 
 def _interrupt(signum, frame):
     raise KeyboardInterrupt
 
 
-def base_environment() -> dict[str, str]:
-    """Clean subprocess environment stripped of workflow/harness-owned variables."""
-    return {**{key: value for key, value in os.environ.items() if key not in _OWNED_ENV and not key.startswith("CODEX_ADVISOR_")},
+def _clean_env(source: dict[str, str]) -> dict[str, str]:
+    return {**{key: value for key, value in source.items() if key not in _OWNED_ENV and not key.startswith("CODEX_ADVISOR_")},
             "SHLVL": "0", "PYTHONDONTWRITEBYTECODE": ""}
 
 
-def probe_command(identity: RepoIdentity, text: str) -> tuple[list[str], dict[str, str]]:
-    """A probe's words after its leading NAME=VALUE assignments, and the environment it runs in: the caller's without
-    what the workflow owns, then the assignments, the checkout first on the import path. No shell reads the words."""
-    words = shlex.split(text)
+def lead_environment_record() -> dict[str, str]:
+    """The caller's environment, unless it is over the 128 KiB that Linux allows one exec string with its name."""
+    raw = json.dumps(base_environment())
+    return {LEAD_ENV_VAR: raw} if len(LEAD_ENV_VAR) + len(raw) + 2 <= 128 * 1024 else {}
+
+
+def base_environment() -> dict[str, str]:
+    """Clean subprocess environment stripped of workflow/harness-owned variables."""
+    if raw := os.environ.get(LEAD_ENV_VAR):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in parsed.items()):
+            return _clean_env(parsed)
+    return _clean_env(os.environ)
+
+
+def split_assignments(words: list[str]) -> tuple[list[str], dict[str, str]]:
     leading = next((index for index, word in enumerate(words) if not _ASSIGN_RE.match(word)), len(words))
     if leading == len(words):
         raise ValueError("a probe command names an executable")
-    environment = base_environment() | dict(word.split("=", 1) for word in words[:leading])
+    return words[leading:], dict(word.split("=", 1) for word in words[:leading])
+
+
+def probe_command(identity: RepoIdentity, text: str | list[str]) -> tuple[list[str], dict[str, str]]:
+    """Direct words and environment, with leading assignments and the checkout first on the import path."""
+    words, assignments = split_assignments(shlex.split(text) if isinstance(text, str) else text)
+    environment = base_environment() | assignments
     environment["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(
         os.path.normpath(os.path.join(identity.root, entry)) for entry in (identity.root, *environment.get("PYTHONPATH", "").split(os.pathsep))))
-    return words[leading:], environment
+    return words, environment
 
 
 @contextmanager
@@ -109,27 +133,48 @@ def run(
 
 
 def _group_exits_by(process: subprocess.Popen[bytes], deadline: float, cancel: threading.Event | None = None) -> bool:
-    """Reap the leader, then wait for its whole group, bounded by the deadline."""
-    while True:
-        if cancel is not None and cancel.is_set():
-            return False
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return False
-        try:
-            process.wait(timeout=min(remaining, GROUP_POLL_SECONDS) if cancel is not None else remaining)
-            break
-        except subprocess.TimeoutExpired:
-            if cancel is None:
+    """Reap the leader once the kernel reports its exit, then wait for its whole group, bounded by the deadline."""
+    descriptor = None
+    try:
+        while True:
+            if cancel is not None and cancel.is_set():
                 return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if process.returncode is not None:
+                break
+            span = min(remaining, GROUP_POLL_SECONDS) if cancel is not None else remaining
+            if descriptor is None:
+                exited = select.poll()
+                try:
+                    descriptor = os.pidfd_open(process.pid)
+                except (AttributeError, OSError):
+                    try:
+                        process.wait(timeout=span)
+                    except subprocess.TimeoutExpired:
+                        if cancel is None:
+                            return False
+                        continue
+                    break
+                exited.register(descriptor, select.POLLIN)
+            if exited.poll(None if span == math.inf else min(span * 1000, 2**31 - 1)):
+                process.wait()
+                break
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+    step = 0
     while os.name == "posix":
         try:
             os.killpg(process.pid, 0)
         except ProcessLookupError:
             break
-        if cancel is not None and cancel.is_set() or time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if cancel is not None and cancel.is_set() or remaining <= 0:
             return False
-        time.sleep(GROUP_POLL_SECONDS)
+        time.sleep(min(remaining, _POLL_STEPS[min(step, len(_POLL_STEPS) - 1)]))
+        step += 1
     return True
 
 

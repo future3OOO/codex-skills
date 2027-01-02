@@ -16,7 +16,7 @@ checking preservation against executed original results and challenging change e
 
 The advisor has full access and writes the probes. It derives required work and outcomes
 using the proposed owners and reuse paths as inputs, writes each probe and its manifest line
-into the folder, among them the floor probes that count the whole operation's work, and
+into the folder, sharing the real behavior command's observations and native counts, and
 replies with its design and settled readings. The workflow judges the folder on the
 original and approves a manifest of probes in order there, whatever the reply says: one that
 is out of order goes back once in the same call, and the next call resumes
@@ -63,11 +63,14 @@ The consult runs in the lead checkout with full execution access and its install
 The wrapper supplies and cleans an original snapshot at passStartOid and a scratch directory
 for the repair diff. This is trusted access.
 
-The final advisor writes its probes into the folder and records its findings, its verdict and
-one repair in one call: the workflow judges the folder, applies an accepted repair to the
-lead's checkout and returns the result. A failing probe comes with its repair, or with a
-decision question when a blocker needs the user or cannot be repaired safely. An advisor that ends without recording is resumed
-once. `context-mismatch` is reserved for candidate/projection identity mismatch and advances nothing.
+The final advisor writes its probes into the folder and ends its reply with `WORKFLOW_VERDICT=<JSON>`
+carrying its verdict, findings and optional repair path: the launcher judges the folder, applies an
+accepted repair to the lead's checkout and returns the result. Every failing recorded probe comes
+with its repair; a decision question is only for a blocker that no recorded probe shows and that
+needs the user or cannot be repaired safely. An unusable
+reply is returned once in the same session, and a second rejection fails closed with the error carried
+to the resumed visit. `context-mismatch` is reserved for candidate/projection identity mismatch and
+advances nothing.
 
 ## Failure and disposition
 
@@ -76,4 +79,4 @@ If transport is genuinely unavailable, record the preflight result as
 review. No nonce, skip file, stamp, attestation, or audited exception authorizes
 completion.
 
-A finding closes when its probe passes; cost findings are failing `floor:` probes.
+A finding closes when its probe passes; reuse shared real-caller observations before writing new probes, and keep unresolved actionable findings open with a targeted behavior probe or verified repair.

@@ -19,6 +19,7 @@ from . import codex_home as codex_home, secure_dir, state_root  # codex_home: re
 
 DOC_SUFFIXES = {".md", ".markdown", ".rst", ".adoc"}
 SCRATCH_PARTS = {"scratchpad", ".scratch", ".gitnexus"}
+_STAT_FLAGS = ("-c", "core.trustctime=true", "-c", "core.checkStat=default")
 _EXECUTION = ContextVar("comparison_execution", default=None)
 
 
@@ -122,7 +123,8 @@ def _git(
             env={**os.environ, **env} if env else None,
         )
     except subprocess.TimeoutExpired as exc:
-        raise OSError(f"git {args[0]} timed out after {exc.timeout} seconds") from exc
+        cmd = next((a for i, a in enumerate(args) if not a.startswith("-") and (i == 0 or args[i - 1] != "-c")), args[0])
+        raise OSError(f"git {cmd} timed out after {exc.timeout} seconds") from exc
     if result.returncode not in accepted:
         message = (result.stderr or result.stdout or b"git command failed").decode("utf-8", errors="replace").strip()
         raise RuntimeError(message)
@@ -167,20 +169,63 @@ def read_blobs(repo: Path, objects: list[str]) -> dict[str, str | None]:
                 for oid in dict.fromkeys(objects)}
 
 
+def _git_common_dir(root: Path) -> Path:
+    dot_git = root / ".git"
+    if dot_git.is_file():
+        first = dot_git.read_text(encoding="utf-8", errors="surrogateescape").splitlines()[0]
+        if first.startswith("gitdir:"):
+            git_dir = Path(first[7:].strip())
+            if not git_dir.is_absolute():
+                git_dir = (root / git_dir).resolve()
+            commondir = git_dir / "commondir"
+            if commondir.is_file():
+                common = Path(commondir.read_text(encoding="utf-8", errors="surrogateescape").strip())
+                return (git_dir / common).resolve() if not common.is_absolute() else common
+            return git_dir
+    return dot_git
+
+
+def _conversion_paths(identity: RepoIdentity) -> tuple[list[Path], list[Path]]:
+    root = Path(identity.root)
+    common = _git_common_dir(root)
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    config_paths = [common / "config", Path.home() / ".gitconfig", xdg / "git" / "config"]
+    if not os.environ.get("GIT_CONFIG_NOSYSTEM"):
+        config_paths.append(Path("/etc/gitconfig"))
+    attr_paths = [common / "info" / "attributes", xdg / "git" / "attributes", root / ".gitattributes"]
+    if not os.environ.get("GIT_ATTR_NOSYSTEM"):
+        attr_paths.append(Path("/etc/gitattributes"))
+    return config_paths, attr_paths
+
+
+def _directory_feeds_index(identity: RepoIdentity, directory: Path) -> bool:
+    """Git status cannot see new ignore rules for staged additions or conversions on stat-clean files."""
+    configs, attrs = _conversion_paths(identity)
+    info, user, *_ = attrs
+    paths = [*configs, *attrs, info.with_name("exclude"), user.with_name("ignore")]
+    data = _git(identity, "config", "--null", "--show-origin", "--path", "--get-regexp",
+                r"^core\.(attributesfile|excludesfile)$", accepted=(0, 1)).split(b"\0")
+    root = Path(identity.root)
+    for origin, setting in zip(data[::2], data[1::2]):
+        paths.append(root / os.fsdecode(setting.partition(b"\n")[2]))
+        if origin.startswith(b"file:"):
+            paths.append(root / os.fsdecode(origin[5:]))
+    return any(path.is_relative_to(directory) or Path(os.path.realpath(path)).is_relative_to(directory) for path in paths)
+
+
 def _write_candidate_tree(identity: RepoIdentity) -> str:
     handle = tempfile.NamedTemporaryFile(prefix="workflow-candidate-index-", delete=False)
     handle.close()
+    index_path = Path(handle.name)
     scope = _EXECUTION.get()
     if scope is not None:
-        scope["resources"].callback(Path(handle.name).unlink, missing_ok=True)
+        scope["resources"].callback(index_path.unlink, missing_ok=True)
     env = {"GIT_INDEX_FILE": handle.name}
     step = "read-tree"
     try:
         try:
             _git(identity, "read-tree", "HEAD", env=env)
         except RuntimeError:
-            # Normal HEAD needs no existence probe. Preserve the empty seed
-            # fallback for unresolvable HEAD; a valid HEAD's seed failure refuses.
             try:
                 _git(identity, "rev-parse", "--verify", "HEAD^{commit}")
             except RuntimeError:
@@ -188,7 +233,7 @@ def _write_candidate_tree(identity: RepoIdentity) -> str:
             else:
                 raise
         step = "add"
-        _git(identity, "add", "-A", ".", env=env)
+        _git(identity, *_STAT_FLAGS, "add", "-A", ".", env=env)
         step = "write-tree"
         tree = _git(identity, "write-tree", env=env).decode("utf-8").strip()
         if scope is not None:
@@ -198,7 +243,7 @@ def _write_candidate_tree(identity: RepoIdentity) -> str:
         raise OSError(f"candidate capture failed at git {step}: {exc}") from exc
     finally:
         if scope is None:
-            Path(handle.name).unlink(missing_ok=True)
+            index_path.unlink(missing_ok=True)
 
 
 @comparison_scope()
@@ -223,12 +268,33 @@ def _candidate_matches(identity: RepoIdentity, expected: str) -> bool:
         return active_candidate_tree(identity) == expected
     if scope["candidates"][identity.root] != expected:
         return False
-    env = {**os.environ, "GIT_INDEX_FILE": scope["indices"][identity.root]}
-    checked = subprocess.run(["git", "-C", str(identity.root), "diff", "--quiet", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty"],
-                             env=env, capture_output=True, check=False)
-    if checked.returncode not in {0, 1}:
+    return _staged_changes(identity) is not None
+
+
+def _staged_changes(identity: RepoIdentity) -> list[bytes] | None:
+    """Status against the captured index, or None on worktree drift."""
+    env = {**os.environ, "GIT_INDEX_FILE": _EXECUTION.get()["indices"][identity.root]}
+    checked = subprocess.run(
+        ["git", "-C", str(identity.root), *_STAT_FLAGS, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal", "--ignore-submodules=dirty"],
+        env=env, capture_output=True, check=False,
+    )
+    if checked.returncode != 0:
         raise OSError(checked.stderr.decode("utf-8", "replace"))
-    return checked.returncode == 0 and not _git(identity, "ls-files", "--others", "--exclude-standard", "-z", env=env)
+    entries = checked.stdout.split(b"\0")
+    return entries if all(entry[1:2] == b" " for entry in entries if entry) else None
+
+
+@contextlib.contextmanager
+def replacing_ignored_directory(identity: RepoIdentity, directory: Path):
+    """Reuse the capture unless replacing a self-ignoring directory changes the checkout or its Git inputs."""
+    replacing = os.path.lexists(directory)
+    # Check before moving an old directory: even the configuration can disappear with it.
+    affected = replacing and _directory_feeds_index(identity, directory)
+    yield
+    # A new ignore file can only hide additions, so clean starts need no config query.
+    if affected or (changes := _staged_changes(identity)) is None or (
+            not replacing and any(row.startswith(b"A") for row in changes) and _directory_feeds_index(identity, directory)):
+        _EXECUTION.get()["candidates"].pop(identity.root)
 
 
 def _paths(identity: RepoIdentity, *args: str) -> list[str]:

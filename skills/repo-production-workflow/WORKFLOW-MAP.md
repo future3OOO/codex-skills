@@ -2,7 +2,8 @@
 
 The executable workflow owns phase order, readiness, formats and continuation.
 Use the current runtime output; this document does not restate its protocol.
-The [workflow skill](SKILL.md) owns the lead's method and review obligations.
+The [workflow skill](SKILL.md) owns the lead's calls and delivery;
+[the full pass](FULL-PASS.md) owns the lead's proof, method and review obligations.
 
 ## State Interface
 
